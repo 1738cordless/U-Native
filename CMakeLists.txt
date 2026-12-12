@@ -97,6 +97,17 @@ target_include_directories(unative_zarchive SYSTEM PUBLIC
 target_link_libraries(unative_zarchive PUBLIC libzstd_static)
 set_target_properties(unative_zarchive PROPERTIES CXX_STANDARD 20)
 
+# 4. bylaws/libadrenotools (BSD-2-Clause) - rootless custom Adreno/Turnip .zip Vulkan driver & BCn patching on Android ARM64
+if(ANDROID AND CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
+    FetchContent_Declare(
+        adrenotools
+        GIT_REPOSITORY https://github.com/bylaws/libadrenotools.git
+        GIT_TAG 8fae8ce254dfc1344527e05301e43f37dea2df80
+        GIT_SUBMODULES_RECURSE TRUE
+    )
+    FetchContent_MakeAvailable(adrenotools)
+endif()
+
 add_subdirectory(core)
 
 if(UNATIVE_BUILD_CLI)

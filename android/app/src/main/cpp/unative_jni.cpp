@@ -199,7 +199,9 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeBuildGameFd(JNIEnv* env, j
 JNIEXPORT jboolean JNICALL
 Java_org_unative_app_nativebridge_UNativeBridge_nativeStartWithSurface(
     JNIEnv* env, jobject, jobject surface, jint width, jint height,
-    jfloat resScale, jboolean vsync, jint screenMode, jstring customDriverPath) {
+    jfloat resScale, jboolean vsync, jint screenMode,
+    jstring customDriverDir, jstring customDriverLib,
+    jstring hookLibDir, jstring cacheDir, jboolean patchBcn) {
     ensure_android_logger();
     std::lock_guard<std::mutex> lock(g_session_mutex);
     if (!g_session) return JNI_FALSE;
@@ -218,7 +220,11 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeStartWithSurface(
     cfg.resolution_scale = resScale;
     cfg.vsync = (vsync == JNI_TRUE);
     cfg.screen_mode = static_cast<unative::Gx2ScreenMode>(screenMode);
-    cfg.custom_driver_path = jstring_to_std(env, customDriverPath);
+    cfg.custom_driver_dir = jstring_to_std(env, customDriverDir);
+    cfg.custom_driver_lib = jstring_to_std(env, customDriverLib);
+    cfg.hook_lib_dir = jstring_to_std(env, hookLibDir);
+    cfg.cache_dir = jstring_to_std(env, cacheDir);
+    cfg.patch_bcn_textures = (patchBcn == JNI_TRUE);
 
     auto init_res = g_session->attach_graphics(g_window, cfg);
     if (!init_res) {

@@ -28,28 +28,30 @@ Unlike traditional runtime emulators that burn CPU cycles and battery translatin
 
 ## ✨ Features
 
-* **Direct `.wua` Support (Zero Keys Needed):** Reads Cemu-compatible `.wua` (Wii U Archive / ZArchive) files directly, automatically overlaying **Base Game + Updates + DLC** and streaming `content/` assets on demand without wasting storage extracting files.
+* **Direct Zero-Copy `.wua` Streaming (Zero Keys Needed):** Reads Cemu-compatible `.wua` (Wii U Archive / ZArchive) files directly from **internal storage or microSD card** with zero file copying — automatically overlaying **Base Game + Updates + DLC**.
+* **SD Card Storage & Directory Manager:** Keep internal storage footprint minimal — add `.wua` **Game Folders** directly on your microSD card and switch **Build/Shader Caches & Saves** between Internal Storage and SD Card with one tap.
+* **Custom Turnip `.zip` GPU Driver Manager (`libadrenotools`):** Install and switch Mesa Turnip / Adreno Vulkan driver `.zip` packages directly inside Settings (plus automatic **Adreno BCn hardware texture patching** and safe fallback to System Vulkan for early Adreno 722 drivers).
 * **Ahead-of-Time (AOT) PowerPC Recompilation:** Clean-room 32-bit Big-Endian PowerPC 750CL (Espresso) decoder, CFG analyzer, C++20 static lifter (`-O3`), and on-device ARM64 AOT code generator.
-* **Native Vulkan 1.3 GX2 Backend:** Built from the ground up for mobile GPUs, with custom Adreno **Mesa Turnip** driver loading, resolution scaling (`0.75x`–`2.5x`), and V-Sync frame pacing.
-* **Full Wii U GamePad Experience:**
-  * On-screen customizable touch GamePad overlay
-  * Plug-and-play Bluetooth & USB controller support (Nintendo button layout mapped automatically)
-  * Native Android IMU **gyroscope** forwarding directly into `VPADRead`
-  * **TV Only**, **GamePad Only**, **Picture-in-Picture**, and **Dual-Screen** display modes (ideal for dual-screen handhelds and foldables)
-* **Built-In Diagnostics for Rapid Fixes:** Every build and session logs decoded PowerPC coverage, GX2 stats, and any missing Cafe OS imports so compatibility issues can be diagnosed and fixed quickly.
+* **Full Universal Controller & Touch Experience:**
+  * Clean, semi-transparent floating touch controls with real draggable dual analog thumbsticks, customizable opacity/scale, and haptic feedback
+  * Automatic controller detection that **completely hides** on-screen controls whenever a physical handheld or Bluetooth/USB gamepad is active (plus manual **Auto / Always Show / Completely Hide** toggle)
+  * Sleek **in-game slide-out side drawer** (zero HUD clutter during gameplay) with quick Screen Mode switcher, Gyroscope toggle, and **One-Tap Share Logs → Google Drive**
+  * **TV Only**, **GamePad Only**, **Picture-in-Picture**, and native Android **Dual-Screen Presentation** modes (built for dual-screen handhelds and external displays)
 * **100% Clean-Room & Open Source:** Licensed under **GPL-3.0-or-later** with zero copyrighted assets, firmware, or console keys.
 
 ---
 
-## 📱 Requirements
+## 📱 Requirements & Optimization Targets
 
-| Component | Minimum | Recommended |
-| :--- | :--- | :--- |
-| **OS** | Android 10 (API 29) | Android 13+ (API 33+) |
-| **CPU** | 64-bit ARM (`arm64-v8a`) | Snapdragon 8 Gen 2 / 8 Gen 3 / 8 Elite |
-| **GPU** | Vulkan 1.1+ | Adreno 7xx+ with Vulkan 1.3 & Mesa Turnip |
-| **RAM** | 6 GB | 8 GB – 16 GB |
-| **Game Files** | Your own legally dumped `.wua` files | `.wua` with base + latest update merged |
+**U Native is engineered and tuned first for mid-tier Android gaming handhelds** — specifically **Qualcomm Dragonwing Q-7790 / Adreno 722** (*Retroid Pocket Duo*) and **Snapdragon 865 / Adreno 650** (*Retroid Pocket 5*) with **8 GB RAM** — ensuring smooth performance even where GPU driver support is still maturing, while scaling effortlessly on flagship Snapdragon 8 Gen 2 / 8 Gen 3 / 8 Elite phones and handhelds.
+
+| Component | Minimum | Primary Optimization Target | High-End / Flagship |
+| :--- | :--- | :--- | :--- |
+| **OS** | Android 10 (API 29) | Android 13+ (API 33+) | Android 14+ (API 34+) |
+| **CPU / SoC** | 64-bit ARM (`arm64-v8a`) | **Qualcomm Q-7790 (Duo) / SD 865 (RP5)** | Snapdragon 8 Gen 2 / 8 Gen 3 / 8 Elite |
+| **GPU** | Vulkan 1.1+ | **Adreno 722 / Adreno 650** (System + Turnip `.zip`) | Adreno 740 / 750 / 8xx |
+| **RAM** | 6 GB | **8 GB** | 12 GB – 16 GB |
+| **Storage** | Internal or microSD | **microSD supported for `.wua`, caches & saves** | UFS + microSD |
 
 ---
 

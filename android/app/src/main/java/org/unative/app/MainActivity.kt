@@ -26,6 +26,8 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.unative.app.gpu.GpuDriverManager
+import org.unative.app.gpu.InstalledGpuDriver
 import org.unative.app.model.AppThemeMode
 import org.unative.app.model.BuildResultInfo
 import org.unative.app.model.OverlayVisibilityMode
@@ -33,6 +35,8 @@ import org.unative.app.model.ScreenMode
 import org.unative.app.model.UNativeSettings
 import org.unative.app.model.WuaGameEntry
 import org.unative.app.nativebridge.UNativeBridge
+import org.unative.app.storage.StorageManager
+import org.unative.app.storage.StorageVolumeOption
 import org.unative.app.ui.screens.BuildScreen
 import org.unative.app.ui.screens.LibraryScreen
 import org.unative.app.ui.screens.SettingsScreen
@@ -50,21 +54,36 @@ class MainActivity : ComponentActivity() {
     private var diagnosticsState = mutableStateOf("")
     private var statusBannerState = mutableStateOf<String?>(null)
     private var settingsState = mutableStateOf(UNativeSettings())
+    private var driversState = mutableStateOf<List<InstalledGpuDriver>>(emptyList())
+    private var volumesState = mutableStateOf<List<StorageVolumeOption>>(emptyList())
+    private var gameFoldersState = mutableStateOf<List<String>>(emptyList())
+    private var cacheBytesState = mutableLongStateOf(0L)
 
     private val prefs by lazy { getSharedPreferences("unative_prefs", Context.MODE_PRIVATE) }
 
     private val pickWuaLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
-        if (uri != null) {
-            importWuaZeroCopy(uri)
-        }
+        if (uri != null) importWuaZeroCopy(uri)
+    }
+
+    private val pickGameFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri: Uri? ->
+        if (treeUri != null) addGameFolder(treeUri)
+    }
+
+    private val pickDriverZipLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) installTurnipDriverZip(uri)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         LogShareHelper.installCrashHandler(applicationContext)
         loadSavedSettings()
+        refreshStorageAndDrivers()
         reloadSavedWuaLibrary()
 
         setContent {
@@ -74,7 +93,6 @@ class MainActivity : ComponentActivity() {
                 val tab by currentTabState
 
                 Box(modifier = Modifier.fillMaxSize()) {
-                    // User's official Dark/Light 16:9 Wii U-inspired horizon wallpaper!
                     Image(
                         painter = painterResource(
                             if (palette.isDark) R.drawable.u_native_bg_dark else R.drawable.u_native_bg_light
@@ -102,7 +120,10 @@ class MainActivity : ComponentActivity() {
                                 )
                                 NavigationBarItem(
                                     selected = tab == 2,
-                                    onClick = { currentTabState.intValue = 2 },
+                                    onClick = {
+                                        currentTabState.intValue = 2
+                                        refreshStorageAndDrivers()
+                                    },
                                     icon = { Icon(Icons.Default.Settings, contentDescription = null) },
                                     label = { Text("Settings") }
                                 )
@@ -137,9 +158,33 @@ class MainActivity : ComponentActivity() {
                                 )
                                 2 -> SettingsScreen(
                                     settings = settings,
+                                    installedDrivers = driversState.value,
+                                    storageVolumes = volumesState.value,
+                                    gameFolderUris = gameFoldersState.value,
+                                    cacheSizeBytes = cacheBytesState.longValue,
                                     onSettingsChanged = { updated ->
                                         settingsState.value = updated
                                         saveSettings(updated)
+                                        refreshStorageAndDrivers()
+                                    },
+                                    onInstallDriverZipClick = {
+                                        pickDriverZipLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+                                    },
+                                    onDeleteDriverClick = { drv ->
+                                        GpuDriverManager.deleteDriver(this@MainActivity, drv.folderName)
+                                        if (settingsState.value.selectedDriverFolder == drv.folderName) {
+                                            val reset = settingsState.value.copy(selectedDriverFolder = "")
+                                            settingsState.value = reset
+                                            saveSettings(reset)
+                                        }
+                                        refreshStorageAndDrivers()
+                                    },
+                                    onAddGameFolderClick = { pickGameFolderLauncher.launch(null) },
+                                    onRemoveGameFolderClick = { folderUri -> removeGameFolder(folderUri) },
+                                    onClearCacheClick = {
+                                        val freed = StorageManager.clearCaches(this@MainActivity, settingsState.value.dataStorageVolumeId)
+                                        statusBannerState.value = "Cleared ${StorageManager.formatBytes(freed)} of build & shader cache."
+                                        refreshStorageAndDrivers()
                                     }
                                 )
                             }
@@ -148,6 +193,15 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    private fun refreshStorageAndDrivers() {
+        volumesState.value = StorageManager.availableDataVolumes(this)
+        driversState.value = GpuDriverManager.listInstalledDrivers(this)
+        gameFoldersState.value = prefs.getStringSet("game_folder_uris", emptySet())?.sorted() ?: emptyList()
+        val volId = settingsState.value.dataStorageVolumeId
+        cacheBytesState.longValue = StorageManager.directorySizeBytes(StorageManager.cacheDir(this, volId)) +
+            StorageManager.directorySizeBytes(StorageManager.shaderCacheDir(this, volId))
     }
 
     private fun queryDisplayName(uri: Uri): String {
@@ -161,19 +215,74 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun reloadSavedWuaLibrary() {
-        val savedUris = prefs.getStringSet("wua_uris", emptySet())?.toList() ?: return
-        if (savedUris.isEmpty()) return
+        val savedFiles = prefs.getStringSet("wua_uris", emptySet())?.toList() ?: emptyList()
+        val savedFolders = prefs.getStringSet("game_folder_uris", emptySet())?.toList() ?: emptyList()
+        if (savedFiles.isEmpty() && savedFolders.isEmpty()) return
+
         lifecycleScope.launch(Dispatchers.IO) {
-            val loaded = savedUris.mapNotNull { uriStr ->
+            val entries = linkedMapOf<String, WuaGameEntry>()
+            for (uriStr in savedFiles) {
                 try {
                     val uri = Uri.parse(uriStr)
-                    UNativeBridge.inspectWuaUri(contentResolver, uri, queryDisplayName(uri))
-                } catch (_: Exception) {
-                    null
-                }
+                    UNativeBridge.inspectWuaUri(contentResolver, uri, queryDisplayName(uri))?.let {
+                        entries[it.filePath] = it
+                    }
+                } catch (_: Exception) {}
+            }
+            for (folderStr in savedFolders) {
+                try {
+                    val found = StorageManager.scanWuaFolder(this@MainActivity, Uri.parse(folderStr))
+                    for (item in found) {
+                        if (!entries.containsKey(item.uri.toString())) {
+                            UNativeBridge.inspectWuaUri(contentResolver, item.uri, item.displayName)?.let {
+                                entries[it.filePath] = it
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
             }
             withContext(Dispatchers.Main) {
-                gamesState.value = loaded
+                gamesState.value = entries.values.toList()
+            }
+        }
+    }
+
+    private fun addGameFolder(treeUri: Uri) {
+        try {
+            contentResolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (_: SecurityException) {}
+
+        val stored = prefs.getStringSet("game_folder_uris", emptySet())?.toMutableSet() ?: mutableSetOf()
+        stored.add(treeUri.toString())
+        prefs.edit().putStringSet("game_folder_uris", stored).apply()
+        gameFoldersState.value = stored.sorted()
+        statusBannerState.value = "Scanning folder for .wua games..."
+        reloadSavedWuaLibrary()
+    }
+
+    private fun removeGameFolder(folderUri: String) {
+        val stored = prefs.getStringSet("game_folder_uris", emptySet())?.toMutableSet() ?: mutableSetOf()
+        stored.remove(folderUri)
+        prefs.edit().putStringSet("game_folder_uris", stored).apply()
+        gameFoldersState.value = stored.sorted()
+        reloadSavedWuaLibrary()
+    }
+
+    private fun installTurnipDriverZip(uri: Uri) {
+        val name = queryDisplayName(uri)
+        statusBannerState.value = "Installing GPU driver $name..."
+        lifecycleScope.launch(Dispatchers.IO) {
+            val res = GpuDriverManager.installDriverZip(this@MainActivity, contentResolver, uri, name)
+            withContext(Dispatchers.Main) {
+                res.onSuccess { drv ->
+                    val updated = settingsState.value.copy(selectedDriverFolder = drv.folderName)
+                    settingsState.value = updated
+                    saveSettings(updated)
+                    refreshStorageAndDrivers()
+                    statusBannerState.value = "Installed & activated GPU driver: ${drv.label}"
+                }.onFailure { err ->
+                    statusBannerState.value = "Driver install failed: ${err.message}"
+                }
             }
         }
     }
@@ -181,8 +290,7 @@ class MainActivity : ComponentActivity() {
     private fun importWuaZeroCopy(uri: Uri) {
         try {
             contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        } catch (_: SecurityException) {
-        }
+        } catch (_: SecurityException) {}
 
         val name = queryDisplayName(uri)
         statusBannerState.value = "Inspecting $name..."
@@ -254,7 +362,9 @@ class MainActivity : ComponentActivity() {
             stickDeadzone = prefs.getFloat("deadzone", 0.12f),
             gyroEnabled = prefs.getBoolean("gyro", true),
             showPerfHud = prefs.getBoolean("show_perf_hud", false),
-            customDriverPath = prefs.getString("custom_driver", "") ?: ""
+            selectedDriverFolder = prefs.getString("gpu_driver_folder", "") ?: "",
+            patchBcnTextures = prefs.getBoolean("patch_bcn", true),
+            dataStorageVolumeId = prefs.getString("data_volume_id", "") ?: ""
         )
     }
 
@@ -272,12 +382,16 @@ class MainActivity : ComponentActivity() {
             .putFloat("deadzone", s.stickDeadzone)
             .putBoolean("gyro", s.gyroEnabled)
             .putBoolean("show_perf_hud", s.showPerfHud)
-            .putString("custom_driver", s.customDriverPath)
+            .putString("gpu_driver_folder", s.selectedDriverFolder)
+            .putBoolean("patch_bcn", s.patchBcnTextures)
+            .putString("data_volume_id", s.dataStorageVolumeId)
             .apply()
     }
 
     private fun launchGameActivity(game: WuaGameEntry) {
         val s = settingsState.value
+        val activeDriver = GpuDriverManager.findDriverByFolder(this, s.selectedDriverFolder)
+        val cacheDir = StorageManager.shaderCacheDir(this, s.dataStorageVolumeId).absolutePath
         val intent = Intent(this, GameActivity::class.java).apply {
             putExtra("wua_path", game.filePath)
             putExtra("title_name", game.titleName)
@@ -293,7 +407,10 @@ class MainActivity : ComponentActivity() {
             putExtra("deadzone", s.stickDeadzone)
             putExtra("gyro", s.gyroEnabled)
             putExtra("show_perf_hud", s.showPerfHud)
-            putExtra("custom_driver", s.customDriverPath)
+            putExtra("driver_dir", activeDriver?.dirPath ?: "")
+            putExtra("driver_lib", activeDriver?.libraryName ?: "")
+            putExtra("cache_dir", cacheDir)
+            putExtra("patch_bcn", s.patchBcnTextures)
         }
         startActivity(intent)
     }

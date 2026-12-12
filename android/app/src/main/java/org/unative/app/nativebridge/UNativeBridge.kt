@@ -27,7 +27,11 @@ object UNativeBridge {
         resScale: Float,
         vsync: Boolean,
         screenMode: Int,
-        customDriverPath: String
+        customDriverDir: String,
+        customDriverLib: String,
+        hookLibDir: String,
+        cacheDir: String,
+        patchBcn: Boolean
     ): Boolean
 
     external fun nativeStopGame()

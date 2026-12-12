@@ -6,24 +6,42 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.SdStorage
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import org.unative.app.gpu.InstalledGpuDriver
 import org.unative.app.model.AppThemeMode
 import org.unative.app.model.OverlayVisibilityMode
 import org.unative.app.model.ScreenMode
 import org.unative.app.model.UNativeSettings
+import org.unative.app.storage.StorageManager
+import org.unative.app.storage.StorageVolumeOption
 import org.unative.app.ui.theme.LocalUNativeColors
 
 @Composable
 fun SettingsScreen(
     settings: UNativeSettings,
-    onSettingsChanged: (UNativeSettings) -> Unit
+    installedDrivers: List<InstalledGpuDriver>,
+    storageVolumes: List<StorageVolumeOption>,
+    gameFolderUris: List<String>,
+    cacheSizeBytes: Long,
+    onSettingsChanged: (UNativeSettings) -> Unit,
+    onInstallDriverZipClick: () -> Unit,
+    onDeleteDriverClick: (InstalledGpuDriver) -> Unit,
+    onAddGameFolderClick: () -> Unit,
+    onRemoveGameFolderClick: (String) -> Unit,
+    onClearCacheClick: () -> Unit
 ) {
     val palette = LocalUNativeColors.current
 
@@ -43,14 +61,180 @@ fun SettingsScreen(
                 .padding(horizontal = 16.dp, vertical = 14.dp)
         ) {
             Text(
-                "Appearance, Controls & Graphics",
+                "Storage, Drivers, Controls & Graphics",
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.primary
             )
         }
 
-        // Theme & Wallpaper Mode (Dark Horizon / Light Classic / Follow System)
+        // 1. Storage & Folders (SD Card <-> Internal Storage switching, Peanuts Native-style)
+        GlassSectionCard("Storage & Directories (Minimize Internal Space)") {
+            Text(
+                "Data, Shader Cache & Saves Location",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary
+            )
+            storageVolumes.forEach { vol ->
+                val isSelected = settings.dataStorageVolumeId == vol.id ||
+                    (settings.dataStorageVolumeId.isBlank() && vol.isRemovableSdCard) ||
+                    (settings.dataStorageVolumeId.isBlank() && storageVolumes.size == 1)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    RadioButton(
+                        selected = isSelected,
+                        onClick = { onSettingsChanged(settings.copy(dataStorageVolumeId = vol.id)) }
+                    )
+                    Icon(
+                        Icons.Default.SdStorage,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(vol.label, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                        Text(
+                            "${StorageManager.formatBytes(vol.freeBytes)} free • ${vol.rootPath}",
+                            fontSize = 11.sp,
+                            color = palette.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "Build & Shader Cache: ${StorageManager.formatBytes(cacheSizeBytes)}",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary
+                )
+                OutlinedButton(onClick = onClearCacheClick, shape = RoundedCornerShape(12.dp)) {
+                    Text("Clear Cache", fontSize = 12.sp)
+                }
+            }
+
+            HorizontalDivider(color = palette.glassBorder)
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Wii U (.wua) Game Folders", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                FilledTonalButton(onClick = onAddGameFolderClick, shape = RoundedCornerShape(12.dp)) {
+                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Add Folder", fontSize = 12.sp)
+                }
+            }
+
+            if (gameFolderUris.isEmpty()) {
+                Text(
+                    "Add a folder on your SD card or internal storage to auto-scan all .wua games with zero copying.",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary
+                )
+            } else {
+                gameFolderUris.forEach { folderUri ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            folderUri.substringAfterLast("%3A").replace("%2F", "/"),
+                            fontSize = 12.sp,
+                            color = palette.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = { onRemoveGameFolderClick(folderUri) }) {
+                            Icon(Icons.Default.Delete, contentDescription = "Remove Folder", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Custom GPU Driver Manager (.zip Mesa Turnip / Adreno via libadrenotools)
+        GlassSectionCard("GPU Driver (Mesa Turnip .zip / Adreno 722 & 650)") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "Supports standard Turnip .zip driver packages via libadrenotools.",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                )
+                Button(onClick = onInstallDriverZipClick, shape = RoundedCornerShape(12.dp)) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Install .zip", fontSize = 12.sp)
+                }
+            }
+
+            // System Default Driver option
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                RadioButton(
+                    selected = settings.selectedDriverFolder.isBlank(),
+                    onClick = { onSettingsChanged(settings.copy(selectedDriverFolder = "")) }
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("System Vulkan Driver (Default)", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                    Text("Recommended fallback if an experimental Adreno 722 Turnip build fails", fontSize = 11.sp, color = palette.textSecondary)
+                }
+            }
+
+            installedDrivers.forEach { drv ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    RadioButton(
+                        selected = settings.selectedDriverFolder == drv.folderName,
+                        onClick = { onSettingsChanged(settings.copy(selectedDriverFolder = drv.folderName)) }
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(drv.label, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                        Text(
+                            listOf(drv.vendor, drv.libraryName, drv.description).filter { it.isNotBlank() }.joinToString(" • "),
+                            fontSize = 11.sp,
+                            color = palette.textSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconButton(onClick = { onDeleteDriverClick(drv) }) {
+                        Icon(Icons.Default.Delete, contentDescription = "Delete Driver", modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+
+            SettingToggle(
+                title = "Adreno BCn Texture Patch (libadrenotools)",
+                subtitle = "Enables hardware BC1–BC7 texture decode for Wii U textures on Adreno GPUs",
+                checked = settings.patchBcnTextures,
+                onChecked = { onSettingsChanged(settings.copy(patchBcnTextures = it)) }
+            )
+        }
+
+        // 3. Appearance & Wallpaper
         GlassSectionCard("Appearance & Wallpaper") {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 AppThemeMode.entries.forEach { tm ->
@@ -63,7 +247,7 @@ fun SettingsScreen(
             }
         }
 
-        // On-Screen Controls & Hardware Controller Settings
+        // 4. On-Screen Controls & Hardware Controller
         GlassSectionCard("On-Screen Controls & Gamepad") {
             Text("On-Screen Controls Visibility", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
             OverlayVisibilityMode.entries.forEach { om ->
@@ -120,7 +304,7 @@ fun SettingsScreen(
             )
         }
 
-        // Graphics & Screen Mode
+        // 5. Graphics & Screen Mode
         GlassSectionCard("Vulkan GX2 Renderer & Display Mode") {
             Text("Resolution Scale: ${"%.2f".format(settings.resolutionScale)}x", fontSize = 13.sp, color = palette.textPrimary)
             Slider(
@@ -156,22 +340,6 @@ fun SettingsScreen(
                     Text(mode.label, fontSize = 13.sp, color = palette.textPrimary)
                 }
             }
-        }
-
-        // Custom GPU Driver (Turnip)
-        GlassSectionCard("Custom GPU Driver (Adreno / Mesa Turnip)") {
-            Text(
-                "Optional path to a custom Mesa Turnip Vulkan driver (.so) for Qualcomm Adreno devices.",
-                color = palette.textSecondary,
-                fontSize = 12.sp
-            )
-            OutlinedTextField(
-                value = settings.customDriverPath,
-                onValueChange = { onSettingsChanged(settings.copy(customDriverPath = it)) },
-                label = { Text("Custom Vulkan Driver Path (blank = System)") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
         }
     }
 }

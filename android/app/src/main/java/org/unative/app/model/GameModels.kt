@@ -62,7 +62,9 @@ data class UNativeSettings(
     val stickDeadzone: Float = 0.12f,
     val gyroEnabled: Boolean = true,
     val showPerfHud: Boolean = false,
-    val customDriverPath: String = ""
+    val selectedDriverFolder: String = "",   // Blank = System Vulkan; else folder under gpu_drivers/
+    val patchBcnTextures: Boolean = true,    // libadrenotools BCn hardware texture patch (Adreno 6xx/7xx)
+    val dataStorageVolumeId: String = ""     // Auto-prefers SD card if present, switchable Internal <-> SD
 )
 
 object VpadButtons {

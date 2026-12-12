@@ -23,8 +23,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.ChevronRight
-import androidx.compose.material.icons.filled.ExitToApp
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SportsEsports
@@ -95,7 +95,11 @@ class GameActivity : ComponentActivity(), SensorEventListener {
         val swapFace = intent.getBooleanExtra("swap_face", true)
         val deadzone = intent.getFloatExtra("deadzone", 0.12f)
         val initialPerfHud = intent.getBooleanExtra("show_perf_hud", false)
-        val customDriver = intent.getStringExtra("custom_driver") ?: ""
+        val driverDir = intent.getStringExtra("driver_dir") ?: ""
+        val driverLib = intent.getStringExtra("driver_lib") ?: ""
+        val cacheDir = intent.getStringExtra("cache_dir") ?: ""
+        val patchBcn = intent.getBooleanExtra("patch_bcn", true)
+        val hookLibDir = applicationInfo.nativeLibraryDir ?: ""
         gyroEnabledState.value = intent.getBooleanExtra("gyro", true)
 
         controllerManager = ControllerManager(
@@ -287,7 +291,7 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                                     onClick = { finish() },
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Icon(Icons.Default.ExitToApp, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.AutoMirrored.Filled.ExitToApp, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(8.dp))
                                     Text("Exit to Library")
                                 }
@@ -309,7 +313,11 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                                                 resScale,
                                                 vsync,
                                                 screenMode.nativeValue,
-                                                customDriver
+                                                driverDir,
+                                                driverLib,
+                                                hookLibDir,
+                                                cacheDir,
+                                                patchBcn
                                             )
                                         }
 
