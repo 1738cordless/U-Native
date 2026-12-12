@@ -14,7 +14,7 @@ android {
         minSdk = 29 // Android 10+ (ARM64 + Vulkan 1.1/1.3)
         targetSdk = 35
         versionCode = 1
-        versionName = "0.1.0-alpha"
+        versionName = "0.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -72,6 +72,14 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+        }
+    }
+
+    applicationVariants.all {
+        val ver = versionName
+        outputs.all {
+            val out = this as? com.android.build.gradle.internal.api.BaseVariantOutputImpl
+            out?.outputFileName = "U Native $ver.apk"
         }
     }
 }

@@ -76,6 +76,31 @@ object StorageManager {
     fun savesDir(context: Context, selectedVolumeId: String): File =
         File(activeDataRoot(context, selectedVolumeId), "saves").apply { mkdirs() }
 
+    fun buildsRootDir(context: Context, selectedVolumeId: String): File =
+        File(activeDataRoot(context, selectedVolumeId), "builds").apply { mkdirs() }
+
+    fun gameBuildDir(context: Context, selectedVolumeId: String, titleId: String): File =
+        File(buildsRootDir(context, selectedVolumeId), titleId.ifBlank { "unknown" }).apply { mkdirs() }
+
+    fun isGameBuilt(context: Context, selectedVolumeId: String, titleId: String): Boolean {
+        if (titleId.isBlank()) return false
+        return File(File(buildsRootDir(context, selectedVolumeId), titleId), "build_manifest.json").isFile
+    }
+
+    fun saveBuildPack(
+        context: Context,
+        selectedVolumeId: String,
+        titleId: String,
+        manifestJson: String,
+        diagnosticsReport: String
+    ): File {
+        val dir = gameBuildDir(context, selectedVolumeId, titleId)
+        File(dir, "build_manifest.json").writeText(manifestJson)
+        File(dir, "diagnostics.txt").writeText(diagnosticsReport)
+        File(dir, "shaders").mkdirs()
+        return dir
+    }
+
     fun cacheDir(context: Context, selectedVolumeId: String): File =
         File(activeDataRoot(context, selectedVolumeId), "aot_cache").apply { mkdirs() }
 

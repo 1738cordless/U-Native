@@ -39,5 +39,5 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            android/app/build/outputs/apk/debug/*.apk
-            android/app/build/outputs/apk/release/*.apk
+            android/app/build/outputs/apk/debug/U Native *.apk
+            android/app/build/outputs/apk/release/U Native *.apk

@@ -25,9 +25,11 @@ import org.unative.app.ui.theme.UNativeAccentGreen
 @Composable
 fun BuildScreen(
     selectedGame: WuaGameEntry?,
+    buildLocationPath: String,
     isBuilding: Boolean,
     lastResult: BuildResultInfo?,
     diagnosticsText: String,
+    onChangeBuildLocationClick: () -> Unit,
     onRunBuild: (WuaGameEntry) -> Unit,
     onLaunchGame: (WuaGameEntry) -> Unit,
     onRefreshDiagnostics: () -> Unit,
@@ -62,6 +64,26 @@ fun BuildScreen(
                 Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("Share Logs")
+            }
+        }
+
+        // Build Location card (SD Card / Internal Storage)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(palette.glassCard)
+                .border(1.dp, palette.glassBorder, RoundedCornerShape(16.dp))
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text("Build Output Location", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = palette.textPrimary)
+                Text(buildLocationPath, fontSize = 11.sp, color = palette.textSecondary)
+            }
+            OutlinedButton(onClick = onChangeBuildLocationClick, shape = RoundedCornerShape(12.dp)) {
+                Text("Change", fontSize = 12.sp)
             }
         }
 

@@ -10,8 +10,19 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import org.json.JSONObject
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Settings
@@ -58,6 +69,9 @@ class MainActivity : ComponentActivity() {
     private var volumesState = mutableStateOf<List<StorageVolumeOption>>(emptyList())
     private var gameFoldersState = mutableStateOf<List<String>>(emptyList())
     private var cacheBytesState = mutableLongStateOf(0L)
+    private var showBuildLocationDialogState = mutableStateOf(false)
+    private var pendingBuildGameState = mutableStateOf<WuaGameEntry?>(null)
+    private var activeCompiledPath: String? = null
 
     private val prefs by lazy { getSharedPreferences("unative_prefs", Context.MODE_PRIVATE) }
 
@@ -137,20 +151,21 @@ class MainActivity : ComponentActivity() {
                                     statusBanner = statusBannerState.value,
                                     onImportWuaClick = { pickWuaLauncher.launch(arrayOf("*/*")) },
                                     onShareLogsClick = { shareCurrentLogs() },
-                                    onBuildClick = { game ->
-                                        selectedGameState.value = game
-                                        currentTabState.intValue = 1
-                                        triggerBuild(game)
-                                    },
-                                    onPlayClick = { game -> launchGameActivity(game) }
+                                    onBuildClick = { game -> requestBuildWithLocationCheck(game) },
+                                    onPlayClick = { game -> launchOrPrepareGame(game) }
                                 )
                                 1 -> BuildScreen(
                                     selectedGame = selectedGameState.value,
+                                    buildLocationPath = StorageManager.buildsRootDir(
+                                        this@MainActivity,
+                                        settings.dataStorageVolumeId
+                                    ).absolutePath,
                                     isBuilding = isBuildingState.value,
                                     lastResult = lastBuildResultState.value,
                                     diagnosticsText = diagnosticsState.value,
-                                    onRunBuild = { triggerBuild(it) },
-                                    onLaunchGame = { launchGameActivity(it) },
+                                    onChangeBuildLocationClick = { showBuildLocationDialogState.value = true },
+                                    onRunBuild = { requestBuildWithLocationCheck(it) },
+                                    onLaunchGame = { launchOrPrepareGame(it) },
                                     onRefreshDiagnostics = {
                                         diagnosticsState.value = LogShareHelper.buildCompleteReport(this@MainActivity)
                                     },
@@ -189,6 +204,76 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                         }
+                    }
+
+                    if (showBuildLocationDialogState.value) {
+                        val vols = volumesState.value
+                        AlertDialog(
+                            onDismissRequest = {
+                                showBuildLocationDialogState.value = false
+                                pendingBuildGameState.value = null
+                            },
+                            title = { Text("Choose Build Location", fontWeight = FontWeight.Bold) },
+                            text = {
+                                Column {
+                                    Text(
+                                        "Where should U Native store compiled game builds, shader caches, and saves?",
+                                        fontSize = 13.sp
+                                    )
+                                    Spacer(Modifier.height(10.dp))
+                                    vols.forEach { vol ->
+                                        val selected = settings.dataStorageVolumeId == vol.id ||
+                                            (settings.dataStorageVolumeId.isBlank() && vol.isRemovableSdCard) ||
+                                            (settings.dataStorageVolumeId.isBlank() && vols.size == 1)
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            RadioButton(
+                                                selected = selected,
+                                                onClick = {
+                                                    val upd = settingsState.value.copy(dataStorageVolumeId = vol.id)
+                                                    settingsState.value = upd
+                                                    saveSettings(upd)
+                                                    prefs.edit().putBoolean("build_location_confirmed", true).apply()
+                                                    refreshStorageAndDrivers()
+                                                }
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Column {
+                                                Text(vol.label, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                                Text(
+                                                    "${StorageManager.formatBytes(vol.freeBytes)} free",
+                                                    fontSize = 11.sp
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                Button(onClick = {
+                                    prefs.edit().putBoolean("build_location_confirmed", true).apply()
+                                    showBuildLocationDialogState.value = false
+                                    pendingBuildGameState.value?.let { pending ->
+                                        pendingBuildGameState.value = null
+                                        selectedGameState.value = pending
+                                        currentTabState.intValue = 1
+                                        triggerBuild(pending)
+                                    }
+                                }) {
+                                    Text(if (pendingBuildGameState.value != null) "Save & Build" else "Save Location")
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = {
+                                    showBuildLocationDialogState.value = false
+                                    pendingBuildGameState.value = null
+                                }) {
+                                    Text("Cancel")
+                                }
+                            }
+                        )
                     }
                 }
             }
@@ -242,7 +327,10 @@ class MainActivity : ComponentActivity() {
                 } catch (_: Exception) {}
             }
             withContext(Dispatchers.Main) {
-                gamesState.value = entries.values.toList()
+                val volId = settingsState.value.dataStorageVolumeId
+                gamesState.value = entries.values.map { g ->
+                    g.copy(isBuilt = StorageManager.isGameBuilt(this@MainActivity, volId, g.titleId))
+                }
             }
         }
     }
@@ -318,6 +406,45 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun requestBuildWithLocationCheck(game: WuaGameEntry) {
+        if (!prefs.getBoolean("build_location_confirmed", false)) {
+            pendingBuildGameState.value = game
+            refreshStorageAndDrivers()
+            showBuildLocationDialogState.value = true
+            return
+        }
+        selectedGameState.value = game
+        currentTabState.intValue = 1
+        triggerBuild(game)
+    }
+
+    private fun launchOrPrepareGame(game: WuaGameEntry) {
+        if (activeCompiledPath == game.filePath) {
+            launchGameActivity(game)
+            return
+        }
+        // Warm-load the AOT session into memory from the .wua before entering GameActivity
+        if (isBuildingState.value) return
+        isBuildingState.value = true
+        statusBannerState.value = "Loading native AOT build for ${game.titleName}..."
+        lifecycleScope.launch(Dispatchers.IO) {
+            val res = UNativeBridge.buildGameUri(contentResolver, Uri.parse(game.filePath), game.titleName)
+            withContext(Dispatchers.Main) {
+                isBuildingState.value = false
+                if (res.success) {
+                    activeCompiledPath = game.filePath
+                    statusBannerState.value = null
+                    launchGameActivity(game)
+                } else {
+                    lastBuildResultState.value = res
+                    selectedGameState.value = game
+                    currentTabState.intValue = 1
+                    statusBannerState.value = "Failed to load build: ${res.errorMessage}"
+                }
+            }
+        }
+    }
+
     private fun triggerBuild(game: WuaGameEntry) {
         if (isBuildingState.value) return
         isBuildingState.value = true
@@ -325,14 +452,39 @@ class MainActivity : ComponentActivity() {
             val uri = Uri.parse(game.filePath)
             val result = UNativeBridge.buildGameUri(contentResolver, uri, game.titleName)
             val diag = LogShareHelper.buildCompleteReport(this@MainActivity)
+            var savedPackDir: String? = null
+            if (result.success) {
+                val manifest = JSONObject().apply {
+                    put("appVersion", BuildConfig.VERSION_NAME)
+                    put("titleId", result.titleId)
+                    put("titleName", result.titleName)
+                    put("functions", result.functions)
+                    put("instructions", result.instructions)
+                    put("decodedInstructions", result.decodedInstructions)
+                    put("nativeArm64Blocks", result.nativeArm64Blocks)
+                    put("imports", result.imports)
+                    put("compileTimeMs", result.compileTimeMs)
+                    put("builtAtEpochMs", System.currentTimeMillis())
+                }.toString(2)
+                savedPackDir = StorageManager.saveBuildPack(
+                    this@MainActivity,
+                    settingsState.value.dataStorageVolumeId,
+                    result.titleId,
+                    manifest,
+                    diag
+                ).absolutePath
+            }
             withContext(Dispatchers.Main) {
                 isBuildingState.value = false
                 lastBuildResultState.value = result
                 diagnosticsState.value = diag
                 if (result.success) {
+                    activeCompiledPath = game.filePath
+                    statusBannerState.value = "Built ${game.titleName} to ${savedPackDir ?: "build folder"}"
                     gamesState.value = gamesState.value.map {
                         if (it.filePath == game.filePath) it.copy(isBuilt = true) else it
                     }
+                    refreshStorageAndDrivers()
                 }
             }
         }
