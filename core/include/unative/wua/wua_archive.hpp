@@ -1,0 +1,79 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+#include "unative/common/tga.hpp"
+#include "unative/common/types.hpp"
+
+class ZArchiveReader;
+
+namespace unative {
+
+struct WuaTitleMetadata {
+    std::string title_id;         // 16-char hex, e.g. "00050000101C9400"
+    std::string title_name;       // Long English title from meta.xml
+    std::string short_name;       // Short title from meta.xml
+    std::string publisher;        // Publisher from meta.xml
+    std::string product_code;     // e.g. "WUP-P-ALZE"
+    uint32_t title_version = 0;   // Highest overlaid version (base or update)
+    uint32_t sdk_version = 0;     // Cafe SDK version from meta.xml
+    bool has_update = false;
+    bool has_dlc = false;
+    std::string main_rpx_path;    // Virtual path inside WUA (resolved with update overlay)
+    std::vector<std::string> rpl_paths;
+};
+
+// Clean-room reader for Wii U Archive (.wua) files built on Exzap's MIT-0 ZArchive.
+// Automatically resolves Base (00050000) + Update (0005000e) + DLC (0005000c) overlays.
+class WuaArchive {
+public:
+    WuaArchive();
+    ~WuaArchive();
+
+    WuaArchive(const WuaArchive&) = delete;
+    WuaArchive& operator=(const WuaArchive&) = delete;
+    WuaArchive(WuaArchive&&) noexcept;
+    WuaArchive& operator=(WuaArchive&&) noexcept;
+
+    VoidResult open(const std::string& file_path);
+    void close();
+    [[nodiscard]] bool is_open() const noexcept { return reader_ != nullptr; }
+
+    [[nodiscard]] const WuaTitleMetadata& metadata() const noexcept { return metadata_; }
+    [[nodiscard]] const std::string& source_path() const noexcept { return source_path_; }
+
+    // Reads a file from the overlaid virtual filesystem (checks update root first, then base root).
+    // Example relative paths: "code/app.rpx", "content/shader.gsh", "meta/meta.xml"
+    Result<std::vector<uint8_t>> read_virtual_file(const std::string& relative_path) const;
+
+    // Reads a raw path inside the ZArchive directly.
+    Result<std::vector<uint8_t>> read_raw_file(const std::string& archive_path) const;
+
+    // Checks whether a virtual path exists (overlay-aware).
+    [[nodiscard]] bool virtual_file_exists(const std::string& relative_path) const;
+
+    // Lists all files under a relative virtual directory (e.g. "code", "content").
+    std::vector<std::string> list_virtual_dir(const std::string& relative_dir) const;
+
+    // Reads the main game executable (.rpx) with update overlay applied.
+    Result<std::vector<uint8_t>> read_main_rpx() const;
+
+    // Reads and decodes meta/iconTex.tga into RGBA8888 pixels.
+    Result<DecodedImageRGBA> read_icon_rgba() const;
+
+private:
+    std::unique_ptr<ZArchiveReader> reader_;
+    std::string source_path_;
+    std::string base_root_;
+    std::string update_root_;
+    std::string dlc_root_;
+    WuaTitleMetadata metadata_;
+
+    VoidResult scan_title_roots();
+    void parse_meta_xml();
+    void discover_binaries();
+};
+
+} // namespace unative

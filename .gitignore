@@ -1,0 +1,35 @@
+# Build artifacts
+build/
+build-*/
+.gradle/
+.cxx/
+*.o
+*.obj
+*.a
+*.so
+*.dll
+*.exe
+*.apk
+*.aab
+*.dex
+*.class
+
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+local.properties
+.DS_Store
+Thumbs.db
+
+# Generated game builds & user dumps (NEVER commit copyrighted game files!)
+*.wua
+*.wux
+*.wud
+*.rpx
+*.rpl
+keys.txt
+dumps/
+games/
+output/
+work/

@@ -1,0 +1,1 @@
+-keep class org.unative.app.nativebridge.UNativeBridge { *; }

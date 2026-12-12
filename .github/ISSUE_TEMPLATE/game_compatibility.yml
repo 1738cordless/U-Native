@@ -1,0 +1,41 @@
+name: Game Compatibility Report
+description: Report how a legally dumped .wua game behaves in U Native
+title: "[Compat] <Game Title> (<Title ID>)"
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: "**Reminder:** Never attach or link copyrighted game files, `.wua` dumps, or console keys."
+  - type: input
+    id: game_title
+    attributes:
+      label: Game Title & Title ID
+      placeholder: "e.g. Example Game (0005000010XXXXXX)"
+    validations:
+      required: true
+  - type: dropdown
+    id: status
+    attributes:
+      label: Current Status
+      options:
+        - Playable (Start to Finish)
+        - In-Game (With Glitches / Crashes)
+        - Menus / Intro Only
+        - Fails During AOT Build
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Android Device, SoC, OS & GPU Driver
+      placeholder: "e.g. Snapdragon 8 Gen 3, Android 14, Turnip v25.x"
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: U Native Runtime Diagnostics Output
+      description: Paste output from Builder -> Runtime Diagnostics or unative-cli
+      render: text
+    validations:
+      required: true

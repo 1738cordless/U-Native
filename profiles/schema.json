@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "U Native Game Compatibility & Optimization Profile",
+  "type": "object",
+  "required": ["titleId", "name", "status"],
+  "properties": {
+    "titleId": {
+      "type": "string",
+      "pattern": "^[0-9A-Fa-f]{16}$",
+      "description": "16-character hexadecimal Wii U Title ID"
+    },
+    "name": {
+      "type": "string"
+    },
+    "status": {
+      "type": "string",
+      "enum": ["playable", "ingame", "menus", "boots", "unimplemented"]
+    },
+    "graphics": {
+      "type": "object",
+      "properties": {
+        "recommendedScale": { "type": "number", "minimum": 0.5, "maximum": 4.0 },
+        "accurateBarriers": { "type": "boolean" },
+        "bcnToAstcFallback": { "type": "boolean" }
+      }
+    },
+    "screenMode": {
+      "type": "string",
+      "enum": ["tv_only", "gamepad_only", "pip", "dual_screen"]
+    },
+    "notes": {
+      "type": "string"
+    }
+  }
+}

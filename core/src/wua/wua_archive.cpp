@@ -1,0 +1,306 @@
+#include "unative/wua/wua_archive.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <filesystem>
+#include <unordered_set>
+#include <zarchive/zarchivereader.h>
+
+namespace unative {
+
+namespace {
+
+std::string to_lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+bool ends_with_ci(const std::string& str, const std::string& suffix) {
+    if (suffix.size() > str.size()) return false;
+    return to_lower(str.substr(str.size() - suffix.size())) == to_lower(suffix);
+}
+
+std::string extract_xml_tag(const std::string& xml, const std::string& tag) {
+    const std::string open_prefix = "<" + tag;
+    size_t start = xml.find(open_prefix);
+    if (start == std::string::npos) return {};
+    size_t open_end = xml.find('>', start + open_prefix.size());
+    if (open_end == std::string::npos) return {};
+    const std::string close_tag = "</" + tag + ">";
+    size_t close_pos = xml.find(close_tag, open_end + 1);
+    if (close_pos == std::string::npos) return {};
+    return xml.substr(open_end + 1, close_pos - (open_end + 1));
+}
+
+uint32_t parse_version_suffix(const std::string& folder_name) {
+    auto pos = folder_name.rfind("_v");
+    if (pos == std::string::npos) return 0;
+    try {
+        return static_cast<uint32_t>(std::stoul(folder_name.substr(pos + 2)));
+    } catch (...) {
+        return 0;
+    }
+}
+
+} // namespace
+
+WuaArchive::WuaArchive() = default;
+WuaArchive::~WuaArchive() = default;
+WuaArchive::WuaArchive(WuaArchive&&) noexcept = default;
+WuaArchive& WuaArchive::operator=(WuaArchive&&) noexcept = default;
+
+VoidResult WuaArchive::open(const std::string& file_path) {
+    close();
+    source_path_ = file_path;
+
+    std::filesystem::path fs_path(file_path);
+    ZArchiveReader* raw_reader = ZArchiveReader::OpenFromFile(fs_path);
+    if (!raw_reader) {
+        return VoidResult::err("Failed to open ZArchive (.wua) file: " + file_path);
+    }
+    reader_.reset(raw_reader);
+
+    auto scan_res = scan_title_roots();
+    if (!scan_res) {
+        close();
+        return scan_res;
+    }
+
+    parse_meta_xml();
+    discover_binaries();
+
+    Logger::info("WUA", "Opened '" + metadata_.title_name + "' [" + metadata_.title_id +
+                        "] v" + std::to_string(metadata_.title_version) +
+                        " (RPX: " + metadata_.main_rpx_path + ")");
+    return VoidResult::ok();
+}
+
+void WuaArchive::close() {
+    reader_.reset();
+    source_path_.clear();
+    base_root_.clear();
+    update_root_.clear();
+    dlc_root_.clear();
+    metadata_ = {};
+}
+
+VoidResult WuaArchive::scan_title_roots() {
+    const ZArchiveNodeHandle root = reader_->LookUp("/", false, true);
+    if (root == ZARCHIVE_INVALID_NODE) {
+        return VoidResult::err("Invalid ZArchive: missing root directory");
+    }
+
+    const uint32_t count = reader_->GetDirEntryCount(root);
+    uint32_t best_base_ver = 0;
+    uint32_t best_upd_ver = 0;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        ZArchiveReader::DirEntry entry{};
+        if (!reader_->GetDirEntry(root, i, entry) || !entry.isDirectory) {
+            continue;
+        }
+        const std::string name(entry.name);
+        const std::string lower = to_lower(name);
+
+        // Standard Wii U title prefixes inside .wua:
+        // 00050000 = Base Game, 0005000e = Update Patch, 0005000c = DLC
+        if (lower.rfind("00050000", 0) == 0) {
+            uint32_t ver = parse_version_suffix(name);
+            if (base_root_.empty() || ver >= best_base_ver) {
+                base_root_ = name;
+                best_base_ver = ver;
+                if (name.size() >= 16) {
+                    metadata_.title_id = name.substr(0, 16);
+                }
+            }
+        } else if (lower.rfind("0005000e", 0) == 0) {
+            uint32_t ver = parse_version_suffix(name);
+            if (update_root_.empty() || ver >= best_upd_ver) {
+                update_root_ = name;
+                best_upd_ver = ver;
+                metadata_.has_update = true;
+            }
+        } else if (lower.rfind("0005000c", 0) == 0) {
+            dlc_root_ = name;
+            metadata_.has_dlc = true;
+        }
+    }
+
+    // Fallback: if archive has code/content/meta directly at root (custom/homebrew WUA)
+    if (base_root_.empty()) {
+        if (reader_->LookUp("/code", false, true) != ZARCHIVE_INVALID_NODE) {
+            base_root_ = "";
+        } else {
+            return VoidResult::err("No Wii U title directory (00050000...) or /code folder found inside .wua");
+        }
+    }
+
+    metadata_.title_version = metadata_.has_update ? best_upd_ver : best_base_ver;
+    return VoidResult::ok();
+}
+
+void WuaArchive::parse_meta_xml() {
+    auto xml_res = read_virtual_file("meta/meta.xml");
+    if (!xml_res) {
+        metadata_.title_name = std::filesystem::path(source_path_).stem().string();
+        metadata_.short_name = metadata_.title_name;
+        return;
+    }
+
+    const std::string xml(xml_res.value->begin(), xml_res.value->end());
+    std::string tid = extract_xml_tag(xml, "title_id");
+    if (!tid.empty()) metadata_.title_id = tid;
+
+    std::string long_en = extract_xml_tag(xml, "longname_en");
+    std::string short_en = extract_xml_tag(xml, "shortname_en");
+    if (!long_en.empty()) {
+        std::replace(long_en.begin(), long_en.end(), '\n', ' ');
+        metadata_.title_name = long_en;
+    } else if (!short_en.empty()) {
+        metadata_.title_name = short_en;
+    } else {
+        metadata_.title_name = std::filesystem::path(source_path_).stem().string();
+    }
+    metadata_.short_name = !short_en.empty() ? short_en : metadata_.title_name;
+    metadata_.publisher = extract_xml_tag(xml, "publisher_en");
+    metadata_.product_code = extract_xml_tag(xml, "product_code");
+
+    const std::string ver_str = extract_xml_tag(xml, "title_version");
+    if (!ver_str.empty()) {
+        try {
+            metadata_.title_version = static_cast<uint32_t>(std::stoul(ver_str, nullptr, 10));
+        } catch (...) {}
+    }
+
+    const std::string sdk_str = extract_xml_tag(xml, "sdk_version");
+    if (!sdk_str.empty()) {
+        try {
+            metadata_.sdk_version = static_cast<uint32_t>(std::stoul(sdk_str, nullptr, 10));
+        } catch (...) {}
+    }
+}
+
+void WuaArchive::discover_binaries() {
+    auto code_files = list_virtual_dir("code");
+    for (const auto& f : code_files) {
+        if (ends_with_ci(f, ".rpx")) {
+            metadata_.main_rpx_path = "code/" + f;
+        } else if (ends_with_ci(f, ".rpl")) {
+            metadata_.rpl_paths.push_back("code/" + f);
+        }
+    }
+}
+
+Result<std::vector<uint8_t>> WuaArchive::read_raw_file(const std::string& archive_path) const {
+    if (!reader_) {
+        return Result<std::vector<uint8_t>>::err("WUA archive is not open");
+    }
+    const ZArchiveNodeHandle handle = reader_->LookUp(archive_path, true, false);
+    if (handle == ZARCHIVE_INVALID_NODE) {
+        return Result<std::vector<uint8_t>>::err("File not found in WUA: " + archive_path);
+    }
+    const uint64_t size = reader_->GetFileSize(handle);
+    std::vector<uint8_t> data(static_cast<size_t>(size));
+    if (size > 0) {
+        const uint64_t read_bytes = reader_->ReadFromFile(handle, 0, size, data.data());
+        if (read_bytes != size) {
+            return Result<std::vector<uint8_t>>::err("Short read from WUA for: " + archive_path);
+        }
+    }
+    return Result<std::vector<uint8_t>>::ok(std::move(data));
+}
+
+Result<std::vector<uint8_t>> WuaArchive::read_virtual_file(const std::string& relative_path) const {
+    if (!reader_) {
+        return Result<std::vector<uint8_t>>::err("WUA archive is not open");
+    }
+    std::string clean = relative_path;
+    while (!clean.empty() && (clean.front() == '/' || clean.front() == '\\')) {
+        clean.erase(clean.begin());
+    }
+    std::replace(clean.begin(), clean.end(), '\\', '/');
+
+    // Update overlay takes priority over base files
+    if (!update_root_.empty()) {
+        const std::string upd_path = "/" + update_root_ + "/" + clean;
+        if (reader_->LookUp(upd_path, true, false) != ZARCHIVE_INVALID_NODE) {
+            return read_raw_file(upd_path);
+        }
+    }
+
+    const std::string base_path = base_root_.empty() ? ("/" + clean) : ("/" + base_root_ + "/" + clean);
+    if (reader_->LookUp(base_path, true, false) != ZARCHIVE_INVALID_NODE) {
+        return read_raw_file(base_path);
+    }
+
+    if (!dlc_root_.empty()) {
+        const std::string dlc_path = "/" + dlc_root_ + "/" + clean;
+        if (reader_->LookUp(dlc_path, true, false) != ZARCHIVE_INVALID_NODE) {
+            return read_raw_file(dlc_path);
+        }
+    }
+
+    return Result<std::vector<uint8_t>>::err("Virtual file not found in WUA: " + clean);
+}
+
+bool WuaArchive::virtual_file_exists(const std::string& relative_path) const {
+    if (!reader_) return false;
+    std::string clean = relative_path;
+    while (!clean.empty() && (clean.front() == '/' || clean.front() == '\\')) {
+        clean.erase(clean.begin());
+    }
+    std::replace(clean.begin(), clean.end(), '\\', '/');
+
+    if (!update_root_.empty() &&
+        reader_->LookUp("/" + update_root_ + "/" + clean, true, false) != ZARCHIVE_INVALID_NODE) {
+        return true;
+    }
+    const std::string base_path = base_root_.empty() ? ("/" + clean) : ("/" + base_root_ + "/" + clean);
+    return reader_->LookUp(base_path, true, false) != ZARCHIVE_INVALID_NODE;
+}
+
+std::vector<std::string> WuaArchive::list_virtual_dir(const std::string& relative_dir) const {
+    std::vector<std::string> result;
+    if (!reader_) return result;
+
+    std::unordered_set<std::string> seen;
+    auto collect = [&](const std::string& root_prefix) {
+        const std::string full = root_prefix.empty() ? ("/" + relative_dir)
+                                                     : ("/" + root_prefix + "/" + relative_dir);
+        const ZArchiveNodeHandle dir = reader_->LookUp(full, false, true);
+        if (dir == ZARCHIVE_INVALID_NODE) return;
+        const uint32_t count = reader_->GetDirEntryCount(dir);
+        for (uint32_t i = 0; i < count; ++i) {
+            ZArchiveReader::DirEntry entry{};
+            if (reader_->GetDirEntry(dir, i, entry) && entry.isFile) {
+                std::string name(entry.name);
+                if (seen.insert(to_lower(name)).second) {
+                    result.push_back(std::move(name));
+                }
+            }
+        }
+    };
+
+    if (!update_root_.empty()) collect(update_root_);
+    collect(base_root_);
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
+Result<std::vector<uint8_t>> WuaArchive::read_main_rpx() const {
+    if (metadata_.main_rpx_path.empty()) {
+        return Result<std::vector<uint8_t>>::err("No .rpx executable found inside WUA code/ directory");
+    }
+    return read_virtual_file(metadata_.main_rpx_path);
+}
+
+Result<DecodedImageRGBA> WuaArchive::read_icon_rgba() const {
+    auto tga = read_virtual_file("meta/iconTex.tga");
+    if (!tga) {
+        return Result<DecodedImageRGBA>::err(tga.error_message);
+    }
+    return decode_tga_rgba(*tga.value);
+}
+
+} // namespace unative

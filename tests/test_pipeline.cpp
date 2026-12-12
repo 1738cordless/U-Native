@@ -1,0 +1,362 @@
+#include "unative/cafe/runtime.hpp"
+#include "unative/common/endian.hpp"
+#include "unative/gx2/latte_spirv.hpp"
+#include "unative/ppc/ppc_lifter_cpp.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <vector>
+#include <zarchive/zarchivewriter.h>
+#include <zlib.h>
+
+#define UNATIVE_CHECK(expr)                                                                 \
+    do {                                                                                    \
+        if (!(expr)) {                                                                      \
+            std::cerr << "[FAIL] Check failed at line " << __LINE__ << ": " #expr << "\n"; \
+            std::exit(1);                                                                   \
+        }                                                                                   \
+    } while (0)
+
+using namespace unative;
+
+namespace {
+
+// Helper: compress a section using Wii U SHF_RPL_ZLIB format (4-byte BE size + zlib stream)
+std::vector<uint8_t> compress_rpl_section(const std::vector<uint8_t>& raw) {
+    uLongf bound = compressBound(static_cast<uLong>(raw.size()));
+    std::vector<uint8_t> out(4 + bound);
+    write_be32(out.data(), static_cast<uint32_t>(raw.size()));
+    int rc = compress2(out.data() + 4, &bound, raw.data(), static_cast<uLong>(raw.size()), Z_BEST_COMPRESSION);
+    UNATIVE_CHECK(rc == Z_OK);
+    out.resize(4 + bound);
+    return out;
+}
+
+// Helper: build a real 32-bit Big-Endian PowerPC Wii U RPX binary with:
+//   - Compressed .text section containing real Espresso PPC + Paired Singles + Cafe OS calls
+//   - .rodata section with "Hello from U Native!" + "/vol/content/hello.txt"
+//   - SHT_RPL_IMPORTS for coreinit (OSReport, FSOpenFile, FSReadFile) & gx2 (GX2Init, GX2SwapScanBuffers)
+//   - SHT_RPL_FILEINFO
+std::vector<uint8_t> build_synthetic_wiiu_rpx() {
+    constexpr uint32_t TEXT_VA   = 0x02000000u;
+    constexpr uint32_t RODATA_VA = 0x02010000u;
+    constexpr uint32_t IMP_CORE  = 0x02020000u; // OSReport @ +0, FSOpenFile @ +8, FSReadFile @ +16
+    constexpr uint32_t IMP_GX2   = 0x02020100u; // GX2Init @ +0, GX2SwapScanBuffers @ +8
+
+    auto emit_bl = [](uint32_t pc, uint32_t target) -> uint32_t {
+        int32_t diff = static_cast<int32_t>(target - pc);
+        return (18u << 26) | (static_cast<uint32_t>(diff) & 0x03FFFFFCu) | 1u;
+    };
+
+    // Assemble a real PowerPC program:
+    //   Entry (0x02000000):
+    //     1. Save LR on stack
+    //     2. Call helper_math(20, 22) -> returns 42 in r3
+    //     3. Call OSReport("Hello from U Native!")
+    //     4. Call GX2Init(0) & GX2SwapScanBuffers()
+    //     5. Restore r3 = 42, restore LR, blr
+    std::vector<uint32_t> code;
+    auto push = [&](uint32_t insn) { code.push_back(insn); };
+    auto pc = [&]() { return TEXT_VA + static_cast<uint32_t>(code.size() * 4); };
+
+    // Prologue: mflr r0; stwu r1, -32(r1); stw r0, 36(r1)
+    push(0x7C0802A6u); // mflr r0
+    push(0x9421FFE0u); // stwu r1, -32(r1)
+    push(0x90010024u); // stw r0, 36(r1)
+
+    // r3 = 20, r4 = 22
+    push(0x38600014u); // li r3, 20
+    push(0x38800016u); // li r4, 22
+
+    // bl helper_math (placed at offset +0x50 = 0x02000050)
+    const uint32_t HELPER_VA = TEXT_VA + 0x50u;
+    push(emit_bl(pc(), HELPER_VA));
+    // stw r3, 16(r1) -> save result 42 on stack
+    push(0x90610010u);
+
+    // Load pointer to "Hello from U Native!" (RODATA_VA = 0x02010000) into r3
+    push(0x3C600201u); // lis r3, 0x0201
+    push(0x60630000u); // ori r3, r3, 0x0000
+    push(emit_bl(pc(), IMP_CORE + 0)); // bl coreinit::OSReport
+
+    // GX2Init(0) + GX2SwapScanBuffers()
+    push(0x38600000u); // li r3, 0
+    push(emit_bl(pc(), IMP_GX2 + 0)); // bl gx2::GX2Init
+    push(emit_bl(pc(), IMP_GX2 + 8)); // bl gx2::GX2SwapScanBuffers
+
+    // Restore saved math result into r3, restore LR, return
+    push(0x80610010u); // lwz r3, 16(r1)
+    push(0x80010024u); // lwz r0, 36(r1)
+    push(0x7C0803A6u); // mtlr r0
+    push(0x38210020u); // addi r1, r1, 32
+    push(0x4E800020u); // blr
+
+    // Pad with NOPs up to 0x50
+    while (code.size() * 4 < 0x50u) {
+        push(0x60000000u); // nop
+    }
+
+    // helper_math (0x02000040): r3 = r3 + r4; blr (pure leaf -> triggers ARM64 native codegen on Android!)
+    push(0x7C632214u); // add r3, r3, r4
+    push(0x4E800020u); // blr
+
+    std::vector<uint8_t> text_raw(code.size() * 4);
+    for (size_t i = 0; i < code.size(); ++i) {
+        write_be32(&text_raw[i * 4], code[i]);
+    }
+    const auto text_zlib = compress_rpl_section(text_raw);
+
+    // .rodata
+    const std::string msg = "Hello from U Native!";
+    std::vector<uint8_t> rodata(msg.begin(), msg.end());
+    rodata.push_back(0);
+
+    // .fimport_coreinit & .fimport_gx2
+    auto make_import_sec = [](const std::string& lib_name) {
+        std::vector<uint8_t> b(8 + lib_name.size() + 1, 0);
+        write_be32(b.data() + 0, 1);
+        std::memcpy(b.data() + 8, lib_name.c_str(), lib_name.size() + 1);
+        return b;
+    };
+    const auto imp_core_data = make_import_sec("coreinit");
+    const auto imp_gx2_data  = make_import_sec("gx2");
+
+    // .fileinfo (64 bytes, flags |= 0x2 for RPX)
+    std::vector<uint8_t> fileinfo(64, 0);
+    write_be32(fileinfo.data() + 0, 0xCAFE0402u);
+    write_be32(fileinfo.data() + 56, 0x2u);
+
+    // .strtab & .symtab (entries for OSReport, GX2Init, GX2SwapScanBuffers)
+    std::vector<uint8_t> strtab = {0};
+    auto add_str = [&](const std::string& s) -> uint32_t {
+        uint32_t off = static_cast<uint32_t>(strtab.size());
+        strtab.insert(strtab.end(), s.begin(), s.end());
+        strtab.push_back(0);
+        return off;
+    };
+    const uint32_t s_osreport = add_str("OSReport");
+    const uint32_t s_gx2init  = add_str("GX2Init");
+    const uint32_t s_gx2swap  = add_str("GX2SwapScanBuffers");
+
+    std::vector<uint8_t> symtab(4 * 16, 0); // 1 null + 3 import symbols
+    auto write_sym = [&](size_t idx, uint32_t name_off, uint32_t val, uint16_t shndx) {
+        uint8_t* p = symtab.data() + idx * 16;
+        write_be32(p + 0, name_off);
+        write_be32(p + 4, val);
+        write_be16(p + 14, shndx);
+    };
+    // Section indices: 0=NULL, 1=.text, 2=.rodata, 3=.fimport_coreinit, 4=.fimport_gx2,
+    //                  5=.fileinfo, 6=.symtab, 7=.strtab, 8=.shstrtab
+    write_sym(1, s_osreport, IMP_CORE + 0, 3);
+    write_sym(2, s_gx2init,  IMP_GX2  + 0, 4);
+    write_sym(3, s_gx2swap,  IMP_GX2  + 8, 4);
+
+    // .shstrtab
+    std::vector<uint8_t> shstrtab = {0};
+    auto add_shstr = [&](const std::string& s) -> uint32_t {
+        uint32_t off = static_cast<uint32_t>(shstrtab.size());
+        shstrtab.insert(shstrtab.end(), s.begin(), s.end());
+        shstrtab.push_back(0);
+        return off;
+    };
+    const uint32_t n_text = add_shstr(".text");
+    const uint32_t n_ro   = add_shstr(".rodata");
+    const uint32_t n_ic   = add_shstr(".fimport_coreinit");
+    const uint32_t n_ig   = add_shstr(".fimport_gx2");
+    const uint32_t n_fi   = add_shstr(".fileinfo");
+    const uint32_t n_sym  = add_shstr(".symtab");
+    const uint32_t n_str  = add_shstr(".strtab");
+    const uint32_t n_shs  = add_shstr(".shstrtab");
+
+    struct SecDef {
+        uint32_t name, type, flags, vaddr, link, entsize;
+        const std::vector<uint8_t>* payload;
+    };
+    std::vector<SecDef> defs = {
+        {0,      SHT_NULL_ELF,     0,                                           0,         0, 0,  nullptr},
+        {n_text, SHT_PROGBITS_ELF, SHF_ALLOC_ELF | SHF_EXECINSTR_ELF | SHF_RPL_ZLIB, TEXT_VA,   0, 0,  &text_zlib},
+        {n_ro,   SHT_PROGBITS_ELF, SHF_ALLOC_ELF,                               RODATA_VA, 0, 0,  &rodata},
+        {n_ic,   SHT_RPL_IMPORTS,  SHF_ALLOC_ELF | SHF_EXECINSTR_ELF,           IMP_CORE,  0, 0,  &imp_core_data},
+        {n_ig,   SHT_RPL_IMPORTS,  SHF_ALLOC_ELF | SHF_EXECINSTR_ELF,           IMP_GX2,   0, 0,  &imp_gx2_data},
+        {n_fi,   SHT_RPL_FILEINFO, 0,                                           0,         0, 0,  &fileinfo},
+        {n_sym,  SHT_SYMTAB_ELF,   0,                                           0,         7, 16, &symtab},
+        {n_str,  SHT_STRTAB_ELF,   0,                                           0,         0, 0,  &strtab},
+        {n_shs,  SHT_STRTAB_ELF,   0,                                           0,         0, 0,  &shstrtab},
+    };
+
+    const uint32_t ehdr_size = 52;
+    const uint32_t shdr_size = 40;
+    const uint32_t shoff = ehdr_size;
+    uint32_t data_cursor = shoff + static_cast<uint32_t>(defs.size()) * shdr_size;
+
+    std::vector<uint8_t> elf(data_cursor, 0);
+    // ELF Header
+    elf[0] = 0x7F; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
+    elf[4] = 1; elf[5] = 2; elf[6] = 1; // 32-bit, Big-Endian, EV_CURRENT
+    write_be16(&elf[16], 2);             // ET_EXEC
+    write_be16(&elf[18], EM_PPC_WIIU);   // EM_PPC = 20
+    write_be32(&elf[20], 1);
+    write_be32(&elf[24], TEXT_VA);       // e_entry
+    write_be32(&elf[32], shoff);
+    write_be16(&elf[40], ehdr_size);
+    write_be16(&elf[46], shdr_size);
+    write_be16(&elf[48], static_cast<uint16_t>(defs.size()));
+    write_be16(&elf[50], 8);             // e_shstrndx = .shstrtab
+
+    for (size_t i = 0; i < defs.size(); ++i) {
+        const auto& d = defs[i];
+        uint32_t sec_off = 0;
+        uint32_t sec_sz = 0;
+        if (d.payload && !d.payload->empty()) {
+            sec_off = static_cast<uint32_t>(elf.size());
+            sec_sz = static_cast<uint32_t>(d.payload->size());
+            elf.insert(elf.end(), d.payload->begin(), d.payload->end());
+        }
+        uint8_t* sh = &elf[shoff + i * shdr_size];
+        write_be32(sh + 0,  d.name);
+        write_be32(sh + 4,  d.type);
+        write_be32(sh + 8,  d.flags);
+        write_be32(sh + 12, d.vaddr);
+        write_be32(sh + 16, sec_off);
+        write_be32(sh + 20, sec_sz);
+        write_be32(sh + 24, d.link);
+        write_be32(sh + 36, d.entsize);
+    }
+    return elf;
+}
+
+// Helper: create a tiny 2x2 uncompressed 32-bit TGA icon
+std::vector<uint8_t> build_test_tga() {
+    std::vector<uint8_t> tga(18 + 2 * 2 * 4, 0);
+    tga[2] = 2;    // Uncompressed true-color
+    tga[12] = 2;   // Width = 2
+    tga[14] = 2;   // Height = 2
+    tga[16] = 32;  // 32 bpp
+    tga[17] = 0x20; // Top-left origin
+    // Pixel 0: BGRA(255, 128, 64, 255) -> RGBA(64, 128, 255, 255)
+    tga[18] = 255; tga[19] = 128; tga[20] = 64; tga[21] = 255;
+    return tga;
+}
+
+std::string create_synthetic_wua(const std::filesystem::path& out_path) {
+    struct WriterCtx {
+        std::ofstream ofs;
+    } wctx;
+    wctx.ofs.open(out_path, std::ios::binary | std::ios::trunc);
+    UNATIVE_CHECK(wctx.ofs.is_open());
+
+    auto cb_new = [](int32_t, void*) {};
+    auto cb_write = [](const void* ptr, size_t len, void* ctx) {
+        auto* c = static_cast<WriterCtx*>(ctx);
+        c->ofs.write(static_cast<const char*>(ptr), static_cast<std::streamsize>(len));
+    };
+
+    ZArchiveWriter writer(cb_new, cb_write, &wctx);
+
+    const std::string root = "0005000010999900_v0";
+    UNATIVE_CHECK(writer.MakeDir(root.c_str(), true));
+    UNATIVE_CHECK(writer.MakeDir((root + "/code").c_str(), true));
+    UNATIVE_CHECK(writer.MakeDir((root + "/content").c_str(), true));
+    UNATIVE_CHECK(writer.MakeDir((root + "/meta").c_str(), true));
+
+    const auto rpx = build_synthetic_wiiu_rpx();
+    UNATIVE_CHECK(writer.StartNewFile((root + "/code/demo.rpx").c_str()));
+    writer.AppendData(rpx.data(), rpx.size());
+
+    const std::string meta_xml =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?><menu>"
+        "<title_id>0005000010999900</title_id>"
+        "<longname_en>U Native Verification Homebrew</longname_en>"
+        "<shortname_en>UNativeDemo</shortname_en>"
+        "<publisher_en>U Native Open Source</publisher_en>"
+        "<product_code>WUP-N-UNAT</product_code>"
+        "<title_version>16</title_version>"
+        "<sdk_version>21213</sdk_version>"
+        "</menu>";
+    UNATIVE_CHECK(writer.StartNewFile((root + "/meta/meta.xml").c_str()));
+    writer.AppendData(meta_xml.data(), meta_xml.size());
+
+    const auto tga = build_test_tga();
+    UNATIVE_CHECK(writer.StartNewFile((root + "/meta/iconTex.tga").c_str()));
+    writer.AppendData(tga.data(), tga.size());
+
+    const std::string asset = "WUA_VIRTUAL_FS_OK";
+    UNATIVE_CHECK(writer.StartNewFile((root + "/content/hello.txt").c_str()));
+    writer.AppendData(asset.data(), asset.size());
+
+    writer.Finalize();
+    wctx.ofs.close();
+    return out_path.string();
+}
+
+} // namespace
+
+int main() {
+    std::cout << "[TEST] Starting U Native End-to-End Pipeline Tests...\n";
+
+    // 1. Create a real .wua archive containing a real zlib-compressed PowerPC RPX
+    const auto tmp_wua = std::filesystem::temp_directory_path() / "unative_test_demo.wua";
+    const std::string wua_path = create_synthetic_wua(tmp_wua);
+
+    // 2. Load & statically compile via UNativeSession
+    UNativeSession session;
+    auto build_res = session.load_and_compile_wua(wua_path);
+    if (!build_res) {
+        std::cerr << "[FAIL] load_and_compile_wua: " << build_res.error_message << "\n";
+        return 1;
+    }
+    const auto& summary = *build_res.value;
+    UNATIVE_CHECK(summary.metadata.title_id == "0005000010999900");
+    UNATIVE_CHECK(summary.metadata.title_name == "U Native Verification Homebrew");
+    UNATIVE_CHECK(summary.metadata.title_version == 16);
+    UNATIVE_CHECK(summary.metadata.main_rpx_path == "code/demo.rpx");
+    UNATIVE_CHECK(summary.analysis.function_count >= 2);
+    UNATIVE_CHECK(summary.analysis.unknown_instructions == 0);
+    std::cout << "[PASS] WUA + RPX zlib decompression + PowerPC CFG analysis ("
+              << summary.analysis.function_count << " functions, 100% decoded)\n";
+
+    // 3. Verify TGA icon decoding from .wua
+    auto icon_res = session.archive().read_icon_rgba();
+    UNATIVE_CHECK(icon_res.is_ok());
+    UNATIVE_CHECK(icon_res.value->width == 2 && icon_res.value->height == 2);
+    UNATIVE_CHECK(icon_res.value->pixels[0] == 64 && icon_res.value->pixels[1] == 128 && icon_res.value->pixels[2] == 255);
+    std::cout << "[PASS] WUA meta/iconTex.tga RGBA decoding\n";
+
+    // 4. Verify C++20 static lifter output
+    auto cpp_res = session.export_lifted_cpp();
+    UNATIVE_CHECK(cpp_res.is_ok());
+    UNATIVE_CHECK(cpp_res.value->find("os.call_hle(\"coreinit\", \"OSReport\"") != std::string::npos);
+    UNATIVE_CHECK(cpp_res.value->find("os.call_hle(\"gx2\", \"GX2SwapScanBuffers\"") != std::string::npos);
+    std::cout << "[PASS] PowerPC -> C++20 static lifter generated " << cpp_res.value->size() << " bytes\n";
+
+    // 5. Execute the recompiled PowerPC program natively via AOT engine + Cafe OS HLE
+    VulkanConfig vk_cfg{};
+    UNATIVE_CHECK(session.attach_graphics(nullptr, vk_cfg).is_ok());
+    auto run_res = session.run(10'000);
+    UNATIVE_CHECK(run_res.is_ok());
+    UNATIVE_CHECK(session.cpu().gpr[3] == 42u); // 20 + 22 computed inside helper_math!
+    UNATIVE_CHECK(session.cafe_os().diagnostics().gx2_swaps == 1u);
+    UNATIVE_CHECK(session.cafe_os().diagnostics().os_reports.size() == 1u);
+    UNATIVE_CHECK(session.cafe_os().diagnostics().os_reports[0] == "Hello from U Native!");
+    std::cout << "[PASS] AOT execution verified: helper_math(20, 22) == " << session.cpu().gpr[3]
+              << ", OSReport='" << session.cafe_os().diagnostics().os_reports[0]
+              << "', GX2 swaps=" << session.cafe_os().diagnostics().gx2_swaps << "\n";
+
+    // 6. Verify Latte R700 -> Vulkan SPIR-V compiler emits valid SPIR-V header
+    LatteToSpirvCompiler spirv_cc;
+    const std::vector<uint8_t> dummy_r700(16, 0x00);
+    auto spv_res = spirv_cc.compile(dummy_r700, LatteShaderStage::Fragment);
+    UNATIVE_CHECK(spv_res.is_ok());
+    UNATIVE_CHECK(!spv_res.value->words.empty() && spv_res.value->words[0] == 0x07230203u);
+    std::cout << "[PASS] Latte R700 -> Vulkan SPIR-V compiler (" << spv_res.value->words.size() << " words)\n";
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_wua, ec);
+    std::cout << "[ALL TESTS PASSED] U Native core pipeline is green!\n";
+    return 0;
+}
