@@ -251,7 +251,7 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeStartWithSurface(
     g_runtime_running.store(true);
     g_game_thread = std::thread([] {
         if (g_session) {
-            auto run_res = g_session->run(500'000'000ull);
+            auto run_res = g_session->run(UINT64_MAX);
             std::lock_guard<std::mutex> sl(g_status_mutex);
             if (!run_res) {
                 unative::Logger::warn("Runtime", "Execution stopped: " + run_res.error_message);

@@ -100,6 +100,7 @@ fun LibraryScreen(
     onBuildClick: (WuaGameEntry) -> Unit = {},
     onPlayClick: (WuaGameEntry) -> Unit = {},
     onOpenBuildTabForGame: (WuaGameEntry) -> Unit = onBuildClick,
+    onSelectGame: (WuaGameEntry) -> Unit = {},
     onDismissBanner: () -> Unit = {}
 ) {
     val palette = LocalUNativeColors.current
@@ -351,9 +352,9 @@ fun LibraryScreen(
                     LazyVerticalGrid(
                         state = gridState,
                         columns = gridColumns,
-                        horizontalArrangement = Arrangement.spacedBy(if (isLandscape) 14.dp else 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(if (isLandscape) 14.dp else 12.dp),
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(if (isLandscape) 16.dp else 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(if (isLandscape) 16.dp else 14.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f)
@@ -515,7 +516,10 @@ fun LibraryScreen(
                 detailsGame = null
                 onOpenBuildTabForGame(game)
             },
-            onShareLogsClick = onShareLogsClick
+            onShareLogsClick = {
+                onSelectGame(game)
+                onShareLogsClick()
+            }
         )
     }
 }
@@ -543,19 +547,20 @@ private fun ConsoleGameTile(
         modifier = modifier
             .fillMaxWidth()
             .aspectRatio(1f)
-            .shadow(
-                elevation = if (isSelected) 10.dp else 5.dp,
-                shape = outerShape,
-                ambientColor = Color.Black.copy(alpha = if (palette.isDark) 0.42f else 0.13f),
-                spotColor = Color.Black.copy(alpha = if (palette.isDark) 0.42f else 0.13f)
-            )
             .consoleFocusable(
                 cornerRadius = 19.dp,
-                scaleOnFocus = 1.045f,
+                scaleOnFocus = 1.04f,
                 isSelected = isSelected,
-                breatheWhenSelected = true,
+                breatheWhenSelected = false,
                 onFocused = onFocused,
                 onClick = onClick
+            )
+            .shadow(
+                elevation = if (isSelected) 9.dp else 4.dp,
+                shape = outerShape,
+                clip = false,
+                ambientColor = Color.Black.copy(alpha = if (palette.isDark) 0.42f else 0.13f),
+                spotColor = Color.Black.copy(alpha = if (palette.isDark) 0.42f else 0.13f)
             )
             .background(palette.tileFrame, outerShape)
             .border(1.dp, palette.glassBorder, outerShape)

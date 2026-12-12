@@ -11,6 +11,8 @@
 
 namespace unative {
 
+class GuestMemory;
+
 enum class Gx2SurfaceFormat : uint32_t {
     UNORM_R8_G8_B8_A8     = 0x001A,
     SRGB_R8_G8_B8_A8      = 0x041A,
@@ -76,6 +78,20 @@ struct Gx2AttribBufferBinding {
     uint32_t stride = 0;
 };
 
+struct Gx2AttribStreamInfo {
+    uint32_t location = 0;
+    uint32_t buffer = 0;
+    uint32_t offset = 0;
+    uint32_t format = 0;
+    uint32_t endian_swap = 0;
+};
+
+// Matches VulkanBackend's 32-byte vertex input layout (loc 0 = vec4 pos, loc 1 = vec4 color)
+struct Gx2RenderVertex {
+    float pos[4]   = {0.0f, 0.0f, 0.0f, 1.0f};
+    float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+};
+
 struct Gx2DrawCommand {
     Gx2PrimitiveMode mode = Gx2PrimitiveMode::Triangles;
     uint32_t count = 0;
@@ -88,14 +104,15 @@ struct Gx2DrawCommand {
 struct Gx2Stats {
     uint64_t frame_count = 0;
     uint64_t draw_calls = 0;
+    uint64_t vertices_submitted = 0;
     uint64_t shader_compilations = 0;
     uint64_t shader_cache_hits = 0;
     uint64_t clear_calls = 0;
 };
 
-// Clean-room GX2 (Wii U Latte GPU) state tracker & presentation interface.
-// Tracks render targets, Latte R700 shaders (compiled to SPIR-V on demand),
-// vertex attribute bindings, and per-frame draw commands for VulkanBackend.
+// Clean-room GX2 (Wii U Latte GPU) state tracker, vertex assembler & presentation interface.
+// Translates GX2 attribute buffers, fetch shaders, uniforms, and indexed/non-indexed draw calls
+// into Vulkan triangle lists for VulkanBackend.
 class Gx2State {
 public:
     using SwapCallback = std::function<void(const Gx2State&)>;
@@ -108,9 +125,15 @@ public:
     void set_color_buffer(const Gx2RenderTargetInfo& rt);
     void set_depth_buffer(const Gx2RenderTargetInfo& rt);
     void set_attrib_buffer(uint32_t slot, uint32_t addr, uint32_t size, uint32_t stride);
+    void register_fetch_shader(uint32_t fetch_va, std::vector<Gx2AttribStreamInfo> attribs);
+    void set_fetch_shader(uint32_t fetch_va);
+    void set_vertex_uniform_reg(uint32_t offset, std::span<const float> values);
+    void set_pixel_uniform_reg(uint32_t offset, std::span<const float> values);
     void bind_vertex_shader(std::span<const uint8_t> latte_bytecode);
     void bind_pixel_shader(std::span<const uint8_t> latte_bytecode);
     void draw_ex(Gx2PrimitiveMode mode, uint32_t count, uint32_t first_vertex, bool indexed = false);
+    void submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32_t count,
+                     uint32_t first_vertex, bool indexed, uint32_t index_type, uint32_t indices_va);
     void swap_scan_buffers();
     void set_swap_callback(SwapCallback cb) { on_swap_ = std::move(cb); }
 
@@ -120,6 +143,7 @@ public:
     [[nodiscard]] const Gx2Scissor& scissor() const noexcept { return scissor_; }
     [[nodiscard]] const Gx2RenderTargetInfo& color_buffer() const noexcept { return color_buffer_; }
     [[nodiscard]] const std::vector<Gx2DrawCommand>& pending_draws() const noexcept { return pending_draws_; }
+    [[nodiscard]] const std::vector<Gx2RenderVertex>& frame_vertices() const noexcept { return frame_vertices_; }
     [[nodiscard]] const SpirvModule* find_cached_shader(uint64_t hash) const;
     [[nodiscard]] const Gx2Stats& stats() const noexcept { return stats_; }
 
@@ -133,11 +157,17 @@ private:
     Gx2RenderTargetInfo color_buffer_{};
     Gx2RenderTargetInfo depth_buffer_{};
     std::array<Gx2AttribBufferBinding, 16> attrib_buffers_{};
+    std::unordered_map<uint32_t, std::vector<Gx2AttribStreamInfo>> fetch_shaders_;
+    uint32_t active_fetch_shader_va_ = 0;
+    std::array<float, 1024> vs_uniform_regs_{};
+    std::array<float, 1024> ps_uniform_regs_{};
+    bool has_vs_uniforms_ = false;
     uint64_t active_vs_hash_ = 0;
     uint64_t active_ps_hash_ = 0;
     LatteToSpirvCompiler shader_compiler_{};
     std::unordered_map<uint64_t, SpirvModule> shader_cache_;
     std::vector<Gx2DrawCommand> pending_draws_;
+    std::vector<Gx2RenderVertex> frame_vertices_;
     Gx2Stats stats_{};
     SwapCallback on_swap_;
 };

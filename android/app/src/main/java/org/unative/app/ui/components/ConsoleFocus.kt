@@ -26,7 +26,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
@@ -95,20 +95,19 @@ fun Modifier.consoleFocusable(
     val showBreathingCursor = isFocused || (breatheWhenSelected && isSelected)
 
     val scale by animateFloatAsState(
-        targetValue = if (isFocused) scaleOnFocus else if (breatheWhenSelected && isSelected) 1.018f else 1f,
+        targetValue = if (isFocused) scaleOnFocus else if (breatheWhenSelected && isSelected) 1.02f else 1f,
         animationSpec = spring(
-            dampingRatio = Spring.DampingRatioLowBouncy,
-            stiffness = Spring.StiffnessMedium
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow
         ),
         label = "consoleFocusScale"
     )
-
-    val shape = RoundedCornerShape(cornerRadius)
 
     this
         .graphicsLayer {
             scaleX = scale
             scaleY = scale
+            clip = false
         }
         .onFocusChanged { state ->
             if (state.isFocused) onFocused?.invoke()
@@ -129,50 +128,42 @@ fun Modifier.consoleFocusable(
                 false
             }
         }
-        .drawBehind {
+        .drawWithContent {
+            // Draw the tile/button content FIRST, then draw the breathing cyan cursor ON TOP so it is NEVER covered!
+            drawContent()
             val cr = CornerRadius(cornerRadius.toPx(), cornerRadius.toPx())
             if (showBreathingCursor) {
-                // Read shared breath phase strictly inside drawBehind (zero recomposition!)
                 val b = breathState.value
-                val outerSpread = (3.5f + b * 2.8f).dp.toPx()
-                val midSpread = (1.6f + b * 1.1f).dp.toPx()
+                val outerSpread = (3.5f + b * 3.0f).dp.toPx()
                 val strokeColor = lerp(palette.focusRingPrimary, UNativeCyanGlow, b * 0.65f)
-                val outerAlpha = if (isFocused) 0.20f + b * 0.18f else 0.14f + b * 0.12f
+                val outerAlpha = if (isFocused) 0.24f + b * 0.20f else 0.16f + b * 0.14f
 
-                // Soft outer breathing cyan aura (Reference Image 2 style)
+                // Soft breathing cyan outer halo
                 drawRoundRect(
                     color = palette.focusRingPrimary.copy(alpha = outerAlpha),
                     topLeft = Offset(-outerSpread, -outerSpread),
                     size = Size(size.width + outerSpread * 2f, size.height + outerSpread * 2f),
-                    cornerRadius = CornerRadius(cr.x + outerSpread, cr.y + outerSpread)
+                    cornerRadius = CornerRadius(cr.x + outerSpread, cr.y + outerSpread),
+                    style = Stroke(width = (3.5f + b * 1.5f).dp.toPx())
                 )
-                // Secondary tight soft bloom
+                // Crisp, unmistakable breathing cyan outline around the perimeter
                 drawRoundRect(
-                    color = strokeColor.copy(alpha = 0.34f + b * 0.18f),
-                    topLeft = Offset(-midSpread, -midSpread),
-                    size = Size(size.width + midSpread * 2f, size.height + midSpread * 2f),
-                    cornerRadius = CornerRadius(cr.x + midSpread, cr.y + midSpread),
-                    style = Stroke(width = 2.dp.toPx())
-                )
-                // Crisp breathing cyan inner ring
-                drawRoundRect(
-                    color = strokeColor.copy(alpha = 0.85f + b * 0.15f),
-                    topLeft = Offset(-1.2.dp.toPx(), -1.2.dp.toPx()),
-                    size = Size(size.width + 2.4.dp.toPx(), size.height + 2.4.dp.toPx()),
-                    cornerRadius = CornerRadius(cr.x + 1.2.dp.toPx(), cr.y + 1.2.dp.toPx()),
-                    style = Stroke(width = 2.6.dp.toPx())
+                    color = strokeColor.copy(alpha = 0.90f + b * 0.10f),
+                    topLeft = Offset(-0.8.dp.toPx(), -0.8.dp.toPx()),
+                    size = Size(size.width + 1.6.dp.toPx(), size.height + 1.6.dp.toPx()),
+                    cornerRadius = CornerRadius(cr.x + 0.8.dp.toPx(), cr.y + 0.8.dp.toPx()),
+                    style = Stroke(width = 3.2.dp.toPx())
                 )
             } else if (isSelected) {
                 drawRoundRect(
-                    color = palette.focusRingPrimary.copy(alpha = 0.78f),
-                    topLeft = Offset(-1.dp.toPx(), -1.dp.toPx()),
-                    size = Size(size.width + 2.dp.toPx(), size.height + 2.dp.toPx()),
-                    cornerRadius = CornerRadius(cr.x + 1.dp.toPx(), cr.y + 1.dp.toPx()),
-                    style = Stroke(width = 2.dp.toPx())
+                    color = palette.focusRingPrimary.copy(alpha = 0.72f),
+                    topLeft = Offset.Zero,
+                    size = size,
+                    cornerRadius = cr,
+                    style = Stroke(width = 2.2.dp.toPx())
                 )
             }
         }
-        .clip(shape)
         .then(
             if (onClick != null) {
                 Modifier.clickable(

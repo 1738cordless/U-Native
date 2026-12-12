@@ -202,6 +202,7 @@ fun UNativeAppShell(
                                         onBuildClick = onBuildClick,
                                         onPlayClick = onPlayClick,
                                         onOpenBuildTabForGame = onOpenBuildTabForGame,
+                                        onSelectGame = onSelectGame,
                                         onDismissBanner = onDismissBanner
                                     )
                                     1 -> BuildScreen(

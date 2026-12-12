@@ -16,6 +16,7 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -23,24 +24,25 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -55,12 +57,15 @@ import org.unative.app.model.AppThemeMode
 import org.unative.app.model.OverlayVisibilityMode
 import org.unative.app.model.ScreenMode
 import org.unative.app.nativebridge.UNativeBridge
+import org.unative.app.ui.components.ConsolePrimaryButton
+import org.unative.app.ui.components.ConsoleSecondaryButton
 import org.unative.app.ui.components.GamePadOverlay
 import org.unative.app.ui.components.InGameMenuCommand
 import org.unative.app.ui.components.InGameMenuCommandEvent
 import org.unative.app.ui.components.InGameRightDrawerHost
 import org.unative.app.ui.components.ProvideCursorBreath
 import org.unative.app.ui.state.PlaytimeStore
+import org.unative.app.ui.theme.UNativeCyan
 import org.unative.app.ui.theme.UNativeTheme
 import org.unative.app.util.LogShareHelper
 
@@ -95,6 +100,7 @@ class GameActivity : ComponentActivity(), SensorEventListener {
     private var drawerCommandSeq: Long = 0L
     private var lastDrawerStickCmd: InGameMenuCommand? = null
     private var lastDrawerStickMs: Long = 0L
+    private var drawerStickRepeating: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -230,116 +236,115 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                         }
                     )
 
-                    // Live Boot Console Overlay: stays visible only until the game swaps its first real GX2 frame.
-                    // Prevents a silent black screen while booting or if a title halts early in Alpha!
+                    // Clean, minimal console boot screen while waiting for the first Vulkan frame
                     if (runtimeStatus.gx2Frames == 0L && !isDrawerOpen) {
                         val stoppedEarly = !runtimeStatus.running && (runtimeStatus.halted || runtimeStatus.instructions > 0L)
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .background(Color(0xD9070D19))
-                                .padding(24.dp),
-                            contentAlignment = Alignment.Center
+                                .background(Color(0xFF0C1018))
+                                .displayCutoutPadding()
+                                .padding(horizontal = 36.dp, vertical = 28.dp)
                         ) {
+                            // Centered minimal title & status
                             Column(
                                 modifier = Modifier
-                                    .widthIn(max = 520.dp)
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(22.dp))
-                                    .background(Color(0xEE0F192E))
-                                    .border(1.dp, Color(0x5538BDF8), RoundedCornerShape(22.dp))
-                                    .padding(20.dp),
+                                    .align(Alignment.Center)
+                                    .widthIn(max = 520.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    if (!stoppedEarly) {
-                                        CircularProgressIndicator(
-                                            color = Color(0xFF38BDF8),
-                                            strokeWidth = 3.dp,
-                                            modifier = Modifier.height(22.dp).widthIn(max = 22.dp)
+                                Image(
+                                    painter = painterResource(R.drawable.ic_launcher_art),
+                                    contentDescription = "U Native",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
+                                )
+                                Text(
+                                    text = titleName,
+                                    color = Color(0xFFF1F5F9),
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (stoppedEarly) {
+                                        runtimeStatus.status.ifBlank { "Stopped before first frame" }
+                                    } else {
+                                        "Starting..."
+                                    },
+                                    color = if (stoppedEarly) Color(0xFFF5A524) else Color(0xFF8FA0B8),
+                                    fontSize = 13.sp,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+
+                                if (stoppedEarly) {
+                                    Spacer(Modifier.height(6.dp))
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        ConsolePrimaryButton(
+                                            text = "Share Log",
+                                            onClick = {
+                                                LogShareHelper.shareDiagnosticsLog(
+                                                    this@GameActivity,
+                                                    titleTag = titleName
+                                                )
+                                            }
                                         )
-                                    }
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = titleName,
-                                            color = Color.White,
-                                            fontSize = 16.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = if (stoppedEarly) "Alpha Boot Stopped Before First Frame" else "Booting Native Game...",
-                                            color = if (stoppedEarly) Color(0xFFFBBF24) else Color(0xFF38BDF8),
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold
+                                        ConsoleSecondaryButton(
+                                            text = "Back to Library",
+                                            onClick = {
+                                                flushPlaytime()
+                                                finish()
+                                            }
                                         )
                                     }
                                 }
+                            }
 
-                                if (runtimeStatus.gpu.isNotBlank()) {
+                            // Clean bottom progress bar + single quiet stats strip
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .widthIn(max = 560.dp)
+                                    .fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (!stoppedEarly) {
+                                    LinearProgressIndicator(
+                                        color = UNativeCyan,
+                                        trackColor = Color(0xFF1F293B),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(3.dp)
+                                            .clip(RoundedCornerShape(999.dp))
+                                    )
+                                }
+
+                                val statParts = buildList {
+                                    if (runtimeStatus.gpu.isNotBlank()) add(runtimeStatus.gpu)
+                                    if (runtimeStatus.instructions > 0L) add("${formatCompactCount(runtimeStatus.instructions)} ops")
+                                    if (runtimeStatus.hleCalls > 0L) add("${formatCompactCount(runtimeStatus.hleCalls)} calls")
+                                    if (runtimeStatus.fsReads > 0L) add("${runtimeStatus.fsReads} files")
+                                }
+                                if (statParts.isNotEmpty()) {
                                     Text(
-                                        text = "GPU: ${runtimeStatus.gpu}",
-                                        color = Color(0xFF94A3B8),
+                                        text = statParts.joinToString("  •  "),
+                                        color = Color(0xFF6B7D96),
                                         fontSize = 11.5.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                }
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text("PPC Insns: ${runtimeStatus.instructions}", color = Color(0xFFE2E8F0), fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
-                                    Text("Cafe OS: ${runtimeStatus.hleCalls}", color = Color(0xFFE2E8F0), fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
-                                    Text("WUA Files: ${runtimeStatus.fsReads}", color = Color(0xFFE2E8F0), fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
-                                }
-
-                                val detailLine = when {
-                                    stoppedEarly && runtimeStatus.status.isNotBlank() -> runtimeStatus.status
-                                    runtimeStatus.lastReport.isNotBlank() -> "> ${runtimeStatus.lastReport}"
-                                    else -> runtimeStatus.status.ifBlank { "Waiting for GX2SwapScanBuffers..." }
-                                }
-                                Text(
-                                    text = detailLine,
-                                    color = if (stoppedEarly) Color(0xFFFCA5A5) else Color(0xFFCBD5E1),
-                                    fontSize = 11.5.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    maxLines = 3,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(Color(0x88050A14))
-                                        .padding(10.dp)
-                                )
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    Button(
-                                        onClick = {
-                                            LogShareHelper.shareDiagnosticsLog(this@GameActivity, titleTag = titleId)
-                                        },
-                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0EA5E9)),
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Text("Share Logs", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
-                                    }
-                                    OutlinedButton(
-                                        onClick = {
-                                            flushPlaytime()
-                                            finish()
-                                        },
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Text("Back to Library", color = Color.White, fontSize = 12.5.sp)
-                                    }
                                 }
                             }
                         }
@@ -399,7 +404,7 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                         },
                         onPerfHudToggled = { show -> showPerfHud = show },
                         onShareLogsClick = {
-                            LogShareHelper.shareDiagnosticsLog(this@GameActivity, titleTag = titleId)
+                            LogShareHelper.shareDiagnosticsLog(this@GameActivity, titleTag = titleName)
                         },
                         onExitToLibraryClick = {
                             flushPlaytime()
@@ -551,6 +556,12 @@ class GameActivity : ComponentActivity(), SensorEventListener {
         return super.dispatchKeyEvent(event)
     }
 
+    private fun formatCompactCount(n: Long): String = when {
+        n >= 1_000_000L -> "${"%.1f".format(n / 1_000_000.0)}M"
+        n >= 1_000L -> "${"%.1f".format(n / 1_000.0)}K"
+        else -> "$n"
+    }
+
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         if (drawerOpenState.value) {
             val isGamepad = (event.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
@@ -563,21 +574,41 @@ class GameActivity : ComponentActivity(), SensorEventListener {
 
                 val x = if (kotlin.math.abs(hatX) > kotlin.math.abs(axisX)) hatX else axisX
                 val y = if (kotlin.math.abs(hatY) > kotlin.math.abs(axisY)) hatY else axisY
+                val maxAxis = maxOf(kotlin.math.abs(x), kotlin.math.abs(y))
+
+                if (maxAxis < 0.30f) {
+                    lastDrawerStickCmd = null
+                    drawerStickRepeating = false
+                    return true
+                }
+                if (maxAxis < 0.65f && lastDrawerStickCmd == null) {
+                    return true
+                }
 
                 val cmd = when {
-                    kotlin.math.abs(y) >= kotlin.math.abs(x) && y < -0.55f -> InGameMenuCommand.UP
-                    kotlin.math.abs(y) >= kotlin.math.abs(x) && y > 0.55f -> InGameMenuCommand.DOWN
-                    x < -0.55f -> InGameMenuCommand.LEFT
-                    x > 0.55f -> InGameMenuCommand.RIGHT
+                    kotlin.math.abs(y) >= kotlin.math.abs(x) && y < -0.65f -> InGameMenuCommand.UP
+                    kotlin.math.abs(y) >= kotlin.math.abs(x) && y > 0.65f -> InGameMenuCommand.DOWN
+                    x < -0.65f -> InGameMenuCommand.LEFT
+                    x > 0.65f -> InGameMenuCommand.RIGHT
                     else -> null
                 }
 
-                if (cmd == null) {
-                    lastDrawerStickCmd = null
-                } else {
+                if (cmd != null) {
                     val now = SystemClock.uptimeMillis()
-                    val threshold = if (cmd == lastDrawerStickCmd) 155L else 0L
-                    if (now - lastDrawerStickMs >= threshold) {
+                    val elapsed = now - lastDrawerStickMs
+                    val shouldFire = when {
+                        cmd != lastDrawerStickCmd -> {
+                            drawerStickRepeating = false
+                            true
+                        }
+                        !drawerStickRepeating && elapsed >= 340L -> {
+                            drawerStickRepeating = true
+                            true
+                        }
+                        drawerStickRepeating && elapsed >= 155L -> true
+                        else -> false
+                    }
+                    if (shouldFire) {
                         lastDrawerStickCmd = cmd
                         lastDrawerStickMs = now
                         emitDrawerCommand(cmd)

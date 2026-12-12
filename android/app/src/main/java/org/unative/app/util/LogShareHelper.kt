@@ -79,10 +79,16 @@ object LogShareHelper {
         return sb.toString()
     }
 
-    // Writes a clean .txt diagnostic report and launches Android's Share Sheet
+    // Writes a clean .txt diagnostic report named after the game and launches Android's Share Sheet
     // (works directly with Google Drive, Discord, Email, Nearby Share, etc.).
     fun shareDiagnosticsLog(context: Context, titleTag: String = "session", extraNotes: String = "") {
-        val safeTag = titleTag.replace(Regex("[^A-Za-z0-9_-]"), "_").take(32).ifBlank { "session" }
+        val safeTag = titleTag
+            .trim()
+            .replace(Regex("[^A-Za-z0-9]+"), "_")
+            .trim('_')
+            .take(48)
+            .ifBlank { "session" }
+        val readableTitle = titleTag.trim().ifBlank { "Session" }
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val logDir = File(context.cacheDir, "logs").apply { mkdirs() }
         val reportFile = File(logDir, "UNative_Log_${safeTag}_${stamp}.txt")
@@ -96,11 +102,11 @@ object LogShareHelper {
 
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, "U Native Diagnostic Log ($safeTag)")
+            putExtra(Intent.EXTRA_SUBJECT, "U Native Log - $readableTitle")
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        val chooser = Intent.createChooser(shareIntent, "Share U Native Logs (Google Drive / etc.)")
+        val chooser = Intent.createChooser(shareIntent, "Share Log ($readableTitle)")
         chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(chooser)
     }

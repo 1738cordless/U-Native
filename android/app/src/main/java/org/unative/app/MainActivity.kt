@@ -72,6 +72,8 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private var inputManager: InputManager? = null
     private var lastStickNavDir = 0
     private var lastStickNavMs = 0L
+    private var stickHoldRepeating = false
+    private var lastDpadRepeatMs = 0L
 
     private val pickWuaLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -257,7 +259,21 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         inputManager?.unregisterInputDeviceListener(this)
     }
 
-    // Butter-smooth Left Analog Stick & Hat D-Pad menu navigation for all Android handhelds & gamepads
+    // Calm, console-grade D-Pad repeat pacing so holding a direction glides steadily without overshooting
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val isDpad = event.keyCode == KeyEvent.KEYCODE_DPAD_UP ||
+            event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
+            event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
+            event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+        if (isDpad && event.action == KeyEvent.ACTION_DOWN && event.repeatCount > 0) {
+            val now = SystemClock.uptimeMillis()
+            if (now - lastDpadRepeatMs < 155L) return true
+            lastDpadRepeatMs = now
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    // Two-stage Left Analog Stick & Hat D-Pad navigation with hysteresis (360ms hold delay -> 160ms steady glide)
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
         val isGamepad = (ev.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
             (ev.source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
@@ -269,28 +285,50 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
 
             val x = if (kotlin.math.abs(hatX) > kotlin.math.abs(axisX)) hatX else axisX
             val y = if (kotlin.math.abs(hatY) > kotlin.math.abs(axisY)) hatY else axisY
+            val maxAxis = maxOf(kotlin.math.abs(x), kotlin.math.abs(y))
+
+            // Hysteresis: release cleanly below 0.30f; require deliberate 0.65f push to activate
+            if (maxAxis < 0.30f) {
+                lastStickNavDir = 0
+                stickHoldRepeating = false
+                return true
+            }
+            if (maxAxis < 0.65f && lastStickNavDir == 0) {
+                return true
+            }
 
             val keyCode = when {
-                x < -0.55f -> KeyEvent.KEYCODE_DPAD_LEFT
-                x > 0.55f -> KeyEvent.KEYCODE_DPAD_RIGHT
-                y < -0.55f -> KeyEvent.KEYCODE_DPAD_UP
-                y > 0.55f -> KeyEvent.KEYCODE_DPAD_DOWN
+                kotlin.math.abs(x) >= kotlin.math.abs(y) && x < -0.65f -> KeyEvent.KEYCODE_DPAD_LEFT
+                kotlin.math.abs(x) >= kotlin.math.abs(y) && x > 0.65f -> KeyEvent.KEYCODE_DPAD_RIGHT
+                y < -0.65f -> KeyEvent.KEYCODE_DPAD_UP
+                y > 0.65f -> KeyEvent.KEYCODE_DPAD_DOWN
                 else -> 0
             }
 
-            if (keyCode == 0) {
-                lastStickNavDir = 0
-            } else {
+            if (keyCode != 0) {
                 val now = SystemClock.uptimeMillis()
-                val threshold = if (keyCode == lastStickNavDir) 165L else 0L
-                if (now - lastStickNavMs >= threshold) {
+                val elapsed = now - lastStickNavMs
+                val shouldFire = when {
+                    keyCode != lastStickNavDir -> {
+                        stickHoldRepeating = false
+                        true
+                    }
+                    !stickHoldRepeating && elapsed >= 360L -> {
+                        stickHoldRepeating = true
+                        true
+                    }
+                    stickHoldRepeating && elapsed >= 160L -> true
+                    else -> false
+                }
+                if (shouldFire) {
                     lastStickNavDir = keyCode
                     lastStickNavMs = now
-                    dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
-                    dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
-                    return true
+                    super.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+                    super.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
                 }
             }
+            // Always consume gamepad joystick motion so Android does not double-fire focus moves
+            return true
         }
         return super.dispatchGenericMotionEvent(ev)
     }
@@ -559,8 +597,10 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     }
 
     private fun shareCurrentLogs() {
-        val tag = selectedGameState.value?.titleId ?: "session"
-        LogShareHelper.shareDiagnosticsLog(this, titleTag = tag)
+        val name = selectedGameState.value?.titleName?.takeIf { it.isNotBlank() }
+            ?: selectedGameState.value?.titleId
+            ?: "U_Native"
+        LogShareHelper.shareDiagnosticsLog(this, titleTag = name)
     }
 
     private fun loadSavedSettings() {

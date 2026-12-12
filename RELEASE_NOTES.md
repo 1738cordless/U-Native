@@ -1,31 +1,23 @@
-# U Native v0.6 Alpha
+# U Native v0.7 Alpha
 
-An early Alpha release of **U Native** — the open-source, clean-room Wii U (`.wua`) native recompiler and Vulkan 1.3 runtime for Android phones and gaming handhelds.
+A major graphics & runtime milestone for **U Native** — the open-source, clean-room Wii U (`.wua`) native recompiler and Vulkan 1.3 runtime for Android phones and gaming handhelds!
 
 ---
 
-## ✨ What's New & Changed in v0.6 Alpha
+## ✨ What's New in v0.7 Alpha
 
-### 🎮 Redesigned In-Game Quick Menu & Full Controller Control
-* **Full Gamepad Navigation In-Game:** Press the **Home / Guide** button (or swipe from the completely invisible right edge — zero visual clutter during gameplay) to open the floating right-side quick menu.
-* **Buttery-Smooth Controller Routing:** Navigate cleanly with D-Pad or Left Stick, cycle **Screen Mode** and **Touch Controls** left/right, toggle **Gyroscope** and **Performance HUD** with custom animated pill switches, and share diagnostic logs or exit cleanly without any controller inputs leaking into the game.
-* **Live Session & Total Playtime:** Displays your current session timer alongside cumulative per-game playtime right in the menu header.
+### 🎨 First Real GX2 → Vulkan Geometry & Draw Call Rendering
+* **Live Vulkan Vertex Pipeline (`vkCmdBindVertexBuffers` + `vkCmdDraw`):** Upgraded `VulkanBackend` with a persistent 2 MiB host-visible dynamic vertex buffer (65,536 vertices/frame) and alpha blending (`SRC_ALPHA` / `ONE_MINUS_SRC_ALPHA`) so `GX2DrawEx` and `GX2DrawIndexedEx` draw calls now actually render triangles to the screen instead of only clearing the framebuffer!
+* **GX2 Fetch Shader & Uniform Tracking:** Implemented `GX2InitFetchShaderEx`, `GX2SetFetchShader`, `GX2RSetAttributeBuffer`, `GX2SetVertexUniformReg`, and `GX2SetPixelUniformReg` to decode real Wii U vertex streams (`Triangles`, `TriangleStrip`, `TriangleFan`, `Quads`, indexed `U16`/`U32`) and orthographic/MVP projections.
 
-### 🖥️ Library & Build Experience Polish
-* **Centered Floating Title & Action Bar + Page Indicator Dots:** Cleaner console-style Library navigation with page dots and an instant status/playtime bar for the focused tile.
-* **Cleaner, Simpler Build Labels:** Replaced technical jargon (`Compile Native AOT`) with clear, straightforward labels (**`Compile Native`** / **`Rebuild Native`**) across the Build, Library, and Settings screens.
-* **Per-Game Build Tracking (Fixed):** Each game now strictly tracks its own compiled state — compiling one title no longer marks other unbuilt titles as ready to launch.
-
-### ⚙️ Core Engine & Boot Telemetry
-* **Live Boot Console Overlay:** Instead of sitting on a silent black screen before a game renders its first frame, U Native displays live **PowerPC Instructions**, **Cafe OS Calls**, **WUA Files Read**, **GPU Info**, and **`OSReport`** output — with one-tap **Share Logs** and **Back to Library** actions.
-* **Unity & Custom-Allocator Support (`__preinit_user`):** Added Cafe OS `__preinit_user` execution and separated main stack memory from the 256 MB `MEM2` heap, resolving `dlmalloc: out of memory` boot halts in Unity Wii U titles.
-* **100% PowerPC 750CL + Paired Singles Decode Coverage** with native ARM64 leaf codegen, cooperative Cafe OS multithreading, and an Adreno-friendly Vulkan TBDR RenderPass (with `libadrenotools` Turnip `.zip` driver support).
+### 🚀 Major Game Boot & Stability Fixes (From Retroid Pocket 5 Logs)
+* **BADLAND: Game of the Year Edition:** Previously rendered 420 frames and halted due to missing `snd_core::AXAcquireVoice` and `gx2::GX2RCreateSurface` / `GX2RLockSurfaceEx`. All 28 runtime imports hit by BADLAND are now implemented (including real guest-RAM `GX2R` texture surface allocation and `AXVoice` allocation) — zero missing imports!
+* **Continuous Unlimited Gameplay Execution:** Removed the temporary 500M instruction step cap on Android so games run continuously until you exit.
+* **Async Cafe OS Filesystem (`FSOpenFileAsync`, `FSReadFileAsync`, `FSCloseFileAsync`, `FSGetStatAsync`):** Added async `.wua` file completion posting to Cafe OS message queues to advance Unity titles (`Affordable Space Adventures`) past async file initialization.
 
 ---
 
 ## 📱 Installation
-1. Download **`U Native 0.6.apk`** from the Assets section below.
-2. Install on any Android 10+ ARM64 phone or gaming handheld (tested on **Retroid Pocket 5** and optimized for **Retroid Pocket Duo** and flagship Snapdragon devices).
-3. Point **Settings → Storage → Game Folders** to your own legally dumped `.wua` files on internal storage or microSD card.
-
-> **Alpha Notice:** U Native is in active early Alpha. Commercial games compile natively, stream `.wua` assets, and initialize Cafe OS / GX2, while full 3D shader translation and first rendered frames are actively in development. Use **Share Logs** to help us prioritize fixes!
+1. Download **`U Native 0.7.apk`** from the Assets section below.
+2. Install on any Android 10+ ARM64 phone or gaming handheld (tested on **Retroid Pocket 5**, optimized for **Retroid Pocket Duo** and flagship Snapdragon devices).
+3. Tap **Compile Native** on your `.wua` title, then **Launch Now** — and use **Share Logs** in the in-game menu to send us screenshots or diagnostic logs!

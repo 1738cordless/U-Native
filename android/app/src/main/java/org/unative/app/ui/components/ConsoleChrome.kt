@@ -213,16 +213,17 @@ fun ConsoleRailIconButton(
     Box(
         modifier = modifier
             .size(48.dp)
+            .consoleFocusable(
+                cornerRadius = 16.dp,
+                scaleOnFocus = 1.06f,
+                isSelected = selected,
+                onClick = onClick
+            )
             .shadow(
                 elevation = if (selected) 7.dp else 4.dp,
                 shape = shape,
+                clip = false,
                 ambientColor = Color.Black.copy(alpha = if (palette.isDark) 0.35f else 0.10f)
-            )
-            .consoleFocusable(
-                cornerRadius = 16.dp,
-                scaleOnFocus = 1.07f,
-                isSelected = selected,
-                onClick = onClick
             )
             .background(bg, shape)
             .border(
