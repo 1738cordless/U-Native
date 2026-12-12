@@ -8,7 +8,9 @@ import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
@@ -17,11 +19,16 @@ import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.unative.app.model.AppThemeMode
 import org.unative.app.model.BuildResultInfo
+import org.unative.app.model.OverlayVisibilityMode
 import org.unative.app.model.ScreenMode
 import org.unative.app.model.UNativeSettings
 import org.unative.app.model.WuaGameEntry
@@ -29,7 +36,7 @@ import org.unative.app.nativebridge.UNativeBridge
 import org.unative.app.ui.screens.BuildScreen
 import org.unative.app.ui.screens.LibraryScreen
 import org.unative.app.ui.screens.SettingsScreen
-import org.unative.app.ui.theme.UNativeBg
+import org.unative.app.ui.theme.LocalUNativeColors
 import org.unative.app.ui.theme.UNativeTheme
 import org.unative.app.util.LogShareHelper
 
@@ -61,66 +68,81 @@ class MainActivity : ComponentActivity() {
         reloadSavedWuaLibrary()
 
         setContent {
-            UNativeTheme {
+            val settings by settingsState
+            UNativeTheme(themeMode = settings.themeMode) {
+                val palette = LocalUNativeColors.current
                 val tab by currentTabState
-                Scaffold(
-                    containerColor = UNativeBg,
-                    bottomBar = {
-                        NavigationBar {
-                            NavigationBarItem(
-                                selected = tab == 0,
-                                onClick = { currentTabState.intValue = 0 },
-                                icon = { Icon(Icons.Default.SportsEsports, contentDescription = null) },
-                                label = { Text("Library") }
-                            )
-                            NavigationBarItem(
-                                selected = tab == 1,
-                                onClick = { currentTabState.intValue = 1 },
-                                icon = { Icon(Icons.Default.Build, contentDescription = null) },
-                                label = { Text("Builder") }
-                            )
-                            NavigationBarItem(
-                                selected = tab == 2,
-                                onClick = { currentTabState.intValue = 2 },
-                                icon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                                label = { Text("Settings") }
-                            )
+
+                Box(modifier = Modifier.fillMaxSize()) {
+                    // User's official Dark/Light 16:9 Wii U-inspired horizon wallpaper!
+                    Image(
+                        painter = painterResource(
+                            if (palette.isDark) R.drawable.u_native_bg_dark else R.drawable.u_native_bg_light
+                        ),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+
+                    Scaffold(
+                        containerColor = Color.Transparent,
+                        bottomBar = {
+                            NavigationBar(containerColor = palette.glassNavBar) {
+                                NavigationBarItem(
+                                    selected = tab == 0,
+                                    onClick = { currentTabState.intValue = 0 },
+                                    icon = { Icon(Icons.Default.SportsEsports, contentDescription = null) },
+                                    label = { Text("Library") }
+                                )
+                                NavigationBarItem(
+                                    selected = tab == 1,
+                                    onClick = { currentTabState.intValue = 1 },
+                                    icon = { Icon(Icons.Default.Build, contentDescription = null) },
+                                    label = { Text("Builder") }
+                                )
+                                NavigationBarItem(
+                                    selected = tab == 2,
+                                    onClick = { currentTabState.intValue = 2 },
+                                    icon = { Icon(Icons.Default.Settings, contentDescription = null) },
+                                    label = { Text("Settings") }
+                                )
+                            }
                         }
-                    }
-                ) { padding ->
-                    Box(modifier = Modifier.padding(padding)) {
-                        when (tab) {
-                            0 -> LibraryScreen(
-                                games = gamesState.value,
-                                statusBanner = statusBannerState.value,
-                                onImportWuaClick = { pickWuaLauncher.launch(arrayOf("*/*")) },
-                                onShareLogsClick = { shareCurrentLogs() },
-                                onBuildClick = { game ->
-                                    selectedGameState.value = game
-                                    currentTabState.intValue = 1
-                                    triggerBuild(game)
-                                },
-                                onPlayClick = { game -> launchGameActivity(game) }
-                            )
-                            1 -> BuildScreen(
-                                selectedGame = selectedGameState.value,
-                                isBuilding = isBuildingState.value,
-                                lastResult = lastBuildResultState.value,
-                                diagnosticsText = diagnosticsState.value,
-                                onRunBuild = { triggerBuild(it) },
-                                onLaunchGame = { launchGameActivity(it) },
-                                onRefreshDiagnostics = {
-                                    diagnosticsState.value = LogShareHelper.buildCompleteReport(this@MainActivity)
-                                },
-                                onShareLogsClick = { shareCurrentLogs() }
-                            )
-                            2 -> SettingsScreen(
-                                settings = settingsState.value,
-                                onSettingsChanged = { updated ->
-                                    settingsState.value = updated
-                                    saveSettings(updated)
-                                }
-                            )
+                    ) { padding ->
+                        Box(modifier = Modifier.padding(padding)) {
+                            when (tab) {
+                                0 -> LibraryScreen(
+                                    games = gamesState.value,
+                                    statusBanner = statusBannerState.value,
+                                    onImportWuaClick = { pickWuaLauncher.launch(arrayOf("*/*")) },
+                                    onShareLogsClick = { shareCurrentLogs() },
+                                    onBuildClick = { game ->
+                                        selectedGameState.value = game
+                                        currentTabState.intValue = 1
+                                        triggerBuild(game)
+                                    },
+                                    onPlayClick = { game -> launchGameActivity(game) }
+                                )
+                                1 -> BuildScreen(
+                                    selectedGame = selectedGameState.value,
+                                    isBuilding = isBuildingState.value,
+                                    lastResult = lastBuildResultState.value,
+                                    diagnosticsText = diagnosticsState.value,
+                                    onRunBuild = { triggerBuild(it) },
+                                    onLaunchGame = { launchGameActivity(it) },
+                                    onRefreshDiagnostics = {
+                                        diagnosticsState.value = LogShareHelper.buildCompleteReport(this@MainActivity)
+                                    },
+                                    onShareLogsClick = { shareCurrentLogs() }
+                                )
+                                2 -> SettingsScreen(
+                                    settings = settings,
+                                    onSettingsChanged = { updated ->
+                                        settingsState.value = updated
+                                        saveSettings(updated)
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -156,12 +178,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // Zero-copy SAF import: persists read permission and streams directly via POSIX FD (no multi-GB copying!)
     private fun importWuaZeroCopy(uri: Uri) {
         try {
             contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         } catch (_: SecurityException) {
-            // Some document providers only grant temporary access; still inspect cleanly for this session
         }
 
         val name = queryDisplayName(uri)
@@ -179,12 +199,12 @@ class MainActivity : ComponentActivity() {
                     val merged = (gamesState.value.filterNot { it.filePath == inspected.filePath }) + inspected
                     gamesState.value = merged
                     selectedGameState.value = inspected
-                    statusBannerState.value = "Loaded ${inspected.titleName} (${inspected.titleId}) — zero-copy ready!"
+                    statusBannerState.value = "Loaded ${inspected.titleName} (${inspected.titleId}) — ready to build!"
                     val stored = prefs.getStringSet("wua_uris", emptySet())?.toMutableSet() ?: mutableSetOf()
                     stored.add(uri.toString())
                     prefs.edit().putStringSet("wua_uris", stored).apply()
                 } else {
-                    statusBannerState.value = "Failed to read $name as a valid .wua archive. Tap Share Logs to send the error details."
+                    statusBannerState.value = "Could not open $name as a valid .wua archive. Tap Logs to share details."
                 }
             }
         }
@@ -216,25 +236,42 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun loadSavedSettings() {
-        val modeVal = prefs.getInt("screen_mode", ScreenMode.TV_ONLY.nativeValue)
-        val mode = ScreenMode.entries.firstOrNull { it.nativeValue == modeVal } ?: ScreenMode.TV_ONLY
+        val themeId = prefs.getInt("theme_mode", AppThemeMode.DARK.id)
+        val screenVal = prefs.getInt("screen_mode", ScreenMode.TV_ONLY.nativeValue)
+        val overlayId = prefs.getInt("overlay_mode", OverlayVisibilityMode.AUTO_HIDE_ON_CONTROLLER.id)
+
         settingsState.value = UNativeSettings(
+            themeMode = AppThemeMode.entries.firstOrNull { it.id == themeId } ?: AppThemeMode.DARK,
             resolutionScale = prefs.getFloat("res_scale", 1.0f),
             vsyncEnabled = prefs.getBoolean("vsync", true),
-            screenMode = mode,
-            showTouchOverlay = prefs.getBoolean("show_touch", false), // Clean 16:9 default for Retroid Pocket 5 physical gamepad!
+            screenMode = ScreenMode.entries.firstOrNull { it.nativeValue == screenVal } ?: ScreenMode.TV_ONLY,
+            overlayMode = OverlayVisibilityMode.entries.firstOrNull { it.id == overlayId }
+                ?: OverlayVisibilityMode.AUTO_HIDE_ON_CONTROLLER,
+            overlayOpacity = prefs.getFloat("overlay_opacity", 0.65f),
+            overlayScale = prefs.getFloat("overlay_scale", 1.0f),
+            hapticFeedback = prefs.getBoolean("haptics", true),
+            swapNintendoFaceButtons = prefs.getBoolean("swap_face", true),
+            stickDeadzone = prefs.getFloat("deadzone", 0.12f),
             gyroEnabled = prefs.getBoolean("gyro", true),
+            showPerfHud = prefs.getBoolean("show_perf_hud", false),
             customDriverPath = prefs.getString("custom_driver", "") ?: ""
         )
     }
 
     private fun saveSettings(s: UNativeSettings) {
         prefs.edit()
+            .putInt("theme_mode", s.themeMode.id)
             .putFloat("res_scale", s.resolutionScale)
             .putBoolean("vsync", s.vsyncEnabled)
             .putInt("screen_mode", s.screenMode.nativeValue)
-            .putBoolean("show_touch", s.showTouchOverlay)
+            .putInt("overlay_mode", s.overlayMode.id)
+            .putFloat("overlay_opacity", s.overlayOpacity)
+            .putFloat("overlay_scale", s.overlayScale)
+            .putBoolean("haptics", s.hapticFeedback)
+            .putBoolean("swap_face", s.swapNintendoFaceButtons)
+            .putFloat("deadzone", s.stickDeadzone)
             .putBoolean("gyro", s.gyroEnabled)
+            .putBoolean("show_perf_hud", s.showPerfHud)
             .putString("custom_driver", s.customDriverPath)
             .apply()
     }
@@ -248,8 +285,14 @@ class MainActivity : ComponentActivity() {
             putExtra("res_scale", s.resolutionScale)
             putExtra("vsync", s.vsyncEnabled)
             putExtra("screen_mode", s.screenMode.nativeValue)
-            putExtra("show_touch", s.showTouchOverlay)
+            putExtra("overlay_mode", s.overlayMode.id)
+            putExtra("overlay_opacity", s.overlayOpacity)
+            putExtra("overlay_scale", s.overlayScale)
+            putExtra("haptics", s.hapticFeedback)
+            putExtra("swap_face", s.swapNintendoFaceButtons)
+            putExtra("deadzone", s.stickDeadzone)
             putExtra("gyro", s.gyroEnabled)
+            putExtra("show_perf_hud", s.showPerfHud)
             putExtra("custom_driver", s.customDriverPath)
         }
         startActivity(intent)

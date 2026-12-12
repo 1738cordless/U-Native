@@ -30,19 +30,38 @@ data class BuildResultInfo(
     val errorMessage: String? = null
 )
 
-enum class ScreenMode(val nativeValue: Int, val label: String) {
-    TV_ONLY(0, "TV Only"),
-    GAMEPAD_ONLY(1, "GamePad Only"),
-    PIP(2, "Picture-in-Picture"),
-    DUAL_SCREEN(3, "Dual-Screen (Handheld / External)")
+enum class ScreenMode(val nativeValue: Int, val label: String, val shortLabel: String) {
+    TV_ONLY(0, "TV Only (16:9)", "TV"),
+    GAMEPAD_ONLY(1, "GamePad Only (DRC)", "GamePad"),
+    PIP(2, "Picture-in-Picture", "PiP"),
+    DUAL_SCREEN(3, "Dual-Screen (Secondary Display)", "Dual")
+}
+
+enum class AppThemeMode(val id: Int, val label: String) {
+    DARK(0, "Dark (Horizon)"),
+    LIGHT(1, "Light (Classic)"),
+    SYSTEM(2, "Follow System")
+}
+
+enum class OverlayVisibilityMode(val id: Int, val label: String, val shortLabel: String) {
+    AUTO_HIDE_ON_CONTROLLER(0, "Auto-Hide When Controller Connected", "Auto"),
+    ALWAYS_SHOW(1, "Always Show On-Screen Controls", "Show"),
+    ALWAYS_HIDE(2, "Completely Hide On-Screen Controls", "Hide")
 }
 
 data class UNativeSettings(
+    val themeMode: AppThemeMode = AppThemeMode.DARK,
     val resolutionScale: Float = 1.0f,
     val vsyncEnabled: Boolean = true,
     val screenMode: ScreenMode = ScreenMode.TV_ONLY,
-    val showTouchOverlay: Boolean = true,
+    val overlayMode: OverlayVisibilityMode = OverlayVisibilityMode.AUTO_HIDE_ON_CONTROLLER,
+    val overlayOpacity: Float = 0.65f,
+    val overlayScale: Float = 1.0f,
+    val hapticFeedback: Boolean = true,
+    val swapNintendoFaceButtons: Boolean = true,
+    val stickDeadzone: Float = 0.12f,
     val gyroEnabled: Boolean = true,
+    val showPerfHud: Boolean = false,
     val customDriverPath: String = ""
 )
 
@@ -62,4 +81,6 @@ object VpadButtons {
     const val PLUS = 0x0008
     const val MINUS = 0x0004
     const val HOME = 0x0002
+    const val STICK_R = 0x00020000
+    const val STICK_L = 0x00040000
 }

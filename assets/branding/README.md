@@ -1,11 +1,8 @@
-# U Native Branding Assets
+# U Native Official Branding Assets
 
-Drop your custom artwork here to personalize **U Native**:
-
-| File | Purpose | Recommended Format / Size |
-| :--- | :--- | :--- |
-| `logo.png` | GitHub README header & in-app splash | Transparent PNG, `512x512` or wide banner `1200x360` |
-| `icon.png` | Android adaptive app icon foreground | Transparent PNG, `512x512` (safe center zone 66%) |
-| `wallpaper.png` | Library background / GitHub social preview | PNG/WebP, `1920x1080` or `1280x640` |
-
-Once added, update the `<img>` reference at the top of `README.md` and Android icon resources under `android/app/src/main/res/`.
+| File | Usage |
+| :--- | :--- |
+| `u_native_logo_clean.png` | GitHub `README.md` banner, Android Library header & in-game slide-out drawer |
+| `u_native_androidicon_clean.png` | Android adaptive launcher icon (`res/drawable-nodpi/ic_launcher_art.png` & `mipmap-xxxhdpi/`) |
+| `u_native_bg_dark_16x9.png` | Dark Horizon Wii U-inspired background wallpaper (`res/drawable-nodpi/u_native_bg_dark.png`) |
+| `u_native_bg_light_16x9.png` | Light Classic Wii U-inspired background wallpaper (`res/drawable-nodpi/u_native_bg_light.png`) |

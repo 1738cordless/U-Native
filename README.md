@@ -1,19 +1,16 @@
 <div align="center">
 
-<!-- Replace assets/branding/logo-placeholder.svg with assets/branding/logo.png once custom branding is added -->
-<img src="assets/branding/logo-placeholder.svg" alt="U Native Logo" width="160" />
-
-# U Native
+<img src="assets/branding/u_native_logo_clean.png" alt="U Native Logo" width="380" />
 
 **Ahead-of-Time (AOT) Wii U Static Recompiler & Native Vulkan Runtime for Android**
 
-[![Release](https://img.shields.io/badge/release-v0.1.0--alpha-00A8E8?style=for-the-badge&logo=github)](../../releases)
+[![Release](https://img.shields.io/badge/release-v0.1.0--alpha-0095C8?style=for-the-badge&logo=github)](https://github.com/1738cordless/U-Native/releases)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-2EE59D?style=for-the-badge)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Android%20ARM64-3DDC84?style=for-the-badge&logo=android&logoColor=white)](#requirements)
 [![Graphics](https://img.shields.io/badge/graphics-Vulkan%201.3-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](#architecture)
 [![Format](https://img.shields.io/badge/format-.wua%20(ZArchive)-6366F1?style=for-the-badge)](#using-wua-game-files)
 
-*Play your legally dumped Wii U `.wua` games natively on Android — built for maximum performance, minimal thermal throttling, and clean Vulkan accuracy.*
+*Play your legally dumped Wii U `.wua` games natively on Android phones and gaming handhelds — built for maximum performance, zero-copy `.wua` streaming, and clean Vulkan accuracy.*
 
 [Features](#-features) • [How It Works](#-architecture) • [Quick Start](#-quick-start) • [Compatibility](#-compatibility--diagnostics) • [Building](#-building-from-source) • [Legal](#-legal--byog-policy)
 
@@ -79,7 +76,7 @@ Your Legal Wii U Dump (.wua)
 
 ## 🚀 Quick Start
 
-1. Download the latest APK from [**GitHub Releases**](../../releases).
+1. Download the latest APK from [**GitHub Releases**](https://github.com/1738cordless/U-Native/releases).
 2. Install **U Native** on your 64-bit ARM64 Android device.
 3. Open **U Native** → tap **Add `.wua`** and select a legally dumped Wii U `.wua` archive from your device storage.
 4. Tap **Build Native** to run Ahead-of-Time RPX analysis and compilation.
@@ -101,7 +98,7 @@ U Native is in **active early development (`v0.1.0-alpha`)**. Not every Wii U ga
   unative-cli lift    path/to/game.wua lifted_game.cpp
   unative-cli run     path/to/game.wua
   ```
-* Found a bug or missing import? Submit a report using our [**Game Compatibility Issue Template**](../../issues/new/choose) and see [COMPATIBILITY.md](COMPATIBILITY.md).
+* Found a bug or missing import? Tap **Share Logs** inside the app and submit a report using our [**Game Compatibility Issue Template**](https://github.com/1738cordless/U-Native/issues/new/choose) (see [COMPATIBILITY.md](COMPATIBILITY.md)).
 
 ---
 
