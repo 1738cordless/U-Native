@@ -10,6 +10,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
@@ -31,7 +32,9 @@ import org.unative.app.ui.theme.UNativeTextSecondary
 @Composable
 fun LibraryScreen(
     games: List<WuaGameEntry>,
+    statusBanner: String?,
     onImportWuaClick: () -> Unit,
+    onShareLogsClick: () -> Unit,
     onBuildClick: (WuaGameEntry) -> Unit,
     onPlayClick: (WuaGameEntry) -> Unit
 ) {
@@ -49,14 +52,37 @@ fun LibraryScreen(
                 Text("U Native", fontSize = 26.sp, fontWeight = FontWeight.ExtraBold, color = UNativeCyan)
                 Text("Native Wii U (.wua) Static Recompiler", fontSize = 12.sp, color = UNativeTextSecondary)
             }
-            FilledTonalButton(onClick = onImportWuaClick) {
-                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Add .wua")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onShareLogsClick) {
+                    Icon(Icons.Default.Share, contentDescription = "Share Logs", modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Share Logs")
+                }
+                FilledTonalButton(onClick = onImportWuaClick) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Add .wua")
+                }
             }
         }
 
-        Spacer(Modifier.height(16.dp))
+        if (!statusBanner.isNullOrBlank()) {
+            Spacer(Modifier.height(10.dp))
+            Card(
+                colors = CardDefaults.cardColors(containerColor = UNativeSurfaceElevated),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    statusBanner,
+                    modifier = Modifier.padding(12.dp),
+                    fontSize = 12.sp,
+                    color = UNativeCyan
+                )
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
 
         if (games.isEmpty()) {
             Card(
@@ -80,8 +106,8 @@ fun LibraryScreen(
                     Text("No Wii U games added yet", fontWeight = FontWeight.Bold, fontSize = 18.sp)
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "Tap \"Add .wua\" to select a legally dumped Wii U Archive (.wua) file. " +
-                            "U Native reads base games, updates, and DLC directly — zero console keys required.",
+                        "Tap \"Add .wua\" to pick a legally dumped Wii U Archive (.wua) from internal storage or microSD. " +
+                            "U Native streams directly with zero file copying and zero console keys.",
                         color = UNativeTextSecondary,
                         fontSize = 13.sp
                     )

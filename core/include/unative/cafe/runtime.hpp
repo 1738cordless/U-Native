@@ -35,6 +35,13 @@ public:
     // Opens a .wua archive, parses its RPX, analyzes CFG, and runs Ahead-Of-Time compilation.
     Result<BuildSummary> load_and_compile_wua(const std::string& wua_path);
 
+    // Zero-copy POSIX/Android FD variant (takes ownership of fd).
+    Result<BuildSummary> load_and_compile_wua_fd(int fd, const std::string& display_name);
+
+    // Generates a comprehensive diagnostic report (metadata, RPX import audit,
+    // unknown opcodes, CPU state, and chronological logs) for sharing/debugging.
+    std::string generate_full_diagnostic_report() const;
+
     // Exports statically lifted C++20 source code for desktop/NDK -O3 compilation.
     Result<std::string> export_lifted_cpp() const;
 
@@ -69,6 +76,8 @@ private:
     VulkanBackend vulkan_;
     CafeOsRuntime cafe_os_;
     std::atomic<bool> stop_requested_{false};
+
+    Result<BuildSummary> compile_opened_archive();
 };
 
 } // namespace unative

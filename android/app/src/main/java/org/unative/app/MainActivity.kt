@@ -1,8 +1,10 @@
 package org.unative.app
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -20,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.unative.app.model.BuildResultInfo
+import org.unative.app.model.ScreenMode
 import org.unative.app.model.UNativeSettings
 import org.unative.app.model.WuaGameEntry
 import org.unative.app.nativebridge.UNativeBridge
@@ -28,8 +31,7 @@ import org.unative.app.ui.screens.LibraryScreen
 import org.unative.app.ui.screens.SettingsScreen
 import org.unative.app.ui.theme.UNativeBg
 import org.unative.app.ui.theme.UNativeTheme
-import java.io.File
-import java.io.FileOutputStream
+import org.unative.app.util.LogShareHelper
 
 class MainActivity : ComponentActivity() {
 
@@ -39,19 +41,24 @@ class MainActivity : ComponentActivity() {
     private var isBuildingState = mutableStateOf(false)
     private var lastBuildResultState = mutableStateOf<BuildResultInfo?>(null)
     private var diagnosticsState = mutableStateOf("")
+    private var statusBannerState = mutableStateOf<String?>(null)
     private var settingsState = mutableStateOf(UNativeSettings())
+
+    private val prefs by lazy { getSharedPreferences("unative_prefs", Context.MODE_PRIVATE) }
 
     private val pickWuaLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            importWuaFromUri(uri)
+            importWuaZeroCopy(uri)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        scanLocalGamesDir()
+        LogShareHelper.installCrashHandler(applicationContext)
+        loadSavedSettings()
+        reloadSavedWuaLibrary()
 
         setContent {
             UNativeTheme {
@@ -85,7 +92,9 @@ class MainActivity : ComponentActivity() {
                         when (tab) {
                             0 -> LibraryScreen(
                                 games = gamesState.value,
+                                statusBanner = statusBannerState.value,
                                 onImportWuaClick = { pickWuaLauncher.launch(arrayOf("*/*")) },
+                                onShareLogsClick = { shareCurrentLogs() },
                                 onBuildClick = { game ->
                                     selectedGameState.value = game
                                     currentTabState.intValue = 1
@@ -101,12 +110,16 @@ class MainActivity : ComponentActivity() {
                                 onRunBuild = { triggerBuild(it) },
                                 onLaunchGame = { launchGameActivity(it) },
                                 onRefreshDiagnostics = {
-                                    diagnosticsState.value = UNativeBridge.nativeGetDiagnosticsReport()
-                                }
+                                    diagnosticsState.value = LogShareHelper.buildCompleteReport(this@MainActivity)
+                                },
+                                onShareLogsClick = { shareCurrentLogs() }
                             )
                             2 -> SettingsScreen(
                                 settings = settingsState.value,
-                                onSettingsChanged = { settingsState.value = it }
+                                onSettingsChanged = { updated ->
+                                    settingsState.value = updated
+                                    saveSettings(updated)
+                                }
                             )
                         }
                     }
@@ -115,35 +128,63 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun localGamesDir(): File = File(filesDir, "wua_games").apply { mkdirs() }
+    private fun queryDisplayName(uri: Uri): String {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) return c.getString(idx) ?: uri.lastPathSegment ?: "game.wua"
+            }
+        }
+        return uri.lastPathSegment ?: "game.wua"
+    }
 
-    private fun scanLocalGamesDir() {
+    private fun reloadSavedWuaLibrary() {
+        val savedUris = prefs.getStringSet("wua_uris", emptySet())?.toList() ?: return
+        if (savedUris.isEmpty()) return
         lifecycleScope.launch(Dispatchers.IO) {
-            val files = localGamesDir().listFiles { f -> f.extension.equals("wua", ignoreCase = true) }
-                ?: emptyArray()
-            val inspected = files.mapNotNull { UNativeBridge.inspectWua(it.absolutePath) }
+            val loaded = savedUris.mapNotNull { uriStr ->
+                try {
+                    val uri = Uri.parse(uriStr)
+                    UNativeBridge.inspectWuaUri(contentResolver, uri, queryDisplayName(uri))
+                } catch (_: Exception) {
+                    null
+                }
+            }
             withContext(Dispatchers.Main) {
-                gamesState.value = inspected
+                gamesState.value = loaded
             }
         }
     }
 
-    private fun importWuaFromUri(uri: Uri) {
+    // Zero-copy SAF import: persists read permission and streams directly via POSIX FD (no multi-GB copying!)
+    private fun importWuaZeroCopy(uri: Uri) {
+        try {
+            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (_: SecurityException) {
+            // Some document providers only grant temporary access; still inspect cleanly for this session
+        }
+
+        val name = queryDisplayName(uri)
+        statusBannerState.value = "Inspecting $name..."
         lifecycleScope.launch(Dispatchers.IO) {
-            val fileName = "game_${System.currentTimeMillis()}.wua"
-            val dst = File(localGamesDir(), fileName)
-            contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(dst).use { output ->
-                    input.copyTo(output)
-                }
+            val inspected = try {
+                UNativeBridge.inspectWuaUri(contentResolver, uri, name)
+            } catch (_: Exception) {
+                null
             }
-            val inspected = UNativeBridge.inspectWua(dst.absolutePath)
+            val diag = LogShareHelper.buildCompleteReport(this@MainActivity, "Imported URI: $name")
             withContext(Dispatchers.Main) {
+                diagnosticsState.value = diag
                 if (inspected != null) {
-                    gamesState.value = gamesState.value + inspected
+                    val merged = (gamesState.value.filterNot { it.filePath == inspected.filePath }) + inspected
+                    gamesState.value = merged
                     selectedGameState.value = inspected
+                    statusBannerState.value = "Loaded ${inspected.titleName} (${inspected.titleId}) — zero-copy ready!"
+                    val stored = prefs.getStringSet("wua_uris", emptySet())?.toMutableSet() ?: mutableSetOf()
+                    stored.add(uri.toString())
+                    prefs.edit().putStringSet("wua_uris", stored).apply()
                 } else {
-                    dst.delete()
+                    statusBannerState.value = "Failed to read $name as a valid .wua archive. Tap Share Logs to send the error details."
                 }
             }
         }
@@ -153,8 +194,9 @@ class MainActivity : ComponentActivity() {
         if (isBuildingState.value) return
         isBuildingState.value = true
         lifecycleScope.launch(Dispatchers.IO) {
-            val result = UNativeBridge.buildGame(game.filePath)
-            val diag = UNativeBridge.nativeGetDiagnosticsReport()
+            val uri = Uri.parse(game.filePath)
+            val result = UNativeBridge.buildGameUri(contentResolver, uri, game.titleName)
+            val diag = LogShareHelper.buildCompleteReport(this@MainActivity)
             withContext(Dispatchers.Main) {
                 isBuildingState.value = false
                 lastBuildResultState.value = result
@@ -168,11 +210,41 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun shareCurrentLogs() {
+        val tag = selectedGameState.value?.titleId ?: "session"
+        LogShareHelper.shareDiagnosticsLog(this, titleTag = tag)
+    }
+
+    private fun loadSavedSettings() {
+        val modeVal = prefs.getInt("screen_mode", ScreenMode.TV_ONLY.nativeValue)
+        val mode = ScreenMode.entries.firstOrNull { it.nativeValue == modeVal } ?: ScreenMode.TV_ONLY
+        settingsState.value = UNativeSettings(
+            resolutionScale = prefs.getFloat("res_scale", 1.0f),
+            vsyncEnabled = prefs.getBoolean("vsync", true),
+            screenMode = mode,
+            showTouchOverlay = prefs.getBoolean("show_touch", false), // Clean 16:9 default for Retroid Pocket 5 physical gamepad!
+            gyroEnabled = prefs.getBoolean("gyro", true),
+            customDriverPath = prefs.getString("custom_driver", "") ?: ""
+        )
+    }
+
+    private fun saveSettings(s: UNativeSettings) {
+        prefs.edit()
+            .putFloat("res_scale", s.resolutionScale)
+            .putBoolean("vsync", s.vsyncEnabled)
+            .putInt("screen_mode", s.screenMode.nativeValue)
+            .putBoolean("show_touch", s.showTouchOverlay)
+            .putBoolean("gyro", s.gyroEnabled)
+            .putString("custom_driver", s.customDriverPath)
+            .apply()
+    }
+
     private fun launchGameActivity(game: WuaGameEntry) {
         val s = settingsState.value
         val intent = Intent(this, GameActivity::class.java).apply {
             putExtra("wua_path", game.filePath)
             putExtra("title_name", game.titleName)
+            putExtra("title_id", game.titleId)
             putExtra("res_scale", s.resolutionScale)
             putExtra("vsync", s.vsyncEnabled)
             putExtra("screen_mode", s.screenMode.nativeValue)

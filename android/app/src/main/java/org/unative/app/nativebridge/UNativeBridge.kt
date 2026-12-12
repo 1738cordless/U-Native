@@ -1,6 +1,8 @@
 package org.unative.app.nativebridge
 
+import android.content.ContentResolver
 import android.graphics.Bitmap
+import android.net.Uri
 import android.view.Surface
 import org.json.JSONObject
 import org.unative.app.model.BuildResultInfo
@@ -13,8 +15,11 @@ object UNativeBridge {
     }
 
     external fun nativeInspectWua(path: String): String
+    external fun nativeInspectWuaFd(fd: Int, displayName: String): String
     external fun nativeLoadWuaIconRgba(path: String, outDims: IntArray): ByteArray?
+    external fun nativeLoadWuaIconRgbaFd(fd: Int, displayName: String, outDims: IntArray): ByteArray?
     external fun nativeBuildGame(path: String): String
+    external fun nativeBuildGameFd(fd: Int, displayName: String): String
     external fun nativeStartWithSurface(
         surface: Surface?,
         width: Int,
@@ -43,12 +48,19 @@ object UNativeBridge {
 
     external fun nativeGetDiagnosticsReport(): String
 
-    fun inspectWua(path: String): WuaGameEntry? {
-        val json = JSONObject(nativeInspectWua(path))
+    // Zero-copy inspection directly from an Android SAF content:// URI (even on microSD!)
+    fun inspectWuaUri(resolver: ContentResolver, uri: Uri, displayName: String): WuaGameEntry? {
+        val jsonStr = resolver.openFileDescriptor(uri, "r")?.use { pfd ->
+            nativeInspectWuaFd(pfd.detachFd(), displayName)
+        } ?: return null
+
+        val json = JSONObject(jsonStr)
         if (!json.optBoolean("ok", false)) return null
 
         val dims = IntArray(2)
-        val rgba = nativeLoadWuaIconRgba(path, dims)
+        val rgba = resolver.openFileDescriptor(uri, "r")?.use { pfd ->
+            nativeLoadWuaIconRgbaFd(pfd.detachFd(), displayName, dims)
+        }
         val iconBitmap = if (rgba != null && dims[0] > 0 && dims[1] > 0) {
             Bitmap.createBitmap(dims[0], dims[1], Bitmap.Config.ARGB_8888).apply {
                 copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
@@ -56,10 +68,10 @@ object UNativeBridge {
         } else null
 
         return WuaGameEntry(
-            filePath = path,
+            filePath = uri.toString(),
             titleId = json.optString("titleId", "UNKNOWN"),
-            titleName = json.optString("titleName", "Unknown Wii U Title"),
-            shortName = json.optString("shortName", "Wii U Game"),
+            titleName = json.optString("titleName", displayName),
+            shortName = json.optString("shortName", displayName),
             publisher = json.optString("publisher", ""),
             productCode = json.optString("productCode", ""),
             version = json.optInt("version", 0),
@@ -70,8 +82,16 @@ object UNativeBridge {
         )
     }
 
-    fun buildGame(path: String): BuildResultInfo {
-        val json = JSONObject(nativeBuildGame(path))
+    // Zero-copy AOT build directly from an Android SAF content:// URI
+    fun buildGameUri(resolver: ContentResolver, uri: Uri, displayName: String): BuildResultInfo {
+        val jsonStr = resolver.openFileDescriptor(uri, "r")?.use { pfd ->
+            nativeBuildGameFd(pfd.detachFd(), displayName)
+        } ?: return BuildResultInfo(
+            success = false,
+            errorMessage = "Could not open file descriptor for $displayName (check storage permissions)"
+        )
+
+        val json = JSONObject(jsonStr)
         return if (json.optBoolean("ok", false)) {
             BuildResultInfo(
                 success = true,

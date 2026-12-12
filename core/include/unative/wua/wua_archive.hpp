@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <istream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -38,6 +39,9 @@ public:
     WuaArchive& operator=(WuaArchive&&) noexcept;
 
     VoidResult open(const std::string& file_path);
+    VoidResult open_from_stream(std::unique_ptr<std::istream> stream, const std::string& display_name);
+    // Takes ownership of a POSIX file descriptor (ideal for zero-copy Android SAF content:// URIs).
+    VoidResult open_from_fd(int fd, const std::string& display_name);
     void close();
     [[nodiscard]] bool is_open() const noexcept { return reader_ != nullptr; }
 

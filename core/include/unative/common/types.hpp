@@ -22,6 +22,8 @@ class Logger {
 public:
     static void set_callback(LogCallback cb);
     static void log(LogLevel level, const std::string& category, const std::string& message);
+    static std::vector<std::string> get_recent_logs(size_t max_lines = 500);
+    static void clear_recent_logs();
 
     static void debug(const std::string& cat, const std::string& msg) { log(LogLevel::Debug, cat, msg); }
     static void info(const std::string& cat, const std::string& msg)  { log(LogLevel::Info,  cat, msg); }

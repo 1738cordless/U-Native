@@ -80,6 +80,9 @@ public:
     void call_hle(const std::string& module_name, const std::string& symbol_name,
                   PpcCpuState& ctx, GuestMemory& mem);
 
+    [[nodiscard]] bool is_import_implemented(const std::string& module_name,
+                                             const std::string& symbol_name) const;
+
     void on_unmapped_indirect_call(uint32_t addr, PpcCpuState& ctx, GuestMemory& mem);
 
     [[nodiscard]] const CafeDiagnosticCounters& diagnostics() const noexcept { return diag_; }

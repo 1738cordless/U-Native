@@ -3,8 +3,14 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <streambuf>
 #include <unordered_set>
 #include <zarchive/zarchivereader.h>
+
+#if defined(__unix__) || defined(__ANDROID__) || defined(__APPLE__)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace unative {
 
@@ -43,6 +49,79 @@ uint32_t parse_version_suffix(const std::string& folder_name) {
     }
 }
 
+#if defined(__unix__) || defined(__ANDROID__) || defined(__APPLE__)
+// Zero-copy 64-bit seekable std::istream backed by a POSIX/Android ParcelFileDescriptor.
+class PosixFdStreamBuf : public std::streambuf {
+public:
+    explicit PosixFdStreamBuf(int fd) : fd_(fd) {
+        struct stat st{};
+        if (fd_ >= 0 && fstat(fd_, &st) == 0) {
+            size_ = static_cast<int64_t>(st.st_size);
+        }
+        buf_.resize(64 * 1024);
+        setg(buf_.data(), buf_.data(), buf_.data());
+    }
+
+    ~PosixFdStreamBuf() override {
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+    }
+
+protected:
+    int_type underflow() override {
+        if (gptr() < egptr()) return traits_type::to_int_type(*gptr());
+        if (fd_ < 0 || pos_ >= size_) return traits_type::eof();
+
+        const ssize_t n = ::pread(fd_, buf_.data(), buf_.size(), static_cast<off_t>(pos_));
+        if (n <= 0) return traits_type::eof();
+        buf_start_pos_ = pos_;
+        pos_ += n;
+        setg(buf_.data(), buf_.data(), buf_.data() + n);
+        return traits_type::to_int_type(*gptr());
+    }
+
+    pos_type seekoff(off_type off, std::ios_base::seekdir way, std::ios_base::openmode which) override {
+        if (!(which & std::ios_base::in)) return pos_type(off_type(-1));
+        const int64_t cur = buf_start_pos_ + static_cast<int64_t>(gptr() - eback());
+        int64_t target = 0;
+        if (way == std::ios_base::beg)      target = static_cast<int64_t>(off);
+        else if (way == std::ios_base::cur) target = cur + static_cast<int64_t>(off);
+        else if (way == std::ios_base::end) target = size_ + static_cast<int64_t>(off);
+        else return pos_type(off_type(-1));
+
+        if (target < 0 || target > size_) return pos_type(off_type(-1));
+        if (target >= buf_start_pos_ && target <= buf_start_pos_ + static_cast<int64_t>(egptr() - eback())) {
+            setg(eback(), eback() + (target - buf_start_pos_), egptr());
+        } else {
+            pos_ = target;
+            buf_start_pos_ = target;
+            setg(buf_.data(), buf_.data(), buf_.data());
+        }
+        return pos_type(static_cast<off_type>(target));
+    }
+
+    pos_type seekpos(pos_type sp, std::ios_base::openmode which) override {
+        return seekoff(off_type(sp), std::ios_base::beg, which);
+    }
+
+private:
+    int fd_ = -1;
+    int64_t size_ = 0;
+    int64_t pos_ = 0;
+    int64_t buf_start_pos_ = 0;
+    std::vector<char> buf_;
+};
+
+class PosixFdIStream : public std::istream {
+public:
+    explicit PosixFdIStream(int fd) : std::istream(&sb_), sb_(fd) {}
+private:
+    PosixFdStreamBuf sb_;
+};
+#endif
+
 } // namespace
 
 WuaArchive::WuaArchive() = default;
@@ -74,6 +153,47 @@ VoidResult WuaArchive::open(const std::string& file_path) {
                         "] v" + std::to_string(metadata_.title_version) +
                         " (RPX: " + metadata_.main_rpx_path + ")");
     return VoidResult::ok();
+}
+
+VoidResult WuaArchive::open_from_stream(std::unique_ptr<std::istream> stream, const std::string& display_name) {
+    close();
+    source_path_ = display_name;
+
+    if (!stream) {
+        return VoidResult::err("Null stream provided for .wua: " + display_name);
+    }
+    ZArchiveReader* raw_reader = ZArchiveReader::OpenFromStream(std::move(stream));
+    if (!raw_reader) {
+        return VoidResult::err("Failed to parse ZArchive (.wua) stream: " + display_name);
+    }
+    reader_.reset(raw_reader);
+
+    auto scan_res = scan_title_roots();
+    if (!scan_res) {
+        close();
+        return scan_res;
+    }
+
+    parse_meta_xml();
+    discover_binaries();
+
+    Logger::info("WUA", "Opened stream '" + metadata_.title_name + "' [" + metadata_.title_id +
+                        "] v" + std::to_string(metadata_.title_version) +
+                        " (RPX: " + metadata_.main_rpx_path + ")");
+    return VoidResult::ok();
+}
+
+VoidResult WuaArchive::open_from_fd(int fd, const std::string& display_name) {
+#if defined(__unix__) || defined(__ANDROID__) || defined(__APPLE__)
+    if (fd < 0) {
+        return VoidResult::err("Invalid file descriptor (< 0) for .wua: " + display_name);
+    }
+    auto stream = std::make_unique<PosixFdIStream>(fd);
+    return open_from_stream(std::move(stream), display_name);
+#else
+    (void)fd;
+    return VoidResult::err("POSIX FD streaming is only supported on Android/Linux/macOS (" + display_name + ")");
+#endif
 }
 
 void WuaArchive::close() {

@@ -58,24 +58,7 @@ std::string escape_json(const std::string& in) {
     return out;
 }
 
-} // namespace
-
-extern "C" {
-
-// Inspects a .wua file and returns metadata JSON for the Android Library UI.
-JNIEXPORT jstring JNICALL
-Java_org_unative_app_nativebridge_UNativeBridge_nativeInspectWua(JNIEnv* env, jobject, jstring jpath) {
-    ensure_android_logger();
-    const std::string path = jstring_to_std(env, jpath);
-
-    unative::WuaArchive archive;
-    auto res = archive.open(path);
-    if (!res) {
-        const std::string err = "{\"ok\":false,\"error\":\"" + escape_json(res.error_message) + "\"}";
-        return env->NewStringUTF(err.c_str());
-    }
-
-    const auto& m = archive.metadata();
+std::string serialize_wua_metadata_json(const unative::WuaTitleMetadata& m) {
     std::ostringstream js;
     js << "{\"ok\":true"
        << ",\"titleId\":\"" << escape_json(m.title_id) << "\""
@@ -88,54 +71,10 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeInspectWua(JNIEnv* env, jo
        << ",\"hasDlc\":" << (m.has_dlc ? "true" : "false")
        << ",\"mainRpx\":\"" << escape_json(m.main_rpx_path) << "\""
        << "}";
-    return env->NewStringUTF(js.str().c_str());
+    return js.str();
 }
 
-// Decodes meta/iconTex.tga from a .wua archive into [width, height, ...RGBA bytes].
-JNIEXPORT jbyteArray JNICALL
-Java_org_unative_app_nativebridge_UNativeBridge_nativeLoadWuaIconRgba(JNIEnv* env, jobject, jstring jpath, jintArray outDims) {
-    ensure_android_logger();
-    unative::WuaArchive archive;
-    if (!archive.open(jstring_to_std(env, jpath))) return nullptr;
-
-    auto icon = archive.read_icon_rgba();
-    if (!icon) return nullptr;
-
-    if (outDims && env->GetArrayLength(outDims) >= 2) {
-        jint dims[2] = {static_cast<jint>(icon.value->width), static_cast<jint>(icon.value->height)};
-        env->SetIntArrayRegion(outDims, 0, 2, dims);
-    }
-
-    jbyteArray arr = env->NewByteArray(static_cast<jsize>(icon.value->pixels.size()));
-    if (arr) {
-        env->SetByteArrayRegion(arr, 0, static_cast<jsize>(icon.value->pixels.size()),
-                                reinterpret_cast<const jbyte*>(icon.value->pixels.data()));
-    }
-    return arr;
-}
-
-// Loads a .wua game and statically compiles its PowerPC RPX ahead-of-time for ARM64 execution.
-JNIEXPORT jstring JNICALL
-Java_org_unative_app_nativebridge_UNativeBridge_nativeBuildGame(JNIEnv* env, jobject, jstring jpath) {
-    ensure_android_logger();
-    const std::string path = jstring_to_std(env, jpath);
-
-    std::lock_guard<std::mutex> lock(g_session_mutex);
-    if (g_session) {
-        g_session->request_stop();
-    }
-    if (g_game_thread.joinable()) {
-        g_game_thread.join();
-    }
-
-    g_session = std::make_unique<unative::UNativeSession>();
-    auto res = g_session->load_and_compile_wua(path);
-    if (!res) {
-        const std::string err = "{\"ok\":false,\"error\":\"" + escape_json(res.error_message) + "\"}";
-        return env->NewStringUTF(err.c_str());
-    }
-
-    const auto& s = *res.value;
+std::string serialize_build_summary_json(const unative::BuildSummary& s) {
     std::ostringstream js;
     js << "{\"ok\":true"
        << ",\"titleName\":\"" << escape_json(s.metadata.title_name) << "\""
@@ -147,10 +86,116 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeBuildGame(JNIEnv* env, job
        << ",\"imports\":" << s.rpx_imports
        << ",\"compileMs\":" << s.aot.compile_time_ms
        << "}";
-    return env->NewStringUTF(js.str().c_str());
+    return js.str();
 }
 
-// Attaches Android SurfaceView to the Vulkan 1.3 GX2 backend and starts the native game thread.
+} // namespace
+
+extern "C" {
+
+// Inspects a .wua file from a file path.
+JNIEXPORT jstring JNICALL
+Java_org_unative_app_nativebridge_UNativeBridge_nativeInspectWua(JNIEnv* env, jobject, jstring jpath) {
+    ensure_android_logger();
+    unative::WuaArchive archive;
+    auto res = archive.open(jstring_to_std(env, jpath));
+    if (!res) {
+        const std::string err = "{\"ok\":false,\"error\":\"" + escape_json(res.error_message) + "\"}";
+        return env->NewStringUTF(err.c_str());
+    }
+    return env->NewStringUTF(serialize_wua_metadata_json(archive.metadata()).c_str());
+}
+
+// Zero-copy inspection directly from an Android SAF detached file descriptor (takes ownership of fd).
+JNIEXPORT jstring JNICALL
+Java_org_unative_app_nativebridge_UNativeBridge_nativeInspectWuaFd(JNIEnv* env, jobject, jint fd, jstring jname) {
+    ensure_android_logger();
+    unative::WuaArchive archive;
+    auto res = archive.open_from_fd(static_cast<int>(fd), jstring_to_std(env, jname));
+    if (!res) {
+        const std::string err = "{\"ok\":false,\"error\":\"" + escape_json(res.error_message) + "\"}";
+        return env->NewStringUTF(err.c_str());
+    }
+    return env->NewStringUTF(serialize_wua_metadata_json(archive.metadata()).c_str());
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_org_unative_app_nativebridge_UNativeBridge_nativeLoadWuaIconRgba(JNIEnv* env, jobject, jstring jpath, jintArray outDims) {
+    ensure_android_logger();
+    unative::WuaArchive archive;
+    if (!archive.open(jstring_to_std(env, jpath))) return nullptr;
+    auto icon = archive.read_icon_rgba();
+    if (!icon) return nullptr;
+
+    if (outDims && env->GetArrayLength(outDims) >= 2) {
+        jint dims[2] = {static_cast<jint>(icon.value->width), static_cast<jint>(icon.value->height)};
+        env->SetIntArrayRegion(outDims, 0, 2, dims);
+    }
+    jbyteArray arr = env->NewByteArray(static_cast<jsize>(icon.value->pixels.size()));
+    if (arr) {
+        env->SetByteArrayRegion(arr, 0, static_cast<jsize>(icon.value->pixels.size()),
+                                reinterpret_cast<const jbyte*>(icon.value->pixels.data()));
+    }
+    return arr;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_org_unative_app_nativebridge_UNativeBridge_nativeLoadWuaIconRgbaFd(JNIEnv* env, jobject, jint fd, jstring jname, jintArray outDims) {
+    ensure_android_logger();
+    unative::WuaArchive archive;
+    if (!archive.open_from_fd(static_cast<int>(fd), jstring_to_std(env, jname))) return nullptr;
+    auto icon = archive.read_icon_rgba();
+    if (!icon) return nullptr;
+
+    if (outDims && env->GetArrayLength(outDims) >= 2) {
+        jint dims[2] = {static_cast<jint>(icon.value->width), static_cast<jint>(icon.value->height)};
+        env->SetIntArrayRegion(outDims, 0, 2, dims);
+    }
+    jbyteArray arr = env->NewByteArray(static_cast<jsize>(icon.value->pixels.size()));
+    if (arr) {
+        env->SetByteArrayRegion(arr, 0, static_cast<jsize>(icon.value->pixels.size()),
+                                reinterpret_cast<const jbyte*>(icon.value->pixels.data()));
+    }
+    return arr;
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_unative_app_nativebridge_UNativeBridge_nativeBuildGame(JNIEnv* env, jobject, jstring jpath) {
+    ensure_android_logger();
+    const std::string path = jstring_to_std(env, jpath);
+
+    std::lock_guard<std::mutex> lock(g_session_mutex);
+    if (g_session) g_session->request_stop();
+    if (g_game_thread.joinable()) g_game_thread.join();
+
+    g_session = std::make_unique<unative::UNativeSession>();
+    auto res = g_session->load_and_compile_wua(path);
+    if (!res) {
+        const std::string err = "{\"ok\":false,\"error\":\"" + escape_json(res.error_message) + "\"}";
+        return env->NewStringUTF(err.c_str());
+    }
+    return env->NewStringUTF(serialize_build_summary_json(*res.value).c_str());
+}
+
+// Zero-copy build directly from an Android SAF detached file descriptor (works on 15 GB microSD .wua files!).
+JNIEXPORT jstring JNICALL
+Java_org_unative_app_nativebridge_UNativeBridge_nativeBuildGameFd(JNIEnv* env, jobject, jint fd, jstring jname) {
+    ensure_android_logger();
+    const std::string name = jstring_to_std(env, jname);
+
+    std::lock_guard<std::mutex> lock(g_session_mutex);
+    if (g_session) g_session->request_stop();
+    if (g_game_thread.joinable()) g_game_thread.join();
+
+    g_session = std::make_unique<unative::UNativeSession>();
+    auto res = g_session->load_and_compile_wua_fd(static_cast<int>(fd), name);
+    if (!res) {
+        const std::string err = "{\"ok\":false,\"error\":\"" + escape_json(res.error_message) + "\"}";
+        return env->NewStringUTF(err.c_str());
+    }
+    return env->NewStringUTF(serialize_build_summary_json(*res.value).c_str());
+}
+
 JNIEXPORT jboolean JNICALL
 Java_org_unative_app_nativebridge_UNativeBridge_nativeStartWithSurface(
     JNIEnv* env, jobject, jobject surface, jint width, jint height,
@@ -177,7 +222,7 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeStartWithSurface(
 
     auto init_res = g_session->attach_graphics(g_window, cfg);
     if (!init_res) {
-        __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "Vulkan init failed: %s", init_res.error_message.c_str());
+        unative::Logger::error("Vulkan", "Init failed: " + init_res.error_message);
         return JNI_FALSE;
     }
 
@@ -188,7 +233,10 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeStartWithSurface(
 
     g_game_thread = std::thread([] {
         if (g_session) {
-            g_session->run(500'000'000ull);
+            auto run_res = g_session->run(500'000'000ull);
+            if (!run_res) {
+                unative::Logger::warn("Runtime", "Execution stopped: " + run_res.error_message);
+            }
         }
     });
     return JNI_TRUE;
@@ -232,20 +280,13 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeUpdateInput(
 JNIEXPORT jstring JNICALL
 Java_org_unative_app_nativebridge_UNativeBridge_nativeGetDiagnosticsReport(JNIEnv* env, jobject) {
     std::lock_guard<std::mutex> lock(g_session_mutex);
-    if (!g_session) return env->NewStringUTF("No active U Native session.");
-
-    const auto& diag = g_session->cafe_os().diagnostics();
+    if (g_session) {
+        return env->NewStringUTF(g_session->generate_full_diagnostic_report().c_str());
+    }
     std::ostringstream out;
-    out << "=== U Native Diagnostic Report ===\n"
-        << "Title: " << g_session->archive().metadata().title_name
-        << " [" << g_session->archive().metadata().title_id << "]\n"
-        << "GPU: " << g_session->vulkan().device_name()
-        << " (" << g_session->vulkan().driver_info() << ")\n"
-        << "Instructions Executed: " << g_session->cpu().instructions_executed << "\n"
-        << "HLE Calls: " << diag.total_hle_calls << " | GX2 Frames: " << diag.gx2_swaps << "\n"
-        << "Missing Cafe OS Imports (" << diag.missing_imports.size() << "):\n";
-    for (const auto& [sym, cnt] : diag.missing_imports) {
-        out << "  - " << sym << " (" << cnt << "x)\n";
+    out << "No active game build session yet.\n\n[RECENT CORE LOGS]\n";
+    for (const auto& line : unative::Logger::get_recent_logs(200)) {
+        out << "  " << line << "\n";
     }
     return env->NewStringUTF(out.str().c_str());
 }

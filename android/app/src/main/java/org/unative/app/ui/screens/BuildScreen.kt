@@ -4,8 +4,11 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -26,7 +29,8 @@ fun BuildScreen(
     diagnosticsText: String,
     onRunBuild: (WuaGameEntry) -> Unit,
     onLaunchGame: (WuaGameEntry) -> Unit,
-    onRefreshDiagnostics: () -> Unit
+    onRefreshDiagnostics: () -> Unit,
+    onShareLogsClick: () -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -35,7 +39,18 @@ fun BuildScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Text("AOT Static Recompiler", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = UNativeCyan)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("AOT Static Recompiler", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = UNativeCyan)
+            FilledTonalButton(onClick = onShareLogsClick) {
+                Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Share Logs")
+            }
+        }
 
         if (selectedGame == null) {
             Text(
@@ -51,7 +66,11 @@ fun BuildScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(selectedGame.titleName, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                    Text("Title ID: ${selectedGame.titleId} | Main RPX: ${selectedGame.mainRpx}", color = UNativeTextSecondary, fontSize = 12.sp)
+                    Text(
+                        "Title ID: ${selectedGame.titleId} | Main RPX: ${selectedGame.mainRpx}",
+                        color = UNativeTextSecondary,
+                        fontSize = 12.sp
+                    )
 
                     if (isBuilding) {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
@@ -98,6 +117,12 @@ fun BuildScreen(
                         Text("Compile time: ${"%.1f".format(lastResult.compileTimeMs)} ms", fontSize = 13.sp)
                     } else {
                         Text(lastResult.errorMessage ?: "Unknown error", fontSize = 13.sp)
+                        Spacer(Modifier.height(4.dp))
+                        OutlinedButton(onClick = onShareLogsClick) {
+                            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Share Error Log to Google Drive")
+                        }
                     }
                 }
             }
@@ -111,10 +136,14 @@ fun BuildScreen(
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Runtime Diagnostics", fontWeight = FontWeight.Bold)
-                    TextButton(onClick = onRefreshDiagnostics) { Text("Refresh") }
+                    Text("Runtime Diagnostics & Import Audit", fontWeight = FontWeight.Bold)
+                    Row {
+                        TextButton(onClick = onRefreshDiagnostics) { Text("Refresh") }
+                        TextButton(onClick = onShareLogsClick) { Text("Share") }
+                    }
                 }
                 Text(
                     diagnosticsText.ifBlank { "Run a build or game session to capture Cafe OS import & GX2 diagnostics." },

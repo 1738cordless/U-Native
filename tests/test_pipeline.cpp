@@ -355,6 +355,17 @@ int main() {
     UNATIVE_CHECK(!spv_res.value->words.empty() && spv_res.value->words[0] == 0x07230203u);
     std::cout << "[PASS] Latte R700 -> Vulkan SPIR-V compiler (" << spv_res.value->words.size() << " words)\n";
 
+    // 7. Verify full diagnostic report generation & zero-copy stream open
+    const std::string report = session.generate_full_diagnostic_report();
+    UNATIVE_CHECK(report.find("[1] TITLE METADATA") != std::string::npos);
+    UNATIVE_CHECK(report.find("[3] STATIC CAFE OS IMPORT AUDIT") != std::string::npos);
+    UNATIVE_CHECK(report.find("Hello from U Native!") != std::string::npos);
+    WuaArchive stream_wua;
+    auto fs = std::make_unique<std::ifstream>(wua_path, std::ios::binary);
+    UNATIVE_CHECK(stream_wua.open_from_stream(std::move(fs), "stream_demo.wua").is_ok());
+    UNATIVE_CHECK(stream_wua.metadata().title_id == "0005000010999900");
+    std::cout << "[PASS] Full diagnostic report (" << report.size() << " bytes) & zero-copy stream open\n";
+
     std::error_code ec;
     std::filesystem::remove(tmp_wua, ec);
     std::cout << "[ALL TESTS PASSED] U Native core pipeline is green!\n";

@@ -26,6 +26,11 @@ void CafeOsRuntime::set_vpad_input(const VpadInputState& input) {
     prev_buttons_ = input.buttons_held;
 }
 
+bool CafeOsRuntime::is_import_implemented(const std::string& module_name,
+                                          const std::string& symbol_name) const {
+    return handlers_.contains(module_name + "::" + symbol_name);
+}
+
 void CafeOsRuntime::call_hle(const std::string& module_name, const std::string& symbol_name,
                              PpcCpuState& ctx, GuestMemory& mem) {
     diag_.total_hle_calls++;

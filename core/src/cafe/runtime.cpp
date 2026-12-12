@@ -1,6 +1,11 @@
 #include "unative/cafe/runtime.hpp"
 #include "unative/ppc/ppc_lifter_cpp.hpp"
 
+#include <cstdio>
+#include <iomanip>
+#include <map>
+#include <sstream>
+
 namespace unative {
 
 UNativeSession::UNativeSession() {
@@ -22,7 +27,18 @@ Result<BuildSummary> UNativeSession::load_and_compile_wua(const std::string& wua
     if (!open_res) {
         return Result<BuildSummary>::err(open_res.error_message);
     }
+    return compile_opened_archive();
+}
 
+Result<BuildSummary> UNativeSession::load_and_compile_wua_fd(int fd, const std::string& display_name) {
+    auto open_res = archive_.open_from_fd(fd, display_name);
+    if (!open_res) {
+        return Result<BuildSummary>::err(open_res.error_message);
+    }
+    return compile_opened_archive();
+}
+
+Result<BuildSummary> UNativeSession::compile_opened_archive() {
     auto rpx_bytes = archive_.read_main_rpx();
     if (!rpx_bytes) {
         return Result<BuildSummary>::err(rpx_bytes.error_message);
@@ -65,6 +81,115 @@ Result<BuildSummary> UNativeSession::load_and_compile_wua(const std::string& wua
     summary.rpx_sections = rpx_.sections.size();
     summary.rpx_imports = rpx_.imports.size();
     return Result<BuildSummary>::ok(std::move(summary));
+}
+
+std::string UNativeSession::generate_full_diagnostic_report() const {
+    auto hex32 = [](uint32_t v) {
+        char b[16];
+        std::snprintf(b, sizeof(b), "0x%08X", v);
+        return std::string(b);
+    };
+
+    const auto& m = archive_.metadata();
+    const auto& st = cfg_.stats;
+    const auto& aot_r = aot_.last_report();
+    const auto& diag = cafe_os_.diagnostics();
+    const double cov = (st.total_instructions > 0)
+                           ? (100.0 * static_cast<double>(st.decoded_instructions) /
+                              static_cast<double>(st.total_instructions))
+                           : 100.0;
+
+    std::ostringstream out;
+    out << "============================================================\n";
+    out << " U NATIVE DIAGNOSTIC REPORT (v0.1.0-alpha)\n";
+    out << "============================================================\n\n";
+
+    out << "[1] TITLE METADATA (.wua)\n";
+    out << "  Title Name:   " << (m.title_name.empty() ? "(none)" : m.title_name) << "\n";
+    out << "  Title ID:     " << m.title_id << " (v" << m.title_version << ")\n";
+    out << "  Product Code: " << m.product_code << " | SDK: " << m.sdk_version << "\n";
+    out << "  Publisher:    " << m.publisher << "\n";
+    out << "  Overlays:     Update=" << (m.has_update ? "Yes" : "No")
+        << " | DLC=" << (m.has_dlc ? "Yes" : "No") << "\n";
+    out << "  Main RPX:     " << m.main_rpx_path << "\n";
+    out << "  Extra RPLs:   " << m.rpl_paths.size() << "\n";
+    for (const auto& rpl : m.rpl_paths) {
+        out << "    - " << rpl << "\n";
+    }
+
+    out << "\n[2] RPX STRUCTURE & POWERPC AOT ANALYSIS\n";
+    out << "  Entry Point:       " << hex32(rpx_.entry_point) << "\n";
+    out << "  SDA / SDA2:        " << hex32(rpx_.file_info.sda_base) << " / " << hex32(rpx_.file_info.sda2_base) << "\n";
+    out << "  Sections:          " << rpx_.sections.size() << "\n";
+    out << "  Functions Found:   " << st.function_count << "\n";
+    out << "  PPC Coverage:      " << std::fixed << std::setprecision(2) << cov << "% ("
+        << st.decoded_instructions << "/" << st.total_instructions << " decoded, "
+        << st.unknown_instructions << " unknown)\n";
+    out << "  Native ARM64 AOT:  " << aot_r.native_arm64_blocks << " blocks compiled in "
+        << aot_r.compile_time_ms << " ms\n";
+
+    if (!st.unknown_primary_opcodes.empty()) {
+        out << "  Unknown Primary Opcodes:\n";
+        std::map<uint32_t, size_t> ordered(st.unknown_primary_opcodes.begin(), st.unknown_primary_opcodes.end());
+        for (const auto& [op, cnt] : ordered) {
+            out << "    - primary_op=" << op << " (" << cnt << " occurrences)\n";
+        }
+    }
+
+    out << "\n[3] STATIC CAFE OS IMPORT AUDIT (" << rpx_.imports.size() << " total imports)\n";
+    std::map<std::string, std::vector<std::string>> impl_by_mod;
+    std::map<std::string, std::vector<std::string>> miss_by_mod;
+    for (const auto& imp : rpx_.imports) {
+        if (cafe_os_.is_import_implemented(imp.module_name, imp.symbol_name)) {
+            impl_by_mod[imp.module_name].push_back(imp.symbol_name);
+        } else {
+            miss_by_mod[imp.module_name].push_back(imp.symbol_name);
+        }
+    }
+    size_t total_impl = 0, total_miss = 0;
+    for (const auto& [_, syms] : impl_by_mod) total_impl += syms.size();
+    for (const auto& [_, syms] : miss_by_mod) total_miss += syms.size();
+    out << "  Implemented: " << total_impl << " | Missing: " << total_miss << "\n";
+    for (const auto& [mod_name, syms] : miss_by_mod) {
+        out << "  [MISSING] " << mod_name << " (" << syms.size() << " symbols):\n";
+        for (size_t i = 0; i < syms.size() && i < 60; ++i) {
+            out << "    - " << syms[i] << "\n";
+        }
+        if (syms.size() > 60) {
+            out << "    ... (" << (syms.size() - 60) << " more)\n";
+        }
+    }
+
+    out << "\n[4] RUNTIME EXECUTION & GPU STATE\n";
+    out << "  GPU:               " << vulkan_.device_name() << " (" << vulkan_.driver_info() << ")\n";
+    out << "  Instructions Exec: " << cpu_.instructions_executed << "\n";
+    out << "  Halted:            " << (cpu_.halted ? "Yes" : "No") << "\n";
+    out << "  CPU Regs:          PC=" << hex32(cpu_.pc) << " LR=" << hex32(cpu_.lr)
+        << " SP(r1)=" << hex32(cpu_.gpr[1]) << " r3=" << hex32(cpu_.gpr[3])
+        << " r4=" << hex32(cpu_.gpr[4]) << " r5=" << hex32(cpu_.gpr[5]) << "\n";
+    out << "  HLE Calls:         " << diag.total_hle_calls
+        << " | GX2 Frames: " << diag.gx2_swaps
+        << " | WUA FS Reads: " << diag.fs_reads << "\n";
+
+    if (!diag.missing_imports.empty()) {
+        out << "  Runtime Missing Imports Hit:\n";
+        for (const auto& [sym, cnt] : diag.missing_imports) {
+            out << "    - " << sym << " (" << cnt << "x)\n";
+        }
+    }
+    if (!diag.os_reports.empty()) {
+        out << "  OSReport Output:\n";
+        for (const auto& line : diag.os_reports) {
+            out << "    > " << line << "\n";
+        }
+    }
+
+    out << "\n[5] CHRONOLOGICAL CORE LOG TAIL\n";
+    for (const auto& line : Logger::get_recent_logs(200)) {
+        out << "  " << line << "\n";
+    }
+    out << "============================================================\n";
+    return out.str();
 }
 
 Result<std::string> UNativeSession::export_lifted_cpp() const {
