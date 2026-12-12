@@ -39,21 +39,47 @@ PpcInsn decode_ppc(uint32_t raw, uint32_t addr) noexcept {
     in.bi     = in.ra;
 
     switch (primary) {
+        case 3:  in.op = PpcOpcode::TWI; break;
         case 4: { // Paired Singles SIMD (Espresso)
             const uint32_t xo10 = (raw >> 1) & 0x3FFu;
+            const uint32_t xo6  = (raw >> 1) & 0x3Fu;
             const uint32_t xo5  = (raw >> 1) & 0x1Fu;
+            if (xo6 == 6 || xo6 == 7 || xo6 == 38 || xo6 == 39) {
+                in.w_bit = ((raw >> 10) & 1u) != 0;
+                in.gqr_idx = static_cast<uint8_t>((raw >> 7) & 7u);
+                if (xo6 == 6)       in.op = PpcOpcode::PSQ_LX;
+                else if (xo6 == 7)  in.op = PpcOpcode::PSQ_STX;
+                else if (xo6 == 38) in.op = PpcOpcode::PSQ_LUX;
+                else                in.op = PpcOpcode::PSQ_STUX;
+                break;
+            }
             switch (xo5) {
+                case 10: in.op = PpcOpcode::PS_SUM0; break;
+                case 11: in.op = PpcOpcode::PS_SUM1; break;
+                case 12: in.op = PpcOpcode::PS_MULS0; break;
+                case 13: in.op = PpcOpcode::PS_MULS1; break;
+                case 14: in.op = PpcOpcode::PS_MADDS0; break;
+                case 15: in.op = PpcOpcode::PS_MADDS1; break;
+                case 18: in.op = PpcOpcode::PS_DIV; break;
                 case 20: in.op = PpcOpcode::PS_SUB; break;
                 case 21: in.op = PpcOpcode::PS_ADD; break;
+                case 23: in.op = PpcOpcode::PS_SEL; break;
+                case 24: in.op = PpcOpcode::PS_RES; break;
                 case 25: in.op = PpcOpcode::PS_MUL; break;
+                case 26: in.op = PpcOpcode::PS_RSQRTE; break;
                 case 28: in.op = PpcOpcode::PS_MSUB; break;
                 case 29: in.op = PpcOpcode::PS_MADD; break;
                 case 30: in.op = PpcOpcode::PS_NMSUB; break;
                 case 31: in.op = PpcOpcode::PS_NMADD; break;
                 default:
                     switch (xo10) {
+                        case 0:   in.op = PpcOpcode::PS_CMPU0; break;
+                        case 32:  in.op = PpcOpcode::PS_CMPO0; break;
                         case 40:  in.op = PpcOpcode::PS_NEG; break;
+                        case 64:  in.op = PpcOpcode::PS_CMPU1; break;
                         case 72:  in.op = PpcOpcode::PS_MR; break;
+                        case 96:  in.op = PpcOpcode::PS_CMPO1; break;
+                        case 136: in.op = PpcOpcode::PS_NABS; break;
                         case 264: in.op = PpcOpcode::PS_ABS; break;
                         case 528: in.op = PpcOpcode::PS_MERGE00; break;
                         case 560: in.op = PpcOpcode::PS_MERGE01; break;
@@ -65,14 +91,14 @@ PpcInsn decode_ppc(uint32_t raw, uint32_t addr) noexcept {
             }
             break;
         }
-        case 7:  in.op = PpcOpcode::MULLI; break;
-        case 8:  in.op = PpcOpcode::SUBFIC; break;
-        case 10: in.op = PpcOpcode::CMPLI; break;
-        case 11: in.op = PpcOpcode::CMPI; break;
-        case 12: in.op = PpcOpcode::ADDI; /* addic - mapped closely */ break;
-        case 13: in.op = PpcOpcode::ADDI; in.rc = true; break;
-        case 14: in.op = PpcOpcode::ADDI; break;
-        case 15: in.op = PpcOpcode::ADDIS; break;
+        case 7:  in.op = PpcOpcode::MULLI; in.rc = false; break;
+        case 8:  in.op = PpcOpcode::SUBFIC; in.rc = false; break;
+        case 10: in.op = PpcOpcode::CMPLI; in.rc = false; break;
+        case 11: in.op = PpcOpcode::CMPI; in.rc = false; break;
+        case 12: in.op = PpcOpcode::ADDIC; in.rc = false; break;
+        case 13: in.op = PpcOpcode::ADDIC; in.rc = true; break;
+        case 14: in.op = PpcOpcode::ADDI; in.rc = false; break;
+        case 15: in.op = PpcOpcode::ADDIS; in.rc = false; break;
         case 16: {
             in.op = PpcOpcode::BC;
             const int32_t bd = sign_extend(raw & 0xFFFCu, 16);
@@ -123,10 +149,10 @@ PpcInsn decode_ppc(uint32_t raw, uint32_t addr) noexcept {
             in.mb = static_cast<uint8_t>((raw >> 6) & 0x1Fu);
             in.me = static_cast<uint8_t>((raw >> 1) & 0x1Fu);
             break;
-        case 24: in.op = PpcOpcode::ORI; break;
-        case 25: in.op = PpcOpcode::ORIS; break;
-        case 26: in.op = PpcOpcode::XORI; break;
-        case 27: in.op = PpcOpcode::XORIS; break;
+        case 24: in.op = PpcOpcode::ORI; in.rc = false; break;
+        case 25: in.op = PpcOpcode::ORIS; in.rc = false; break;
+        case 26: in.op = PpcOpcode::XORI; in.rc = false; break;
+        case 27: in.op = PpcOpcode::XORIS; in.rc = false; break;
         case 28: in.op = PpcOpcode::ANDI_RC; in.rc = true; break;
         case 29: in.op = PpcOpcode::ANDIS_RC; in.rc = true; break;
         case 31: {
@@ -134,6 +160,7 @@ PpcInsn decode_ppc(uint32_t raw, uint32_t addr) noexcept {
             in.oe = (raw & (1u << 10)) != 0;
             switch (xo) {
                 case 0:   in.op = PpcOpcode::CMP; break;
+                case 4:   in.op = PpcOpcode::TW; break;
                 case 8:   in.op = PpcOpcode::SUBFC; break;
                 case 10:  in.op = PpcOpcode::ADDC; break;
                 case 11:  in.op = PpcOpcode::MULHWU; break;
@@ -145,12 +172,14 @@ PpcInsn decode_ppc(uint32_t raw, uint32_t addr) noexcept {
                 case 28:  in.op = PpcOpcode::AND; break;
                 case 32:  in.op = PpcOpcode::CMPL; break;
                 case 40:  in.op = PpcOpcode::SUBF; break;
+                case 54:  in.op = PpcOpcode::DCBST; break;
                 case 55:  in.op = PpcOpcode::LWZUX; break;
                 case 60:  in.op = PpcOpcode::ANDC; break;
                 case 75:  in.op = PpcOpcode::MULHW; break;
                 case 86:  in.op = PpcOpcode::DCBF; break;
                 case 87:  in.op = PpcOpcode::LBZX; break;
                 case 104: in.op = PpcOpcode::NEG; break;
+                case 119: in.op = PpcOpcode::LBZUX; break;
                 case 124: in.op = PpcOpcode::NOR; break;
                 case 136: in.op = PpcOpcode::SUBFE; break;
                 case 138: in.op = PpcOpcode::ADDE; break;
@@ -161,13 +190,19 @@ PpcInsn decode_ppc(uint32_t raw, uint32_t addr) noexcept {
                 case 150: in.op = PpcOpcode::STWCX_RC; in.rc = true; break;
                 case 151: in.op = PpcOpcode::STWX; break;
                 case 183: in.op = PpcOpcode::STWUX; break;
+                case 200: in.op = PpcOpcode::SUBFZE; break;
                 case 202: in.op = PpcOpcode::ADDZE; break;
                 case 215: in.op = PpcOpcode::STBX; break;
+                case 232: in.op = PpcOpcode::SUBFME; break;
                 case 234: in.op = PpcOpcode::ADDME; break;
                 case 235: in.op = PpcOpcode::MULLW; break;
+                case 246: in.op = PpcOpcode::DCBTST; break;
+                case 247: in.op = PpcOpcode::STBUX; break;
                 case 266: in.op = PpcOpcode::ADD; break;
+                case 278: in.op = PpcOpcode::DCBT; break;
                 case 279: in.op = PpcOpcode::LHZX; break;
                 case 284: in.op = PpcOpcode::EQV; break;
+                case 311: in.op = PpcOpcode::LHZUX; break;
                 case 316: in.op = PpcOpcode::XOR; break;
                 case 339:
                     in.op = PpcOpcode::MFSPR;
@@ -178,8 +213,10 @@ PpcInsn decode_ppc(uint32_t raw, uint32_t addr) noexcept {
                     in.op = PpcOpcode::MFTB;
                     in.spr = decode_spr(raw);
                     break;
+                case 375: in.op = PpcOpcode::LHAUX; break;
                 case 407: in.op = PpcOpcode::STHX; break;
                 case 412: in.op = PpcOpcode::ORC; break;
+                case 439: in.op = PpcOpcode::STHUX; break;
                 case 444: in.op = PpcOpcode::OR; break;
                 case 459: in.op = PpcOpcode::DIVWU; break;
                 case 467:
@@ -191,20 +228,29 @@ PpcInsn decode_ppc(uint32_t raw, uint32_t addr) noexcept {
                 case 534: in.op = PpcOpcode::LWBRX; break;
                 case 535: in.op = PpcOpcode::LFSX; break;
                 case 536: in.op = PpcOpcode::SRW; break;
+                case 567: in.op = PpcOpcode::LFSUX; break;
+                case 597: in.op = PpcOpcode::LSWI; break;
                 case 598: in.op = PpcOpcode::SYNC; break;
                 case 599: in.op = PpcOpcode::LFDX; break;
+                case 631: in.op = PpcOpcode::LFDUX; break;
                 case 662: in.op = PpcOpcode::STWBRX; break;
                 case 663: in.op = PpcOpcode::STFSX; break;
+                case 695: in.op = PpcOpcode::STFSUX; break;
+                case 725: in.op = PpcOpcode::STSWI; break;
                 case 727: in.op = PpcOpcode::STFDX; break;
+                case 759: in.op = PpcOpcode::STFDUX; break;
+                case 790: in.op = PpcOpcode::LHBRX; break;
                 case 792: in.op = PpcOpcode::SRAW; break;
                 case 824:
                     in.op = PpcOpcode::SRAWI;
                     in.sh = in.rb;
                     break;
                 case 854: in.op = PpcOpcode::EIEIO; break;
+                case 918: in.op = PpcOpcode::STHBRX; break;
                 case 922: in.op = PpcOpcode::EXTSH; break;
                 case 954: in.op = PpcOpcode::EXTSB; break;
                 case 982: in.op = PpcOpcode::ICBI; break;
+                case 983: in.op = PpcOpcode::STFIWX; break;
                 case 1014: in.op = PpcOpcode::DCBZ; break;
                 default:
                     break;
@@ -241,12 +287,19 @@ PpcInsn decode_ppc(uint32_t raw, uint32_t addr) noexcept {
             in.gqr_idx = static_cast<uint8_t>((raw >> 12) & 7u);
             in.simm = sign_extend(raw & 0xFFFu, 12);
             break;
+        case 57:
+            in.op = PpcOpcode::PSQ_LU;
+            in.w_bit = ((raw >> 15) & 1u) != 0;
+            in.gqr_idx = static_cast<uint8_t>((raw >> 12) & 7u);
+            in.simm = sign_extend(raw & 0xFFFu, 12);
+            break;
         case 59: {
             const uint32_t xo5 = (raw >> 1) & 0x1Fu;
             switch (xo5) {
                 case 18: in.op = PpcOpcode::FDIVS; break;
                 case 20: in.op = PpcOpcode::FSUBS; break;
                 case 21: in.op = PpcOpcode::FADDS; break;
+                case 24: in.op = PpcOpcode::FRES; break;
                 case 25: in.op = PpcOpcode::FMULS; break;
                 case 28: in.op = PpcOpcode::FMSUBS; break;
                 case 29: in.op = PpcOpcode::FMADDS; break;
@@ -262,6 +315,12 @@ PpcInsn decode_ppc(uint32_t raw, uint32_t addr) noexcept {
             in.gqr_idx = static_cast<uint8_t>((raw >> 12) & 7u);
             in.simm = sign_extend(raw & 0xFFFu, 12);
             break;
+        case 61:
+            in.op = PpcOpcode::PSQ_STU;
+            in.w_bit = ((raw >> 15) & 1u) != 0;
+            in.gqr_idx = static_cast<uint8_t>((raw >> 12) & 7u);
+            in.simm = sign_extend(raw & 0xFFFu, 12);
+            break;
         case 63: {
             const uint32_t xo5  = (raw >> 1) & 0x1Fu;
             const uint32_t xo10 = (raw >> 1) & 0x3FFu;
@@ -271,6 +330,7 @@ PpcInsn decode_ppc(uint32_t raw, uint32_t addr) noexcept {
                 case 21: in.op = PpcOpcode::FADD; break;
                 case 23: in.op = PpcOpcode::FSEL; break;
                 case 25: in.op = PpcOpcode::FMUL; break;
+                case 26: in.op = PpcOpcode::FRSQRTE; break;
                 case 28: in.op = PpcOpcode::FMSUB; break;
                 case 29: in.op = PpcOpcode::FMADD; break;
                 case 30: in.op = PpcOpcode::FNMSUB; break;
@@ -281,10 +341,15 @@ PpcInsn decode_ppc(uint32_t raw, uint32_t addr) noexcept {
                         case 12:  in.op = PpcOpcode::FRSP; break;
                         case 15:  in.op = PpcOpcode::FCTIWZ; break;
                         case 32:  in.op = PpcOpcode::FCMPO; break;
+                        case 38:  in.op = PpcOpcode::MTFSB1; break;
                         case 40:  in.op = PpcOpcode::FNEG; break;
+                        case 70:  in.op = PpcOpcode::MTFSB0; break;
                         case 72:  in.op = PpcOpcode::FMR; break;
+                        case 134: in.op = PpcOpcode::MTFSFI; break;
                         case 136: in.op = PpcOpcode::FNABS; break;
                         case 264: in.op = PpcOpcode::FABS; break;
+                        case 583: in.op = PpcOpcode::MFFS; break;
+                        case 711: in.op = PpcOpcode::MTFSF; break;
                         default:  break;
                     }
                     break;

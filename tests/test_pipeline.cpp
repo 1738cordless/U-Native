@@ -347,13 +347,32 @@ int main() {
               << ", OSReport='" << session.cafe_os().diagnostics().os_reports[0]
               << "', GX2 swaps=" << session.cafe_os().diagnostics().gx2_swaps << "\n";
 
-    // 6. Verify Latte R700 -> Vulkan SPIR-V compiler emits valid SPIR-V header
+    // 6. Verify Latte R700 analyzer + Vulkan SPIR-V compiler (Vertex & Fragment)
     LatteToSpirvCompiler spirv_cc;
-    const std::vector<uint8_t> dummy_r700(16, 0x00);
-    auto spv_res = spirv_cc.compile(dummy_r700, LatteShaderStage::Fragment);
-    UNATIVE_CHECK(spv_res.is_ok());
-    UNATIVE_CHECK(!spv_res.value->words.empty() && spv_res.value->words[0] == 0x07230203u);
-    std::cout << "[PASS] Latte R700 -> Vulkan SPIR-V compiler (" << spv_res.value->words.size() << " words)\n";
+    // Synthetic R700 bytecode: CF_ALU + CF_EXPORT_DONE(POS0, EOP=1)
+    std::vector<uint8_t> synth_r700(16, 0x00);
+    write_be32(&synth_r700[4], 0x08u << 26);                         // CF_ALU
+    write_be32(&synth_r700[8], 1u << 13);                            // EXPORT type=POS
+    write_be32(&synth_r700[12], (0x28u << 23) | (1u << 21));         // CF_EXPORT_DONE | EOP
+    auto verify_spirv = [](const std::vector<uint32_t>& words) {
+        UNATIVE_CHECK(words.size() > 5 && words[0] == 0x07230203u);
+        size_t pos = 5;
+        while (pos < words.size()) {
+            const uint32_t wc = words[pos] >> 16;
+            UNATIVE_CHECK(wc >= 1 && pos + wc <= words.size());
+            pos += wc;
+        }
+        UNATIVE_CHECK(pos == words.size());
+    };
+    auto vs_res = spirv_cc.compile(synth_r700, LatteShaderStage::Vertex);
+    auto fs_res = spirv_cc.compile(synth_r700, LatteShaderStage::Fragment);
+    UNATIVE_CHECK(vs_res.is_ok() && fs_res.is_ok());
+    UNATIVE_CHECK(vs_res.value->analysis.alu_clauses == 1u);
+    UNATIVE_CHECK(vs_res.value->analysis.has_position_export);
+    verify_spirv(vs_res.value->words);
+    verify_spirv(fs_res.value->words);
+    std::cout << "[PASS] Latte R700 analyzer + Vulkan SPIR-V compiler (VS=" << vs_res.value->words.size()
+              << "w, FS=" << fs_res.value->words.size() << "w)\n";
 
     // 7. Verify full diagnostic report generation & zero-copy stream open
     const std::string report = session.generate_full_diagnostic_report();

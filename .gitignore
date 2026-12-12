@@ -29,7 +29,7 @@ Thumbs.db
 *.rpx
 *.rpl
 keys.txt
-dumps/
-games/
-output/
-work/
+/dumps/
+/games/
+/output/
+/work/

@@ -40,6 +40,10 @@ public:
     // Compiles all functions in the RPX module ahead of time.
     AotCompilationReport compile_module(const RpxModule& mod, const PpcProgramCfg& cfg);
 
+    // Registers a dynamically resolved import trampoline (used by OSDynLoad_FindExport).
+    void register_dynamic_import(uint32_t addr, const std::string& module_name,
+                                 const std::string& symbol_name);
+
     // Executes starting at entry_addr until guest returns to sentinel LR (0xFFFFFFFC) or hits max_steps.
     VoidResult execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMemory& mem, CafeOsRuntime& os,
                        uint64_t max_steps = 10'000'000);

@@ -3,6 +3,7 @@
 #include "unative/cafe/memory.hpp"
 #include "unative/common/endian.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -211,7 +212,12 @@ AotCompilationReport PpcAotEngine::compile_module(const RpxModule& mod, const Pp
     report_ = {};
 
     for (const auto& imp : mod.imports) {
-        imports_by_addr_[imp.stub_vaddr] = imp;
+        if (!imp.is_data) {
+            imports_by_addr_[imp.stub_vaddr] = imp;
+            if (imp.original_vaddr != 0) {
+                imports_by_addr_[imp.original_vaddr] = imp;
+            }
+        }
     }
     report_.hle_trampolines = imports_by_addr_.size();
 
@@ -277,8 +283,14 @@ void PpcAotEngine::exec_single(const PpcInsn& in, PpcCpuState& ctx, GuestMemory&
     switch (in.op) {
         case PpcOpcode::ADDI:
             ctx.gpr[in.rd] = ra0(in.ra) + static_cast<uint32_t>(in.simm);
+            break;
+        case PpcOpcode::ADDIC: {
+            const uint64_t sum = static_cast<uint64_t>(ctx.gpr[in.ra]) + static_cast<uint32_t>(in.simm);
+            ctx.gpr[in.rd] = static_cast<uint32_t>(sum);
+            ctx.set_carry(sum > 0xFFFFFFFFull);
             if (in.rc) ctx.set_cr0(ctx.gpr[in.rd]);
             break;
+        }
         case PpcOpcode::ADDIS:
             ctx.gpr[in.rd] = ra0(in.ra) + (in.uimm << 16);
             break;
@@ -307,12 +319,40 @@ void PpcAotEngine::exec_single(const PpcInsn& in, PpcCpuState& ctx, GuestMemory&
             if (in.rc) ctx.set_cr0(ctx.gpr[in.rd]);
             break;
         }
+        case PpcOpcode::ADDME: {
+            const uint64_t sum = static_cast<uint64_t>(ctx.gpr[in.ra]) + ctx.carry() + 0xFFFFFFFFull;
+            ctx.gpr[in.rd] = static_cast<uint32_t>(sum);
+            ctx.set_carry(sum > 0xFFFFFFFFull);
+            if (in.rc) ctx.set_cr0(ctx.gpr[in.rd]);
+            break;
+        }
         case PpcOpcode::SUBF:
             ctx.gpr[in.rd] = ctx.gpr[in.rb] - ctx.gpr[in.ra];
             if (in.rc) ctx.set_cr0(ctx.gpr[in.rd]);
             break;
         case PpcOpcode::SUBFC: {
             const uint64_t res = static_cast<uint64_t>(~ctx.gpr[in.ra]) + ctx.gpr[in.rb] + 1ull;
+            ctx.gpr[in.rd] = static_cast<uint32_t>(res);
+            ctx.set_carry(res > 0xFFFFFFFFull);
+            if (in.rc) ctx.set_cr0(ctx.gpr[in.rd]);
+            break;
+        }
+        case PpcOpcode::SUBFE: {
+            const uint64_t res = static_cast<uint64_t>(~ctx.gpr[in.ra]) + ctx.gpr[in.rb] + ctx.carry();
+            ctx.gpr[in.rd] = static_cast<uint32_t>(res);
+            ctx.set_carry(res > 0xFFFFFFFFull);
+            if (in.rc) ctx.set_cr0(ctx.gpr[in.rd]);
+            break;
+        }
+        case PpcOpcode::SUBFZE: {
+            const uint64_t res = static_cast<uint64_t>(~ctx.gpr[in.ra]) + ctx.carry();
+            ctx.gpr[in.rd] = static_cast<uint32_t>(res);
+            ctx.set_carry(res > 0xFFFFFFFFull);
+            if (in.rc) ctx.set_cr0(ctx.gpr[in.rd]);
+            break;
+        }
+        case PpcOpcode::SUBFME: {
+            const uint64_t res = static_cast<uint64_t>(~ctx.gpr[in.ra]) + ctx.carry() + 0xFFFFFFFFull;
             ctx.gpr[in.rd] = static_cast<uint32_t>(res);
             ctx.set_carry(res > 0xFFFFFFFFull);
             if (in.rc) ctx.set_cr0(ctx.gpr[in.rd]);
@@ -434,6 +474,19 @@ void PpcAotEngine::exec_single(const PpcInsn& in, PpcCpuState& ctx, GuestMemory&
             if (in.rc) ctx.set_cr0(ctx.gpr[in.ra]);
             break;
         }
+        case PpcOpcode::SRAW: {
+            const uint32_t s = ctx.gpr[in.rb] & 0x3Fu;
+            const int32_t val = static_cast<int32_t>(ctx.gpr[in.rd]);
+            if (s >= 32u) {
+                ctx.gpr[in.ra] = (val < 0) ? 0xFFFFFFFFu : 0u;
+                ctx.set_carry(val < 0);
+            } else {
+                ctx.gpr[in.ra] = static_cast<uint32_t>(val >> s);
+                ctx.set_carry(val < 0 && s > 0 && ((ctx.gpr[in.rd] & ((1u << s) - 1u)) != 0));
+            }
+            if (in.rc) ctx.set_cr0(ctx.gpr[in.ra]);
+            break;
+        }
         case PpcOpcode::SRAWI: {
             const int32_t val = static_cast<int32_t>(ctx.gpr[in.rd]);
             ctx.gpr[in.ra] = static_cast<uint32_t>(val >> in.sh);
@@ -441,6 +494,22 @@ void PpcAotEngine::exec_single(const PpcInsn& in, PpcCpuState& ctx, GuestMemory&
             if (in.rc) ctx.set_cr0(ctx.gpr[in.ra]);
             break;
         }
+        case PpcOpcode::CRAND:  ctx.set_cr_bit(in.rd, ctx.get_cr_bit(in.ra) & ctx.get_cr_bit(in.rb)); break;
+        case PpcOpcode::CRANDC: ctx.set_cr_bit(in.rd, ctx.get_cr_bit(in.ra) & (ctx.get_cr_bit(in.rb) ^ 1u)); break;
+        case PpcOpcode::CROR:   ctx.set_cr_bit(in.rd, ctx.get_cr_bit(in.ra) | ctx.get_cr_bit(in.rb)); break;
+        case PpcOpcode::CRORC:  ctx.set_cr_bit(in.rd, ctx.get_cr_bit(in.ra) | (ctx.get_cr_bit(in.rb) ^ 1u)); break;
+        case PpcOpcode::CRXOR:  ctx.set_cr_bit(in.rd, ctx.get_cr_bit(in.ra) ^ ctx.get_cr_bit(in.rb)); break;
+        case PpcOpcode::CRNAND: ctx.set_cr_bit(in.rd, (ctx.get_cr_bit(in.ra) & ctx.get_cr_bit(in.rb)) ^ 1u); break;
+        case PpcOpcode::CRNOR:  ctx.set_cr_bit(in.rd, (ctx.get_cr_bit(in.ra) | ctx.get_cr_bit(in.rb)) ^ 1u); break;
+        case PpcOpcode::CREQV:  ctx.set_cr_bit(in.rd, (ctx.get_cr_bit(in.ra) ^ ctx.get_cr_bit(in.rb)) ^ 1u); break;
+        case PpcOpcode::EQV:
+            ctx.gpr[in.ra] = ~(ctx.gpr[in.rd] ^ ctx.gpr[in.rb]);
+            if (in.rc) ctx.set_cr0(ctx.gpr[in.ra]);
+            break;
+        case PpcOpcode::NAND:
+            ctx.gpr[in.ra] = ~(ctx.gpr[in.rd] & ctx.gpr[in.rb]);
+            if (in.rc) ctx.set_cr0(ctx.gpr[in.ra]);
+            break;
         case PpcOpcode::CMPI:  ctx.set_cr_signed(in.crfd, static_cast<int32_t>(ctx.gpr[in.ra]), in.simm); break;
         case PpcOpcode::CMP:   ctx.set_cr_signed(in.crfd, static_cast<int32_t>(ctx.gpr[in.ra]), static_cast<int32_t>(ctx.gpr[in.rb])); break;
         case PpcOpcode::CMPLI: ctx.set_cr_unsigned(in.crfd, ctx.gpr[in.ra], in.uimm); break;
@@ -456,33 +525,79 @@ void PpcAotEngine::exec_single(const PpcInsn& in, PpcCpuState& ctx, GuestMemory&
             break;
 
         // Loads & Stores
-        case PpcOpcode::LBZ:  ctx.gpr[in.rd] = mem.read8(ra0(in.ra) + static_cast<uint32_t>(in.simm)); break;
-        case PpcOpcode::LBZU: { const uint32_t ea = ctx.gpr[in.ra] + static_cast<uint32_t>(in.simm); ctx.gpr[in.rd] = mem.read8(ea); ctx.gpr[in.ra] = ea; break; }
-        case PpcOpcode::LBZX: ctx.gpr[in.rd] = mem.read8(ra0(in.ra) + ctx.gpr[in.rb]); break;
-        case PpcOpcode::LHZ:  ctx.gpr[in.rd] = mem.read16(ra0(in.ra) + static_cast<uint32_t>(in.simm)); break;
-        case PpcOpcode::LHZX: ctx.gpr[in.rd] = mem.read16(ra0(in.ra) + ctx.gpr[in.rb]); break;
-        case PpcOpcode::LHA:  ctx.gpr[in.rd] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(mem.read16(ra0(in.ra) + static_cast<uint32_t>(in.simm))))); break;
-        case PpcOpcode::LWZ:  ctx.gpr[in.rd] = mem.read32(ra0(in.ra) + static_cast<uint32_t>(in.simm)); break;
-        case PpcOpcode::LWZU: { const uint32_t ea = ctx.gpr[in.ra] + static_cast<uint32_t>(in.simm); ctx.gpr[in.rd] = mem.read32(ea); ctx.gpr[in.ra] = ea; break; }
-        case PpcOpcode::LWZX: ctx.gpr[in.rd] = mem.read32(ra0(in.ra) + ctx.gpr[in.rb]); break;
+        case PpcOpcode::LBZ:   ctx.gpr[in.rd] = mem.read8(ra0(in.ra) + static_cast<uint32_t>(in.simm)); break;
+        case PpcOpcode::LBZU:  { const uint32_t ea = ctx.gpr[in.ra] + static_cast<uint32_t>(in.simm); ctx.gpr[in.rd] = mem.read8(ea); ctx.gpr[in.ra] = ea; break; }
+        case PpcOpcode::LBZX:  ctx.gpr[in.rd] = mem.read8(ra0(in.ra) + ctx.gpr[in.rb]); break;
+        case PpcOpcode::LBZUX: { const uint32_t ea = ctx.gpr[in.ra] + ctx.gpr[in.rb]; ctx.gpr[in.rd] = mem.read8(ea); ctx.gpr[in.ra] = ea; break; }
+        case PpcOpcode::LHZ:   ctx.gpr[in.rd] = mem.read16(ra0(in.ra) + static_cast<uint32_t>(in.simm)); break;
+        case PpcOpcode::LHZU:  { const uint32_t ea = ctx.gpr[in.ra] + static_cast<uint32_t>(in.simm); ctx.gpr[in.rd] = mem.read16(ea); ctx.gpr[in.ra] = ea; break; }
+        case PpcOpcode::LHZX:  ctx.gpr[in.rd] = mem.read16(ra0(in.ra) + ctx.gpr[in.rb]); break;
+        case PpcOpcode::LHZUX: { const uint32_t ea = ctx.gpr[in.ra] + ctx.gpr[in.rb]; ctx.gpr[in.rd] = mem.read16(ea); ctx.gpr[in.ra] = ea; break; }
+        case PpcOpcode::LHBRX: ctx.gpr[in.rd] = bswap16(mem.read16(ra0(in.ra) + ctx.gpr[in.rb])); break;
+        case PpcOpcode::LHA:   ctx.gpr[in.rd] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(mem.read16(ra0(in.ra) + static_cast<uint32_t>(in.simm))))); break;
+        case PpcOpcode::LHAU:  { const uint32_t ea = ctx.gpr[in.ra] + static_cast<uint32_t>(in.simm); ctx.gpr[in.rd] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(mem.read16(ea)))); ctx.gpr[in.ra] = ea; break; }
+        case PpcOpcode::LHAX:  ctx.gpr[in.rd] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(mem.read16(ra0(in.ra) + ctx.gpr[in.rb])))); break;
+        case PpcOpcode::LHAUX: { const uint32_t ea = ctx.gpr[in.ra] + ctx.gpr[in.rb]; ctx.gpr[in.rd] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(mem.read16(ea)))); ctx.gpr[in.ra] = ea; break; }
+        case PpcOpcode::LWZ:   ctx.gpr[in.rd] = mem.read32(ra0(in.ra) + static_cast<uint32_t>(in.simm)); break;
+        case PpcOpcode::LWZU:  { const uint32_t ea = ctx.gpr[in.ra] + static_cast<uint32_t>(in.simm); ctx.gpr[in.rd] = mem.read32(ea); ctx.gpr[in.ra] = ea; break; }
+        case PpcOpcode::LWZX:  ctx.gpr[in.rd] = mem.read32(ra0(in.ra) + ctx.gpr[in.rb]); break;
+        case PpcOpcode::LWZUX: { const uint32_t ea = ctx.gpr[in.ra] + ctx.gpr[in.rb]; ctx.gpr[in.rd] = mem.read32(ea); ctx.gpr[in.ra] = ea; break; }
         case PpcOpcode::LWBRX: ctx.gpr[in.rd] = bswap32(mem.read32(ra0(in.ra) + ctx.gpr[in.rb])); break;
         case PpcOpcode::LMW: {
             uint32_t ea = ra0(in.ra) + static_cast<uint32_t>(in.simm);
             for (uint32_t r = in.rd; r < 32; ++r, ea += 4) ctx.gpr[r] = mem.read32(ea);
             break;
         }
-        case PpcOpcode::STB:  mem.write8(ra0(in.ra) + static_cast<uint32_t>(in.simm), static_cast<uint8_t>(ctx.gpr[in.rd])); break;
-        case PpcOpcode::STBU: { const uint32_t ea = ctx.gpr[in.ra] + static_cast<uint32_t>(in.simm); mem.write8(ea, static_cast<uint8_t>(ctx.gpr[in.rd])); ctx.gpr[in.ra] = ea; break; }
-        case PpcOpcode::STBX: mem.write8(ra0(in.ra) + ctx.gpr[in.rb], static_cast<uint8_t>(ctx.gpr[in.rd])); break;
-        case PpcOpcode::STH:  mem.write16(ra0(in.ra) + static_cast<uint32_t>(in.simm), static_cast<uint16_t>(ctx.gpr[in.rd])); break;
-        case PpcOpcode::STHX: mem.write16(ra0(in.ra) + ctx.gpr[in.rb], static_cast<uint16_t>(ctx.gpr[in.rd])); break;
-        case PpcOpcode::STW:  mem.write32(ra0(in.ra) + static_cast<uint32_t>(in.simm), ctx.gpr[in.rd]); break;
-        case PpcOpcode::STWU: { const uint32_t ea = ctx.gpr[in.ra] + static_cast<uint32_t>(in.simm); mem.write32(ea, ctx.gpr[in.rd]); ctx.gpr[in.ra] = ea; break; }
-        case PpcOpcode::STWX: mem.write32(ra0(in.ra) + ctx.gpr[in.rb], ctx.gpr[in.rd]); break;
+        case PpcOpcode::LSWI: {
+            uint32_t ea = ra0(in.ra);
+            uint32_t nb = (in.rb == 0) ? 32u : in.rb;
+            uint32_t r = in.rd;
+            while (nb > 0) {
+                uint32_t word = 0;
+                for (uint32_t b = 0; b < 4 && nb > 0; ++b, --nb) {
+                    word |= static_cast<uint32_t>(mem.read8(ea++)) << (24u - b * 8u);
+                }
+                ctx.gpr[r] = word;
+                r = (r + 1u) & 31u;
+            }
+            break;
+        }
+        case PpcOpcode::STB:   mem.write8(ra0(in.ra) + static_cast<uint32_t>(in.simm), static_cast<uint8_t>(ctx.gpr[in.rd])); break;
+        case PpcOpcode::STBU:  { const uint32_t ea = ctx.gpr[in.ra] + static_cast<uint32_t>(in.simm); mem.write8(ea, static_cast<uint8_t>(ctx.gpr[in.rd])); ctx.gpr[in.ra] = ea; break; }
+        case PpcOpcode::STBX:  mem.write8(ra0(in.ra) + ctx.gpr[in.rb], static_cast<uint8_t>(ctx.gpr[in.rd])); break;
+        case PpcOpcode::STBUX: { const uint32_t ea = ctx.gpr[in.ra] + ctx.gpr[in.rb]; mem.write8(ea, static_cast<uint8_t>(ctx.gpr[in.rd])); ctx.gpr[in.ra] = ea; break; }
+        case PpcOpcode::STH:   mem.write16(ra0(in.ra) + static_cast<uint32_t>(in.simm), static_cast<uint16_t>(ctx.gpr[in.rd])); break;
+        case PpcOpcode::STHU:  { const uint32_t ea = ctx.gpr[in.ra] + static_cast<uint32_t>(in.simm); mem.write16(ea, static_cast<uint16_t>(ctx.gpr[in.rd])); ctx.gpr[in.ra] = ea; break; }
+        case PpcOpcode::STHX:  mem.write16(ra0(in.ra) + ctx.gpr[in.rb], static_cast<uint16_t>(ctx.gpr[in.rd])); break;
+        case PpcOpcode::STHUX: { const uint32_t ea = ctx.gpr[in.ra] + ctx.gpr[in.rb]; mem.write16(ea, static_cast<uint16_t>(ctx.gpr[in.rd])); ctx.gpr[in.ra] = ea; break; }
+        case PpcOpcode::STHBRX: mem.write16(ra0(in.ra) + ctx.gpr[in.rb], bswap16(static_cast<uint16_t>(ctx.gpr[in.rd]))); break;
+        case PpcOpcode::STW:   mem.write32(ra0(in.ra) + static_cast<uint32_t>(in.simm), ctx.gpr[in.rd]); break;
+        case PpcOpcode::STWU:  { const uint32_t ea = ctx.gpr[in.ra] + static_cast<uint32_t>(in.simm); mem.write32(ea, ctx.gpr[in.rd]); ctx.gpr[in.ra] = ea; break; }
+        case PpcOpcode::STWX:  mem.write32(ra0(in.ra) + ctx.gpr[in.rb], ctx.gpr[in.rd]); break;
+        case PpcOpcode::STWUX: { const uint32_t ea = ctx.gpr[in.ra] + ctx.gpr[in.rb]; mem.write32(ea, ctx.gpr[in.rd]); ctx.gpr[in.ra] = ea; break; }
         case PpcOpcode::STWBRX: mem.write32(ra0(in.ra) + ctx.gpr[in.rb], bswap32(ctx.gpr[in.rd])); break;
         case PpcOpcode::STMW: {
             uint32_t ea = ra0(in.ra) + static_cast<uint32_t>(in.simm);
             for (uint32_t r = in.rd; r < 32; ++r, ea += 4) mem.write32(ea, ctx.gpr[r]);
+            break;
+        }
+        case PpcOpcode::STSWI: {
+            uint32_t ea = ra0(in.ra);
+            uint32_t nb = (in.rb == 0) ? 32u : in.rb;
+            uint32_t r = in.rd;
+            while (nb > 0) {
+                const uint32_t word = ctx.gpr[r];
+                for (uint32_t b = 0; b < 4 && nb > 0; ++b, --nb) {
+                    mem.write8(ea++, static_cast<uint8_t>((word >> (24u - b * 8u)) & 0xFFu));
+                }
+                r = (r + 1u) & 31u;
+            }
+            break;
+        }
+        case PpcOpcode::STFIWX: {
+            const uint32_t ea = ra0(in.ra) + ctx.gpr[in.rb];
+            const uint64_t bits = std::bit_cast<uint64_t>(ctx.fpr[in.rd].ps0);
+            mem.write32(ea, static_cast<uint32_t>(bits & 0xFFFFFFFFu));
             break;
         }
         case PpcOpcode::LWARX: {
@@ -507,19 +622,82 @@ void PpcAotEngine::exec_single(const PpcInsn& in, PpcCpuState& ctx, GuestMemory&
         // Floating point & Paired Singles
         case PpcOpcode::LFS: {
             const float v = mem.read_f32(ra0(in.ra) + static_cast<uint32_t>(in.simm));
-            ctx.fpr[in.rd].ps0 = v;
-            ctx.fpr[in.rd].ps1 = v;
+            ctx.fpr[in.rd].ps0 = v; ctx.fpr[in.rd].ps1 = v;
+            break;
+        }
+        case PpcOpcode::LFSU: {
+            const uint32_t ea = ctx.gpr[in.ra] + static_cast<uint32_t>(in.simm);
+            const float v = mem.read_f32(ea);
+            ctx.fpr[in.rd].ps0 = v; ctx.fpr[in.rd].ps1 = v;
+            ctx.gpr[in.ra] = ea;
+            break;
+        }
+        case PpcOpcode::LFSX: {
+            const float v = mem.read_f32(ra0(in.ra) + ctx.gpr[in.rb]);
+            ctx.fpr[in.rd].ps0 = v; ctx.fpr[in.rd].ps1 = v;
+            break;
+        }
+        case PpcOpcode::LFSUX: {
+            const uint32_t ea = ctx.gpr[in.ra] + ctx.gpr[in.rb];
+            const float v = mem.read_f32(ea);
+            ctx.fpr[in.rd].ps0 = v; ctx.fpr[in.rd].ps1 = v;
+            ctx.gpr[in.ra] = ea;
             break;
         }
         case PpcOpcode::LFD:
             ctx.fpr[in.rd].ps0 = mem.read_f64(ra0(in.ra) + static_cast<uint32_t>(in.simm));
             break;
+        case PpcOpcode::LFDU: {
+            const uint32_t ea = ctx.gpr[in.ra] + static_cast<uint32_t>(in.simm);
+            ctx.fpr[in.rd].ps0 = mem.read_f64(ea);
+            ctx.gpr[in.ra] = ea;
+            break;
+        }
+        case PpcOpcode::LFDX:
+            ctx.fpr[in.rd].ps0 = mem.read_f64(ra0(in.ra) + ctx.gpr[in.rb]);
+            break;
+        case PpcOpcode::LFDUX: {
+            const uint32_t ea = ctx.gpr[in.ra] + ctx.gpr[in.rb];
+            ctx.fpr[in.rd].ps0 = mem.read_f64(ea);
+            ctx.gpr[in.ra] = ea;
+            break;
+        }
         case PpcOpcode::STFS:
             mem.write_f32(ra0(in.ra) + static_cast<uint32_t>(in.simm), static_cast<float>(ctx.fpr[in.rd].ps0));
             break;
+        case PpcOpcode::STFSU: {
+            const uint32_t ea = ctx.gpr[in.ra] + static_cast<uint32_t>(in.simm);
+            mem.write_f32(ea, static_cast<float>(ctx.fpr[in.rd].ps0));
+            ctx.gpr[in.ra] = ea;
+            break;
+        }
+        case PpcOpcode::STFSX:
+            mem.write_f32(ra0(in.ra) + ctx.gpr[in.rb], static_cast<float>(ctx.fpr[in.rd].ps0));
+            break;
+        case PpcOpcode::STFSUX: {
+            const uint32_t ea = ctx.gpr[in.ra] + ctx.gpr[in.rb];
+            mem.write_f32(ea, static_cast<float>(ctx.fpr[in.rd].ps0));
+            ctx.gpr[in.ra] = ea;
+            break;
+        }
         case PpcOpcode::STFD:
             mem.write_f64(ra0(in.ra) + static_cast<uint32_t>(in.simm), ctx.fpr[in.rd].ps0);
             break;
+        case PpcOpcode::STFDU: {
+            const uint32_t ea = ctx.gpr[in.ra] + static_cast<uint32_t>(in.simm);
+            mem.write_f64(ea, ctx.fpr[in.rd].ps0);
+            ctx.gpr[in.ra] = ea;
+            break;
+        }
+        case PpcOpcode::STFDX:
+            mem.write_f64(ra0(in.ra) + ctx.gpr[in.rb], ctx.fpr[in.rd].ps0);
+            break;
+        case PpcOpcode::STFDUX: {
+            const uint32_t ea = ctx.gpr[in.ra] + ctx.gpr[in.rb];
+            mem.write_f64(ea, ctx.fpr[in.rd].ps0);
+            ctx.gpr[in.ra] = ea;
+            break;
+        }
         case PpcOpcode::FADDS: {
             const float v = static_cast<float>(ctx.fpr[in.ra].ps0 + ctx.fpr[in.rb].ps0);
             ctx.fpr[in.rd].ps0 = v; ctx.fpr[in.rd].ps1 = v;
@@ -538,14 +716,130 @@ void PpcAotEngine::exec_single(const PpcInsn& in, PpcCpuState& ctx, GuestMemory&
             break;
         }
         case PpcOpcode::FMUL:  ctx.fpr[in.rd].ps0 = ctx.fpr[in.ra].ps0 * ctx.fpr[in.rc_reg].ps0; break;
+        case PpcOpcode::FDIVS: {
+            const float v = static_cast<float>(ctx.fpr[in.ra].ps0 / ctx.fpr[in.rb].ps0);
+            ctx.fpr[in.rd].ps0 = v; ctx.fpr[in.rd].ps1 = v;
+            break;
+        }
+        case PpcOpcode::FDIV:  ctx.fpr[in.rd].ps0 = ctx.fpr[in.ra].ps0 / ctx.fpr[in.rb].ps0; break;
         case PpcOpcode::FMADDS: {
             const float v = static_cast<float>(ctx.fpr[in.ra].ps0 * ctx.fpr[in.rc_reg].ps0 + ctx.fpr[in.rb].ps0);
             ctx.fpr[in.rd].ps0 = v; ctx.fpr[in.rd].ps1 = v;
             break;
         }
-        case PpcOpcode::FMR:   ctx.fpr[in.rd].ps0 = ctx.fpr[in.rb].ps0; break;
-        case PpcOpcode::FNEG:  ctx.fpr[in.rd].ps0 = -ctx.fpr[in.rb].ps0; break;
-        case PpcOpcode::FABS:  ctx.fpr[in.rd].ps0 = std::fabs(ctx.fpr[in.rb].ps0); break;
+        case PpcOpcode::FMADD:   ctx.fpr[in.rd].ps0 = ctx.fpr[in.ra].ps0 * ctx.fpr[in.rc_reg].ps0 + ctx.fpr[in.rb].ps0; break;
+        case PpcOpcode::FMSUBS: {
+            const float v = static_cast<float>(ctx.fpr[in.ra].ps0 * ctx.fpr[in.rc_reg].ps0 - ctx.fpr[in.rb].ps0);
+            ctx.fpr[in.rd].ps0 = v; ctx.fpr[in.rd].ps1 = v;
+            break;
+        }
+        case PpcOpcode::FMSUB:   ctx.fpr[in.rd].ps0 = ctx.fpr[in.ra].ps0 * ctx.fpr[in.rc_reg].ps0 - ctx.fpr[in.rb].ps0; break;
+        case PpcOpcode::FNMADDS: {
+            const float v = -static_cast<float>(ctx.fpr[in.ra].ps0 * ctx.fpr[in.rc_reg].ps0 + ctx.fpr[in.rb].ps0);
+            ctx.fpr[in.rd].ps0 = v; ctx.fpr[in.rd].ps1 = v;
+            break;
+        }
+        case PpcOpcode::FNMADD:  ctx.fpr[in.rd].ps0 = -(ctx.fpr[in.ra].ps0 * ctx.fpr[in.rc_reg].ps0 + ctx.fpr[in.rb].ps0); break;
+        case PpcOpcode::FNMSUBS: {
+            const float v = -static_cast<float>(ctx.fpr[in.ra].ps0 * ctx.fpr[in.rc_reg].ps0 - ctx.fpr[in.rb].ps0);
+            ctx.fpr[in.rd].ps0 = v; ctx.fpr[in.rd].ps1 = v;
+            break;
+        }
+        case PpcOpcode::FNMSUB:  ctx.fpr[in.rd].ps0 = -(ctx.fpr[in.ra].ps0 * ctx.fpr[in.rc_reg].ps0 - ctx.fpr[in.rb].ps0); break;
+        case PpcOpcode::FMR:     ctx.fpr[in.rd].ps0 = ctx.fpr[in.rb].ps0; break;
+        case PpcOpcode::FNEG:    ctx.fpr[in.rd].ps0 = -ctx.fpr[in.rb].ps0; break;
+        case PpcOpcode::FABS:    ctx.fpr[in.rd].ps0 = std::fabs(ctx.fpr[in.rb].ps0); break;
+        case PpcOpcode::FNABS:   ctx.fpr[in.rd].ps0 = -std::fabs(ctx.fpr[in.rb].ps0); break;
+        case PpcOpcode::FRSP: {
+            const float v = static_cast<float>(ctx.fpr[in.rb].ps0);
+            ctx.fpr[in.rd].ps0 = v; ctx.fpr[in.rd].ps1 = v;
+            break;
+        }
+        case PpcOpcode::FSEL:
+            ctx.fpr[in.rd].ps0 = (ctx.fpr[in.ra].ps0 >= 0.0) ? ctx.fpr[in.rc_reg].ps0 : ctx.fpr[in.rb].ps0;
+            break;
+        case PpcOpcode::FCTIWZ: {
+            const double d = ctx.fpr[in.rb].ps0;
+            int32_t iv = 0;
+            if (std::isnan(d) || d <= -2147483648.0) iv = INT32_MIN;
+            else if (d >= 2147483647.0) iv = INT32_MAX;
+            else iv = static_cast<int32_t>(d);
+            const uint64_t packed = 0xFFF8000000000000ull | static_cast<uint32_t>(iv);
+            ctx.fpr[in.rd].ps0 = std::bit_cast<double>(packed);
+            break;
+        }
+        case PpcOpcode::FCMPU:
+        case PpcOpcode::FCMPO: {
+            const double a = ctx.fpr[in.ra].ps0;
+            const double b = ctx.fpr[in.rb].ps0;
+            uint32_t bits = 0;
+            if (std::isnan(a) || std::isnan(b)) bits = 0x1u;
+            else if (a < b) bits = 0x8u;
+            else if (a > b) bits = 0x4u;
+            else            bits = 0x2u;
+            ctx.set_cr_field(in.crfd, bits);
+            break;
+        }
+        case PpcOpcode::PS_MSUB:
+            ctx.fpr[in.rd].ps0 = static_cast<float>(ctx.fpr[in.ra].ps0 * ctx.fpr[in.rc_reg].ps0 - ctx.fpr[in.rb].ps0);
+            ctx.fpr[in.rd].ps1 = static_cast<float>(ctx.fpr[in.ra].ps1 * ctx.fpr[in.rc_reg].ps1 - ctx.fpr[in.rb].ps1);
+            break;
+        case PpcOpcode::PS_NMADD:
+            ctx.fpr[in.rd].ps0 = -static_cast<float>(ctx.fpr[in.ra].ps0 * ctx.fpr[in.rc_reg].ps0 + ctx.fpr[in.rb].ps0);
+            ctx.fpr[in.rd].ps1 = -static_cast<float>(ctx.fpr[in.ra].ps1 * ctx.fpr[in.rc_reg].ps1 + ctx.fpr[in.rb].ps1);
+            break;
+        case PpcOpcode::PS_NMSUB:
+            ctx.fpr[in.rd].ps0 = -static_cast<float>(ctx.fpr[in.ra].ps0 * ctx.fpr[in.rc_reg].ps0 - ctx.fpr[in.rb].ps0);
+            ctx.fpr[in.rd].ps1 = -static_cast<float>(ctx.fpr[in.ra].ps1 * ctx.fpr[in.rc_reg].ps1 - ctx.fpr[in.rb].ps1);
+            break;
+        case PpcOpcode::PSQ_LU: {
+            const uint32_t ea = ctx.gpr[in.ra] + static_cast<uint32_t>(in.simm);
+            ctx.fpr[in.rd].ps0 = mem.read_f32(ea);
+            ctx.fpr[in.rd].ps1 = in.w_bit ? 1.0 : mem.read_f32(ea + 4);
+            ctx.gpr[in.ra] = ea;
+            break;
+        }
+        case PpcOpcode::PSQ_STU: {
+            const uint32_t ea = ctx.gpr[in.ra] + static_cast<uint32_t>(in.simm);
+            mem.write_f32(ea, static_cast<float>(ctx.fpr[in.rd].ps0));
+            if (!in.w_bit) mem.write_f32(ea + 4, static_cast<float>(ctx.fpr[in.rd].ps1));
+            ctx.gpr[in.ra] = ea;
+            break;
+        }
+        case PpcOpcode::PSQ_LUX: {
+            const uint32_t ea = ctx.gpr[in.ra] + ctx.gpr[in.rb];
+            ctx.fpr[in.rd].ps0 = mem.read_f32(ea);
+            ctx.fpr[in.rd].ps1 = in.w_bit ? 1.0 : mem.read_f32(ea + 4);
+            ctx.gpr[in.ra] = ea;
+            break;
+        }
+        case PpcOpcode::PSQ_STUX: {
+            const uint32_t ea = ctx.gpr[in.ra] + ctx.gpr[in.rb];
+            mem.write_f32(ea, static_cast<float>(ctx.fpr[in.rd].ps0));
+            if (!in.w_bit) mem.write_f32(ea + 4, static_cast<float>(ctx.fpr[in.rd].ps1));
+            ctx.gpr[in.ra] = ea;
+            break;
+        }
+        case PpcOpcode::PS_CMPU0:
+        case PpcOpcode::PS_CMPO0: {
+            const double a = ctx.fpr[in.ra].ps0, b = ctx.fpr[in.rb].ps0;
+            uint32_t bits = (std::isnan(a) || std::isnan(b)) ? 1u : (a < b ? 8u : (a > b ? 4u : 2u));
+            ctx.set_cr_field(in.crfd, bits);
+            break;
+        }
+        case PpcOpcode::PS_CMPU1:
+        case PpcOpcode::PS_CMPO1: {
+            const double a = ctx.fpr[in.ra].ps1, b = ctx.fpr[in.rb].ps1;
+            uint32_t bits = (std::isnan(a) || std::isnan(b)) ? 1u : (a < b ? 8u : (a > b ? 4u : 2u));
+            ctx.set_cr_field(in.crfd, bits);
+            break;
+        }
+        case PpcOpcode::MFTB: {
+            const uint64_t ticks = ctx.instructions_executed * 4ull;
+            ctx.gpr[in.rd] = (in.spr == 269) ? static_cast<uint32_t>(ticks >> 32)
+                                             : static_cast<uint32_t>(ticks & 0xFFFFFFFFu);
+            break;
+        }
         case PpcOpcode::PS_ADD:
             ctx.fpr[in.rd].ps0 = static_cast<float>(ctx.fpr[in.ra].ps0 + ctx.fpr[in.rb].ps0);
             ctx.fpr[in.rd].ps1 = static_cast<float>(ctx.fpr[in.ra].ps1 + ctx.fpr[in.rb].ps1);
@@ -612,8 +906,103 @@ void PpcAotEngine::exec_single(const PpcInsn& in, PpcCpuState& ctx, GuestMemory&
         case PpcOpcode::EIEIO:
         case PpcOpcode::ISYNC:
         case PpcOpcode::DCBF:
+        case PpcOpcode::DCBST:
+        case PpcOpcode::DCBT:
+        case PpcOpcode::DCBTST:
         case PpcOpcode::ICBI:
+        case PpcOpcode::TW:
+        case PpcOpcode::TWI:
+        case PpcOpcode::MTFSF:
+        case PpcOpcode::MTFSFI:
+        case PpcOpcode::MTFSB0:
+        case PpcOpcode::MTFSB1:
             break;
+        case PpcOpcode::MFFS:
+            ctx.fpr[in.rd].ps0 = std::bit_cast<double>(static_cast<uint64_t>(ctx.fpscr));
+            break;
+        case PpcOpcode::FRES: {
+            const float v = static_cast<float>(1.0 / ctx.fpr[in.rb].ps0);
+            ctx.fpr[in.rd].ps0 = v; ctx.fpr[in.rd].ps1 = v;
+            break;
+        }
+        case PpcOpcode::FRSQRTE:
+            ctx.fpr[in.rd].ps0 = 1.0 / std::sqrt(ctx.fpr[in.rb].ps0);
+            break;
+        case PpcOpcode::PS_MULS0: {
+            const double c = ctx.fpr[in.rc_reg].ps0;
+            ctx.fpr[in.rd].ps0 = static_cast<float>(ctx.fpr[in.ra].ps0 * c);
+            ctx.fpr[in.rd].ps1 = static_cast<float>(ctx.fpr[in.ra].ps1 * c);
+            break;
+        }
+        case PpcOpcode::PS_MULS1: {
+            const double c = ctx.fpr[in.rc_reg].ps1;
+            ctx.fpr[in.rd].ps0 = static_cast<float>(ctx.fpr[in.ra].ps0 * c);
+            ctx.fpr[in.rd].ps1 = static_cast<float>(ctx.fpr[in.ra].ps1 * c);
+            break;
+        }
+        case PpcOpcode::PS_MADDS0: {
+            const double c = ctx.fpr[in.rc_reg].ps0;
+            ctx.fpr[in.rd].ps0 = static_cast<float>(ctx.fpr[in.ra].ps0 * c + ctx.fpr[in.rb].ps0);
+            ctx.fpr[in.rd].ps1 = static_cast<float>(ctx.fpr[in.ra].ps1 * c + ctx.fpr[in.rb].ps1);
+            break;
+        }
+        case PpcOpcode::PS_MADDS1: {
+            const double c = ctx.fpr[in.rc_reg].ps1;
+            ctx.fpr[in.rd].ps0 = static_cast<float>(ctx.fpr[in.ra].ps0 * c + ctx.fpr[in.rb].ps0);
+            ctx.fpr[in.rd].ps1 = static_cast<float>(ctx.fpr[in.ra].ps1 * c + ctx.fpr[in.rb].ps1);
+            break;
+        }
+        case PpcOpcode::PS_SUM0:
+            ctx.fpr[in.rd].ps0 = static_cast<float>(ctx.fpr[in.ra].ps0 + ctx.fpr[in.rb].ps1);
+            ctx.fpr[in.rd].ps1 = static_cast<float>(ctx.fpr[in.rc_reg].ps1);
+            break;
+        case PpcOpcode::PS_SUM1:
+            ctx.fpr[in.rd].ps0 = static_cast<float>(ctx.fpr[in.rc_reg].ps0);
+            ctx.fpr[in.rd].ps1 = static_cast<float>(ctx.fpr[in.ra].ps0 + ctx.fpr[in.rb].ps1);
+            break;
+        case PpcOpcode::PS_DIV:
+            ctx.fpr[in.rd].ps0 = static_cast<float>(ctx.fpr[in.ra].ps0 / ctx.fpr[in.rb].ps0);
+            ctx.fpr[in.rd].ps1 = static_cast<float>(ctx.fpr[in.ra].ps1 / ctx.fpr[in.rb].ps1);
+            break;
+        case PpcOpcode::PS_SEL:
+            ctx.fpr[in.rd].ps0 = (ctx.fpr[in.ra].ps0 >= 0.0) ? ctx.fpr[in.rc_reg].ps0 : ctx.fpr[in.rb].ps0;
+            ctx.fpr[in.rd].ps1 = (ctx.fpr[in.ra].ps1 >= 0.0) ? ctx.fpr[in.rc_reg].ps1 : ctx.fpr[in.rb].ps1;
+            break;
+        case PpcOpcode::PS_RES:
+            ctx.fpr[in.rd].ps0 = static_cast<float>(1.0 / ctx.fpr[in.rb].ps0);
+            ctx.fpr[in.rd].ps1 = static_cast<float>(1.0 / ctx.fpr[in.rb].ps1);
+            break;
+        case PpcOpcode::PS_RSQRTE:
+            ctx.fpr[in.rd].ps0 = static_cast<float>(1.0 / std::sqrt(ctx.fpr[in.rb].ps0));
+            ctx.fpr[in.rd].ps1 = static_cast<float>(1.0 / std::sqrt(ctx.fpr[in.rb].ps1));
+            break;
+        case PpcOpcode::PS_MR:
+            ctx.fpr[in.rd] = ctx.fpr[in.rb];
+            break;
+        case PpcOpcode::PS_NEG:
+            ctx.fpr[in.rd].ps0 = -ctx.fpr[in.rb].ps0;
+            ctx.fpr[in.rd].ps1 = -ctx.fpr[in.rb].ps1;
+            break;
+        case PpcOpcode::PS_ABS:
+            ctx.fpr[in.rd].ps0 = std::fabs(ctx.fpr[in.rb].ps0);
+            ctx.fpr[in.rd].ps1 = std::fabs(ctx.fpr[in.rb].ps1);
+            break;
+        case PpcOpcode::PS_NABS:
+            ctx.fpr[in.rd].ps0 = -std::fabs(ctx.fpr[in.rb].ps0);
+            ctx.fpr[in.rd].ps1 = -std::fabs(ctx.fpr[in.rb].ps1);
+            break;
+        case PpcOpcode::PSQ_LX: {
+            const uint32_t ea = ra0(in.ra) + ctx.gpr[in.rb];
+            ctx.fpr[in.rd].ps0 = mem.read_f32(ea);
+            ctx.fpr[in.rd].ps1 = in.w_bit ? 1.0 : mem.read_f32(ea + 4);
+            break;
+        }
+        case PpcOpcode::PSQ_STX: {
+            const uint32_t ea = ra0(in.ra) + ctx.gpr[in.rb];
+            mem.write_f32(ea, static_cast<float>(ctx.fpr[in.rd].ps0));
+            if (!in.w_bit) mem.write_f32(ea + 4, static_cast<float>(ctx.fpr[in.rd].ps1));
+            break;
+        }
         case PpcOpcode::DCBZ: {
             const uint32_t ea = (ra0(in.ra) + ctx.gpr[in.rb]) & ~31u;
             for (uint32_t i = 0; i < 32; i += 4) mem.write32(ea + i, 0);
@@ -652,7 +1041,7 @@ void PpcAotEngine::exec_single(const PpcInsn& in, PpcCpuState& ctx, GuestMemory&
                 const uint32_t target = ctx.ctr & ~3u;
                 if (auto imp_it = imports_by_addr_.find(target); imp_it != imports_by_addr_.end()) {
                     os.call_hle(imp_it->second.module_name, imp_it->second.symbol_name, ctx, mem);
-                    next_pc = in.addr + 4;
+                    next_pc = ctx.lr;
                     return;
                 }
                 next_pc = target;
@@ -668,14 +1057,42 @@ void PpcAotEngine::exec_single(const PpcInsn& in, PpcCpuState& ctx, GuestMemory&
     }
 }
 
+void PpcAotEngine::register_dynamic_import(uint32_t addr, const std::string& module_name,
+                                           const std::string& symbol_name) {
+    RpxImportSymbol sym;
+    sym.module_name = module_name;
+    sym.symbol_name = symbol_name;
+    sym.stub_vaddr = addr;
+    sym.original_vaddr = addr;
+    sym.is_data = false;
+    imports_by_addr_[addr] = std::move(sym);
+}
+
 VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMemory& mem, CafeOsRuntime& os,
                                  uint64_t max_steps) {
     ctx.pc = entry_addr;
     ctx.lr = RETURN_SENTINEL_LR;
     ctx.halted = false;
+    os.init_main_thread(ctx);
 
     uint64_t steps = 0;
-    while (!ctx.halted && ctx.pc != RETURN_SENTINEL_LR && steps < max_steps) {
+    uint32_t slice_steps = 0;
+    while (steps < max_steps) {
+        // Handle thread exit / halt: if a worker thread exits, switch back to another runnable thread!
+        if (ctx.halted || ctx.pc == RETURN_SENTINEL_LR) {
+            if (os.has_other_runnable_threads() && os.schedule_next_thread(ctx, true)) {
+                slice_steps = 0;
+                continue;
+            }
+            break;
+        }
+
+        // Cooperative time-slicing & yield switching between guest Cafe OS threads
+        if (os.has_other_runnable_threads() && (os.consume_yield_request() || slice_steps >= 4096u)) {
+            os.schedule_next_thread(ctx, false);
+            slice_steps = 0;
+        }
+
         // Fast path: check if PC is the start of a native ARM64 AOT leaf function
         auto fn_it = func_by_addr_.find(ctx.pc);
         if (fn_it != func_by_addr_.end()) {
@@ -686,6 +1103,7 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
                 native_fn(&ctx);
                 ctx.instructions_executed += cf.insns.size();
                 steps += cf.insns.size();
+                slice_steps += static_cast<uint32_t>(cf.insns.size());
                 ctx.pc = ctx.lr;
                 continue;
             }
@@ -698,19 +1116,47 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
             continue;
         }
 
-        // Decode from compiled function block if available, else direct from guest memory
+        // Guard against jumping to NULL or unmapped guest memory
+        if (ctx.pc == 0 || ctx.pc < 0x01000000u) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg),
+                          "Halted: invalid branch target PC=0x%08X (LR=0x%08X, CTR=0x%08X, r3=0x%08X, r4=0x%08X)",
+                          ctx.pc, ctx.lr, ctx.ctr, ctx.gpr[3], ctx.gpr[4]);
+            Logger::error("AOT", msg);
+            ctx.halted = true;
+            return VoidResult::err(msg);
+        }
+
+        // Fast O(log N) binary search over compiled function table with O(1) offset fetch
         PpcInsn in{};
         bool found_compiled = false;
-        for (const auto& cf : funcs_) {
-            if (ctx.pc >= cf.start_addr && ctx.pc < cf.end_addr) {
-                if (auto idx_it = cf.addr_to_index.find(ctx.pc); idx_it != cf.addr_to_index.end()) {
-                    in = cf.insns[idx_it->second];
-                    found_compiled = true;
-                    break;
+        if (!funcs_.empty()) {
+            auto it = std::upper_bound(funcs_.begin(), funcs_.end(), ctx.pc,
+                                       [](uint32_t pc_val, const CompiledFunc& f) { return pc_val < f.start_addr; });
+            if (it != funcs_.begin()) {
+                --it;
+                if (ctx.pc >= it->start_addr && ctx.pc < it->end_addr) {
+                    const size_t direct_idx = static_cast<size_t>((ctx.pc - it->start_addr) >> 2);
+                    if (direct_idx < it->insns.size() && it->insns[direct_idx].addr == ctx.pc) {
+                        in = it->insns[direct_idx];
+                        found_compiled = true;
+                    } else if (auto idx_it = it->addr_to_index.find(ctx.pc); idx_it != it->addr_to_index.end()) {
+                        in = it->insns[idx_it->second];
+                        found_compiled = true;
+                    }
                 }
             }
         }
         if (!found_compiled) {
+            if (!mem.translate(ctx.pc, 4)) {
+                char msg[160];
+                std::snprintf(msg, sizeof(msg),
+                              "Halted: unmapped code fetch at PC=0x%08X (LR=0x%08X, CTR=0x%08X, r3=0x%08X)",
+                              ctx.pc, ctx.lr, ctx.ctr, ctx.gpr[3]);
+                Logger::error("AOT", msg);
+                ctx.halted = true;
+                return VoidResult::err(msg);
+            }
             const uint32_t raw = mem.read32(ctx.pc);
             in = decode_ppc(raw, ctx.pc);
         }
@@ -721,6 +1167,7 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
         ctx.pc = next_pc;
         ctx.instructions_executed++;
         steps++;
+        slice_steps++;
     }
 
     if (steps >= max_steps && !ctx.halted && ctx.pc != RETURN_SENTINEL_LR) {

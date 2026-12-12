@@ -47,7 +47,8 @@ struct RpxSection {
 struct RpxImportSymbol {
     std::string module_name;   // e.g., "coreinit", "gx2", "vpad"
     std::string symbol_name;   // e.g., "OSReport", "GX2SwapScanBuffers"
-    uint32_t stub_vaddr = 0;   // Virtual address of the import trampoline/slot
+    uint32_t original_vaddr = 0; // Original ELF symbol value (often 0xC000xxxx)
+    uint32_t stub_vaddr = 0;   // Relocated trampoline address within ±32 MiB of .text
     bool is_data = false;
 };
 

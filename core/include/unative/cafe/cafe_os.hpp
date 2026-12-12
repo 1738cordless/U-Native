@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -73,6 +74,8 @@ public:
 
     void attach_wua(const WuaArchive* archive) { wua_ = archive; }
     void attach_gx2(Gx2State* gx2) { gx2_ = gx2; }
+    using DynLoadRegistrar = std::function<uint32_t(const std::string& module_name, const std::string& symbol_name)>;
+    void set_dynload_registrar(DynLoadRegistrar reg) { dynload_registrar_ = std::move(reg); }
     void set_save_directory(std::string dir) { save_dir_ = std::move(dir); }
     void set_vpad_input(const VpadInputState& input);
 
@@ -85,6 +88,14 @@ public:
 
     void on_unmapped_indirect_call(uint32_t addr, PpcCpuState& ctx, GuestMemory& mem);
 
+    // Cooperative Cafe OS guest thread scheduler hooks (called by PpcAotEngine)
+    void init_main_thread(const PpcCpuState& main_ctx);
+    [[nodiscard]] bool has_other_runnable_threads() const noexcept;
+    [[nodiscard]] bool consume_yield_request() noexcept;
+    // Returns true if switched to another runnable thread; false if current thread stays active.
+    bool schedule_next_thread(PpcCpuState& active_ctx, bool current_exited = false);
+    [[nodiscard]] uint32_t active_thread_va() const noexcept { return active_thread_va_; }
+
     [[nodiscard]] const CafeDiagnosticCounters& diagnostics() const noexcept { return diag_; }
 
 private:
@@ -95,8 +106,27 @@ private:
         size_t cursor = 0;
     };
 
+    struct GuestHeap {
+        uint32_t start = 0;
+        uint32_t end = 0;
+        uint32_t bot = 0;
+        uint32_t top = 0;
+        std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> states;
+    };
+
+    struct GuestThread {
+        uint32_t thread_va = 0;
+        PpcCpuState ctx{};
+        bool runnable = false;
+        bool terminated = false;
+        uint32_t exit_code = 0;
+        int32_t priority = 16;
+        std::string name;
+    };
+
     const WuaArchive* wua_ = nullptr;
     Gx2State* gx2_ = nullptr;
+    DynLoadRegistrar dynload_registrar_;
     std::string save_dir_;
     VpadInputState vpad_{};
     uint32_t prev_buttons_ = 0;
@@ -104,7 +134,27 @@ private:
 
     std::unordered_map<std::string, HleHandler> handlers_;
     std::unordered_map<uint32_t, OpenFileHandle> open_files_;
+    std::unordered_map<uint32_t, std::string> dynload_handles_;
+    std::unordered_map<uint32_t, GuestHeap> heaps_;
+    std::vector<GuestThread> threads_;
+    size_t active_thread_idx_ = 0;
+    uint32_t active_thread_va_ = 0xE0001000u;
+    bool yield_requested_ = false;
+    std::unordered_map<uint32_t, std::deque<std::array<uint32_t, 4>>> msg_queues_;
+    std::unordered_map<uint32_t, bool> events_;
+    std::unordered_map<uint32_t, int32_t> semaphores_;
+
+    GuestHeap& get_or_init_heap(uint32_t handle);
+    uint32_t heap_alloc(uint32_t handle, uint32_t size, int32_t align_signed);
+    uint32_t heap_allocatable(uint32_t handle, uint32_t align);
     uint32_t next_fd_ = 1;
+    uint32_t next_dynload_handle_ = 0xDEAD0001u;
+    uint32_t gx2r_alloc_fn_ = 0;
+    uint32_t gx2r_free_fn_ = 0;
+    uint32_t dynload_alloc_fn_ = 0;
+    uint32_t dynload_free_fn_ = 0;
+    uint32_t dynload_tls_alloc_fn_ = 0;
+    uint32_t dynload_tls_free_fn_ = 0;
     bool proc_ui_running_ = true;
 
     void register_coreinit();

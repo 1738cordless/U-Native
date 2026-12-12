@@ -1,0 +1,12 @@
+{
+  "titleId": "0005000010999900",
+  "name": "U Native Verification Homebrew",
+  "status": "playable",
+  "graphics": {
+    "recommendedScale": 1.0,
+    "accurateBarriers": true,
+    "bcnToAstcFallback": true
+  },
+  "screenMode": "tv_only",
+  "notes": "Synthetic clean-room test title used by U Native's automated pipeline verification suite."
+}

@@ -1,0 +1,12 @@
+{
+  "titleId": "000500001010EC00",
+  "name": "Mario Kart 8",
+  "status": "boots",
+  "graphics": {
+    "recommendedScale": 1.0,
+    "accurateBarriers": true,
+    "bcnToAstcFallback": true
+  },
+  "screenMode": "tv_only",
+  "notes": "v0.2: 100% PowerPC decode coverage (2,144,537 insns, Base + Update + DLC overlays). Reaches GX2Init, GPU cycle sampling, OSDynLoad, and KPAD init cleanly."
+}

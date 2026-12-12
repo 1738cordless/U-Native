@@ -60,6 +60,7 @@ public:
     [[nodiscard]] const WuaArchive& archive() const noexcept { return archive_; }
     [[nodiscard]] const RpxModule& rpx() const noexcept { return rpx_; }
     [[nodiscard]] const PpcProgramCfg& cfg() const noexcept { return cfg_; }
+    [[nodiscard]] const GuestMemory& memory() const noexcept { return memory_; }
     [[nodiscard]] const PpcCpuState& cpu() const noexcept { return cpu_; }
     [[nodiscard]] const CafeOsRuntime& cafe_os() const noexcept { return cafe_os_; }
     [[nodiscard]] const Gx2State& gx2() const noexcept { return gx2_; }

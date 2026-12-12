@@ -11,6 +11,13 @@ namespace unative {
 UNativeSession::UNativeSession() {
     cafe_os_.attach_wua(&archive_);
     cafe_os_.attach_gx2(&gx2_);
+    cafe_os_.set_dynload_registrar([this](const std::string& mod, const std::string& sym) -> uint32_t {
+        static uint32_t next_dyn_tramp = 0x03FC0000u;
+        const uint32_t va = next_dyn_tramp;
+        next_dyn_tramp += 8;
+        aot_.register_dynamic_import(va, mod, sym);
+        return va;
+    });
     gx2_.set_swap_callback([this](const Gx2State& state) {
         if (vulkan_.is_ready()) {
             vulkan_.present_frame(state);
@@ -54,7 +61,7 @@ Result<BuildSummary> UNativeSession::compile_opened_archive() {
     memory_.reset();
     for (const auto& sec : rpx_.sections) {
         if ((sec.flags & SHF_ALLOC_ELF) && sec.vaddr != 0 && sec.size > 0) {
-            const bool writable = (sec.flags & SHF_WRITE_ELF) != 0;
+            const bool writable = (sec.flags & SHF_WRITE_ELF) != 0 || sec.type == SHT_RPL_IMPORTS;
             const bool exec = (sec.flags & SHF_EXECINSTR_ELF) != 0;
             memory_.map_region(sec.vaddr, sec.size, writable, exec, sec.name);
             if (!sec.data.empty()) {
@@ -62,6 +69,41 @@ Result<BuildSummary> UNativeSession::compile_opened_archive() {
             }
         }
     }
+
+    // Wire .dimport_* global data/function-pointer slots (e.g. coreinit::MEMAllocFromDefaultHeap)
+    // Allocate a clean synthetic HLE trampoline for each data-imported function pointer so indirect calls work!
+    uint32_t synth_tramp_va = 0x03F80000u;
+    const size_t initial_import_count = rpx_.imports.size();
+    for (size_t i = 0; i < initial_import_count; ++i) {
+        const auto imp = rpx_.imports[i]; // copy by value before push_back
+        if (!imp.is_data) continue;
+        if (imp.module_name == "coreinit" &&
+            (imp.symbol_name == "MEMAllocFromDefaultHeap" ||
+             imp.symbol_name == "MEMAllocFromDefaultHeapEx" ||
+             imp.symbol_name == "MEMFreeToDefaultHeap")) {
+            RpxImportSymbol fimp;
+            fimp.module_name = imp.module_name;
+            fimp.symbol_name = imp.symbol_name;
+            fimp.stub_vaddr = synth_tramp_va;
+            fimp.original_vaddr = synth_tramp_va;
+            fimp.is_data = false;
+            memory_.write32(imp.stub_vaddr, synth_tramp_va);
+            const size_t new_idx = rpx_.imports.size();
+            rpx_.imports.push_back(std::move(fimp));
+            rpx_.import_by_vaddr[synth_tramp_va] = new_idx;
+            synth_tramp_va += 8;
+        } else if (imp.module_name == "coreinit" && imp.symbol_name == "__ghs_flock_ptr") {
+            const uint32_t lock_buf = memory_.alloc_heap(256, 16);
+            memory_.write32(imp.stub_vaddr, lock_buf);
+        }
+    }
+
+    // Initialize main OSThread struct in guest memory (0xE0001000) for OSGetCurrentThread()
+    constexpr uint32_t MAIN_THREAD_VA = 0xE0001000u;
+    memory_.write32(MAIN_THREAD_VA + 0x324, 0x74487244u); // "tHrD" tag
+    memory_.write32(MAIN_THREAD_VA + 0x39C, GuestMemory::STACK_TOP);
+    memory_.write32(MAIN_THREAD_VA + 0x3A0, GuestMemory::STACK_TOP - GuestMemory::STACK_SIZE);
+    memory_.write32(MAIN_THREAD_VA + 0x5C4, 1); // Core 1 (Wii U main app core)
 
     cfg_ = analyze_rpx_cfg(rpx_);
     auto aot_report = aot_.compile_module(rpx_, cfg_);
@@ -101,7 +143,7 @@ std::string UNativeSession::generate_full_diagnostic_report() const {
 
     std::ostringstream out;
     out << "============================================================\n";
-    out << " U NATIVE DIAGNOSTIC REPORT (v0.1.0-alpha)\n";
+    out << " U NATIVE DIAGNOSTIC REPORT (v0.2.0-alpha)\n";
     out << "============================================================\n\n";
 
     out << "[1] TITLE METADATA (.wua)\n";
@@ -169,6 +211,8 @@ std::string UNativeSession::generate_full_diagnostic_report() const {
         << " r4=" << hex32(cpu_.gpr[4]) << " r5=" << hex32(cpu_.gpr[5]) << "\n";
     out << "  HLE Calls:         " << diag.total_hle_calls
         << " | GX2 Frames: " << diag.gx2_swaps
+        << " | GX2 Draws: " << gx2_.stats().draw_calls
+        << " | Shaders Compiled: " << gx2_.stats().shader_compilations
         << " | WUA FS Reads: " << diag.fs_reads << "\n";
 
     if (!diag.missing_imports.empty()) {

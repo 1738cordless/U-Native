@@ -1,4 +1,5 @@
 #include "unative/gx2/vulkan_backend.hpp"
+#include "unative/gx2/latte_spirv.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -44,12 +45,29 @@ struct AndroidVulkanImpl {
     PFN_vkGetSwapchainImagesKHR get_swapchain_images = nullptr;
     PFN_vkAcquireNextImageKHR acquire_next_image = nullptr;
     PFN_vkQueuePresentKHR queue_present = nullptr;
+    PFN_vkCreateImageView create_image_view = nullptr;
+    PFN_vkDestroyImageView destroy_image_view = nullptr;
+    PFN_vkCreateRenderPass create_render_pass = nullptr;
+    PFN_vkDestroyRenderPass destroy_render_pass = nullptr;
+    PFN_vkCreateFramebuffer create_framebuffer = nullptr;
+    PFN_vkDestroyFramebuffer destroy_framebuffer = nullptr;
+    PFN_vkCreateShaderModule create_shader_module = nullptr;
+    PFN_vkDestroyShaderModule destroy_shader_module = nullptr;
+    PFN_vkCreatePipelineLayout create_pipeline_layout = nullptr;
+    PFN_vkDestroyPipelineLayout destroy_pipeline_layout = nullptr;
+    PFN_vkCreateGraphicsPipelines create_graphics_pipelines = nullptr;
+    PFN_vkDestroyPipeline destroy_pipeline = nullptr;
     PFN_vkCreateCommandPool create_cmd_pool = nullptr;
     PFN_vkDestroyCommandPool destroy_cmd_pool = nullptr;
     PFN_vkAllocateCommandBuffers alloc_cmd_bufs = nullptr;
     PFN_vkResetCommandBuffer reset_cmd_buf = nullptr;
     PFN_vkBeginCommandBuffer begin_cmd_buf = nullptr;
     PFN_vkEndCommandBuffer end_cmd_buf = nullptr;
+    PFN_vkCmdBeginRenderPass cmd_begin_render_pass = nullptr;
+    PFN_vkCmdEndRenderPass cmd_end_render_pass = nullptr;
+    PFN_vkCmdBindPipeline cmd_bind_pipeline = nullptr;
+    PFN_vkCmdSetViewport cmd_set_viewport = nullptr;
+    PFN_vkCmdSetScissor cmd_set_scissor = nullptr;
     PFN_vkCmdPipelineBarrier cmd_barrier = nullptr;
     PFN_vkCmdClearColorImage cmd_clear_color = nullptr;
     PFN_vkCreateSemaphore create_sem = nullptr;
@@ -70,6 +88,11 @@ struct AndroidVulkanImpl {
     VkFormat swapchain_format = VK_FORMAT_R8G8B8A8_UNORM;
     VkExtent2D extent{1280, 720};
     std::vector<VkImage> images;
+    std::vector<VkImageView> image_views;
+    std::vector<VkFramebuffer> framebuffers;
+    VkRenderPass render_pass = VK_NULL_HANDLE;
+    VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    VkPipeline graphics_pipeline = VK_NULL_HANDLE;
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd_buf = VK_NULL_HANDLE;
     VkSemaphore img_avail = VK_NULL_HANDLE;
@@ -98,30 +121,223 @@ static bool load_device_dispatch(AndroidVulkanImpl* vk) {
     auto load_dev = [&](const char* name) {
         return vk->get_dev_proc(vk->device, name);
     };
-    vk->destroy_device       = reinterpret_cast<PFN_vkDestroyDevice>(load_dev("vkDestroyDevice"));
-    vk->device_wait_idle     = reinterpret_cast<PFN_vkDeviceWaitIdle>(load_dev("vkDeviceWaitIdle"));
-    vk->get_queue            = reinterpret_cast<PFN_vkGetDeviceQueue>(load_dev("vkGetDeviceQueue"));
-    vk->create_swapchain     = reinterpret_cast<PFN_vkCreateSwapchainKHR>(load_dev("vkCreateSwapchainKHR"));
-    vk->destroy_swapchain    = reinterpret_cast<PFN_vkDestroySwapchainKHR>(load_dev("vkDestroySwapchainKHR"));
-    vk->get_swapchain_images = reinterpret_cast<PFN_vkGetSwapchainImagesKHR>(load_dev("vkGetSwapchainImagesKHR"));
-    vk->acquire_next_image   = reinterpret_cast<PFN_vkAcquireNextImageKHR>(load_dev("vkAcquireNextImageKHR"));
-    vk->queue_present        = reinterpret_cast<PFN_vkQueuePresentKHR>(load_dev("vkQueuePresentKHR"));
-    vk->create_cmd_pool      = reinterpret_cast<PFN_vkCreateCommandPool>(load_dev("vkCreateCommandPool"));
-    vk->destroy_cmd_pool     = reinterpret_cast<PFN_vkDestroyCommandPool>(load_dev("vkDestroyCommandPool"));
-    vk->alloc_cmd_bufs       = reinterpret_cast<PFN_vkAllocateCommandBuffers>(load_dev("vkAllocateCommandBuffers"));
-    vk->reset_cmd_buf        = reinterpret_cast<PFN_vkResetCommandBuffer>(load_dev("vkResetCommandBuffer"));
-    vk->begin_cmd_buf        = reinterpret_cast<PFN_vkBeginCommandBuffer>(load_dev("vkBeginCommandBuffer"));
-    vk->end_cmd_buf          = reinterpret_cast<PFN_vkEndCommandBuffer>(load_dev("vkEndCommandBuffer"));
-    vk->cmd_barrier          = reinterpret_cast<PFN_vkCmdPipelineBarrier>(load_dev("vkCmdPipelineBarrier"));
-    vk->cmd_clear_color      = reinterpret_cast<PFN_vkCmdClearColorImage>(load_dev("vkCmdClearColorImage"));
-    vk->create_sem           = reinterpret_cast<PFN_vkCreateSemaphore>(load_dev("vkCreateSemaphore"));
-    vk->destroy_sem          = reinterpret_cast<PFN_vkDestroySemaphore>(load_dev("vkDestroySemaphore"));
-    vk->create_fence         = reinterpret_cast<PFN_vkCreateFence>(load_dev("vkCreateFence"));
-    vk->destroy_fence        = reinterpret_cast<PFN_vkDestroyFence>(load_dev("vkDestroyFence"));
-    vk->wait_fences          = reinterpret_cast<PFN_vkWaitForFences>(load_dev("vkWaitForFences"));
-    vk->reset_fences         = reinterpret_cast<PFN_vkResetFences>(load_dev("vkResetFences"));
-    vk->queue_submit         = reinterpret_cast<PFN_vkQueueSubmit>(load_dev("vkQueueSubmit"));
+    vk->destroy_device            = reinterpret_cast<PFN_vkDestroyDevice>(load_dev("vkDestroyDevice"));
+    vk->device_wait_idle          = reinterpret_cast<PFN_vkDeviceWaitIdle>(load_dev("vkDeviceWaitIdle"));
+    vk->get_queue                 = reinterpret_cast<PFN_vkGetDeviceQueue>(load_dev("vkGetDeviceQueue"));
+    vk->create_swapchain          = reinterpret_cast<PFN_vkCreateSwapchainKHR>(load_dev("vkCreateSwapchainKHR"));
+    vk->destroy_swapchain         = reinterpret_cast<PFN_vkDestroySwapchainKHR>(load_dev("vkDestroySwapchainKHR"));
+    vk->get_swapchain_images      = reinterpret_cast<PFN_vkGetSwapchainImagesKHR>(load_dev("vkGetSwapchainImagesKHR"));
+    vk->acquire_next_image        = reinterpret_cast<PFN_vkAcquireNextImageKHR>(load_dev("vkAcquireNextImageKHR"));
+    vk->queue_present             = reinterpret_cast<PFN_vkQueuePresentKHR>(load_dev("vkQueuePresentKHR"));
+    vk->create_image_view         = reinterpret_cast<PFN_vkCreateImageView>(load_dev("vkCreateImageView"));
+    vk->destroy_image_view        = reinterpret_cast<PFN_vkDestroyImageView>(load_dev("vkDestroyImageView"));
+    vk->create_render_pass        = reinterpret_cast<PFN_vkCreateRenderPass>(load_dev("vkCreateRenderPass"));
+    vk->destroy_render_pass       = reinterpret_cast<PFN_vkDestroyRenderPass>(load_dev("vkDestroyRenderPass"));
+    vk->create_framebuffer        = reinterpret_cast<PFN_vkCreateFramebuffer>(load_dev("vkCreateFramebuffer"));
+    vk->destroy_framebuffer       = reinterpret_cast<PFN_vkDestroyFramebuffer>(load_dev("vkDestroyFramebuffer"));
+    vk->create_shader_module      = reinterpret_cast<PFN_vkCreateShaderModule>(load_dev("vkCreateShaderModule"));
+    vk->destroy_shader_module     = reinterpret_cast<PFN_vkDestroyShaderModule>(load_dev("vkDestroyShaderModule"));
+    vk->create_pipeline_layout    = reinterpret_cast<PFN_vkCreatePipelineLayout>(load_dev("vkCreatePipelineLayout"));
+    vk->destroy_pipeline_layout   = reinterpret_cast<PFN_vkDestroyPipelineLayout>(load_dev("vkDestroyPipelineLayout"));
+    vk->create_graphics_pipelines = reinterpret_cast<PFN_vkCreateGraphicsPipelines>(load_dev("vkCreateGraphicsPipelines"));
+    vk->destroy_pipeline          = reinterpret_cast<PFN_vkDestroyPipeline>(load_dev("vkDestroyPipeline"));
+    vk->create_cmd_pool           = reinterpret_cast<PFN_vkCreateCommandPool>(load_dev("vkCreateCommandPool"));
+    vk->destroy_cmd_pool          = reinterpret_cast<PFN_vkDestroyCommandPool>(load_dev("vkDestroyCommandPool"));
+    vk->alloc_cmd_bufs            = reinterpret_cast<PFN_vkAllocateCommandBuffers>(load_dev("vkAllocateCommandBuffers"));
+    vk->reset_cmd_buf             = reinterpret_cast<PFN_vkResetCommandBuffer>(load_dev("vkResetCommandBuffer"));
+    vk->begin_cmd_buf             = reinterpret_cast<PFN_vkBeginCommandBuffer>(load_dev("vkBeginCommandBuffer"));
+    vk->end_cmd_buf               = reinterpret_cast<PFN_vkEndCommandBuffer>(load_dev("vkEndCommandBuffer"));
+    vk->cmd_begin_render_pass     = reinterpret_cast<PFN_vkCmdBeginRenderPass>(load_dev("vkCmdBeginRenderPass"));
+    vk->cmd_end_render_pass       = reinterpret_cast<PFN_vkCmdEndRenderPass>(load_dev("vkCmdEndRenderPass"));
+    vk->cmd_bind_pipeline         = reinterpret_cast<PFN_vkCmdBindPipeline>(load_dev("vkCmdBindPipeline"));
+    vk->cmd_set_viewport          = reinterpret_cast<PFN_vkCmdSetViewport>(load_dev("vkCmdSetViewport"));
+    vk->cmd_set_scissor           = reinterpret_cast<PFN_vkCmdSetScissor>(load_dev("vkCmdSetScissor"));
+    vk->cmd_barrier               = reinterpret_cast<PFN_vkCmdPipelineBarrier>(load_dev("vkCmdPipelineBarrier"));
+    vk->cmd_clear_color           = reinterpret_cast<PFN_vkCmdClearColorImage>(load_dev("vkCmdClearColorImage"));
+    vk->create_sem                = reinterpret_cast<PFN_vkCreateSemaphore>(load_dev("vkCreateSemaphore"));
+    vk->destroy_sem               = reinterpret_cast<PFN_vkDestroySemaphore>(load_dev("vkDestroySemaphore"));
+    vk->create_fence              = reinterpret_cast<PFN_vkCreateFence>(load_dev("vkCreateFence"));
+    vk->destroy_fence             = reinterpret_cast<PFN_vkDestroyFence>(load_dev("vkDestroyFence"));
+    vk->wait_fences               = reinterpret_cast<PFN_vkWaitForFences>(load_dev("vkWaitForFences"));
+    vk->reset_fences              = reinterpret_cast<PFN_vkResetFences>(load_dev("vkResetFences"));
+    vk->queue_submit              = reinterpret_cast<PFN_vkQueueSubmit>(load_dev("vkQueueSubmit"));
     return vk->create_swapchain && vk->get_queue && vk->queue_submit && vk->queue_present;
+}
+
+static void build_render_pass_and_pipeline(AndroidVulkanImpl* vk) {
+    if (!vk->create_render_pass || !vk->create_image_view || !vk->create_framebuffer) return;
+
+    // Adreno TBDR-friendly single-subpass RenderPass (LOAD_OP_CLEAR -> STORE_OP_STORE -> PRESENT_SRC_KHR)
+    VkAttachmentDescription color_att{};
+    color_att.format = vk->swapchain_format;
+    color_att.samples = VK_SAMPLE_COUNT_1_BIT;
+    color_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    color_att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    color_att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    color_att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    color_att.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+
+    VkAttachmentReference color_ref{};
+    color_ref.attachment = 0;
+    color_ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &color_ref;
+
+    VkSubpassDependency dep{};
+    dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+    dep.dstSubpass = 0;
+    dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+    VkRenderPassCreateInfo rp_ci{};
+    rp_ci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rp_ci.attachmentCount = 1;
+    rp_ci.pAttachments = &color_att;
+    rp_ci.subpassCount = 1;
+    rp_ci.pSubpasses = &subpass;
+    rp_ci.dependencyCount = 1;
+    rp_ci.pDependencies = &dep;
+
+    if (vk->create_render_pass(vk->device, &rp_ci, nullptr, &vk->render_pass) != VK_SUCCESS) {
+        return;
+    }
+
+    vk->image_views.resize(vk->images.size(), VK_NULL_HANDLE);
+    vk->framebuffers.resize(vk->images.size(), VK_NULL_HANDLE);
+    for (size_t i = 0; i < vk->images.size(); ++i) {
+        VkImageViewCreateInfo iv_ci{};
+        iv_ci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        iv_ci.image = vk->images[i];
+        iv_ci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        iv_ci.format = vk->swapchain_format;
+        iv_ci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vk->create_image_view(vk->device, &iv_ci, nullptr, &vk->image_views[i]) != VK_SUCCESS) {
+            return;
+        }
+        VkFramebufferCreateInfo fb_ci{};
+        fb_ci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fb_ci.renderPass = vk->render_pass;
+        fb_ci.attachmentCount = 1;
+        fb_ci.pAttachments = &vk->image_views[i];
+        fb_ci.width = vk->extent.width;
+        fb_ci.height = vk->extent.height;
+        fb_ci.layers = 1;
+        if (vk->create_framebuffer(vk->device, &fb_ci, nullptr, &vk->framebuffers[i]) != VK_SUCCESS) {
+            return;
+        }
+    }
+
+    // Build default SPIR-V graphics pipeline from LatteToSpirvCompiler
+    if (!vk->create_shader_module || !vk->create_pipeline_layout || !vk->create_graphics_pipelines) {
+        return;
+    }
+    const auto vs_spv = LatteToSpirvCompiler::create_fullscreen_passthrough(LatteShaderStage::Vertex);
+    const auto fs_spv = LatteToSpirvCompiler::create_fullscreen_passthrough(LatteShaderStage::Fragment);
+
+    VkShaderModule vs_mod = VK_NULL_HANDLE;
+    VkShaderModule fs_mod = VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo vs_ci{};
+    vs_ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    vs_ci.codeSize = vs_spv.words.size() * sizeof(uint32_t);
+    vs_ci.pCode = vs_spv.words.data();
+    VkShaderModuleCreateInfo fs_ci{};
+    fs_ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    fs_ci.codeSize = fs_spv.words.size() * sizeof(uint32_t);
+    fs_ci.pCode = fs_spv.words.data();
+
+    if (vk->create_shader_module(vk->device, &vs_ci, nullptr, &vs_mod) == VK_SUCCESS &&
+        vk->create_shader_module(vk->device, &fs_ci, nullptr, &fs_mod) == VK_SUCCESS) {
+        VkPipelineLayoutCreateInfo pl_ci{};
+        pl_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        if (vk->create_pipeline_layout(vk->device, &pl_ci, nullptr, &vk->pipeline_layout) == VK_SUCCESS) {
+            VkPipelineShaderStageCreateInfo stages[2]{};
+            stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+            stages[0].module = vs_mod;
+            stages[0].pName = "main";
+            stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+            stages[1].module = fs_mod;
+            stages[1].pName = "main";
+
+            VkVertexInputBindingDescription bind_desc{};
+            bind_desc.binding = 0;
+            bind_desc.stride = 32; // vec4 pos + vec4 color
+            bind_desc.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+
+            VkVertexInputAttributeDescription attr_desc[2]{};
+            attr_desc[0] = {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+            attr_desc[1] = {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16};
+
+            VkPipelineVertexInputStateCreateInfo vi_ci{};
+            vi_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+            vi_ci.vertexBindingDescriptionCount = 1;
+            vi_ci.pVertexBindingDescriptions = &bind_desc;
+            vi_ci.vertexAttributeDescriptionCount = 2;
+            vi_ci.pVertexAttributeDescriptions = attr_desc;
+
+            VkPipelineInputAssemblyStateCreateInfo ia_ci{};
+            ia_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+            ia_ci.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+            VkPipelineViewportStateCreateInfo vp_ci{};
+            vp_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+            vp_ci.viewportCount = 1;
+            vp_ci.scissorCount = 1;
+
+            VkPipelineRasterizationStateCreateInfo rs_ci{};
+            rs_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+            rs_ci.polygonMode = VK_POLYGON_MODE_FILL;
+            rs_ci.cullMode = VK_CULL_MODE_NONE;
+            rs_ci.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+            rs_ci.lineWidth = 1.0f;
+
+            VkPipelineMultisampleStateCreateInfo ms_ci{};
+            ms_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+            ms_ci.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+            VkPipelineColorBlendAttachmentState cb_att{};
+            cb_att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                    VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+            VkPipelineColorBlendStateCreateInfo cb_ci{};
+            cb_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+            cb_ci.attachmentCount = 1;
+            cb_ci.pAttachments = &cb_att;
+
+            VkDynamicState dyn_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+            VkPipelineDynamicStateCreateInfo dyn_ci{};
+            dyn_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+            dyn_ci.dynamicStateCount = 2;
+            dyn_ci.pDynamicStates = dyn_states;
+
+            VkGraphicsPipelineCreateInfo gp_ci{};
+            gp_ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+            gp_ci.stageCount = 2;
+            gp_ci.pStages = stages;
+            gp_ci.pVertexInputState = &vi_ci;
+            gp_ci.pInputAssemblyState = &ia_ci;
+            gp_ci.pViewportState = &vp_ci;
+            gp_ci.pRasterizationState = &rs_ci;
+            gp_ci.pMultisampleState = &ms_ci;
+            gp_ci.pColorBlendState = &cb_ci;
+            gp_ci.pDynamicState = &dyn_ci;
+            gp_ci.layout = vk->pipeline_layout;
+            gp_ci.renderPass = vk->render_pass;
+            gp_ci.subpass = 0;
+
+            if (vk->create_graphics_pipelines(vk->device, VK_NULL_HANDLE, 1, &gp_ci, nullptr,
+                                              &vk->graphics_pipeline) == VK_SUCCESS) {
+                Logger::info("Vulkan", "Created GX2->Vulkan graphics pipeline & TBDR RenderPass");
+            }
+        }
+    }
+    if (vs_mod && vk->destroy_shader_module) vk->destroy_shader_module(vk->device, vs_mod, nullptr);
+    if (fs_mod && vk->destroy_shader_module) vk->destroy_shader_module(vk->device, fs_mod, nullptr);
 }
 #endif
 
@@ -198,9 +414,9 @@ VoidResult VulkanBackend::initialize(void* native_window, const VulkanConfig& co
     VkApplicationInfo app_info{};
     app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app_info.pApplicationName = "U Native";
-    app_info.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
+    app_info.applicationVersion = VK_MAKE_VERSION(0, 2, 0);
     app_info.pEngineName = "U Native GX2-Vulkan";
-    app_info.engineVersion = VK_MAKE_VERSION(0, 1, 0);
+    app_info.engineVersion = VK_MAKE_VERSION(0, 2, 0);
     app_info.apiVersion = VK_API_VERSION_1_1;
 
     const char* extensions[] = {
@@ -313,6 +529,14 @@ VoidResult VulkanBackend::initialize(void* native_window, const VulkanConfig& co
     dev_ci.ppEnabledExtensionNames = dev_exts;
 
     if (vk->create_device(vk->physical_device, &dev_ci, nullptr, &vk->device) != VK_SUCCESS) {
+        if (vk->using_custom_driver) {
+            Logger::warn("Vulkan", "Custom driver failed vkCreateDevice; falling back to System Vulkan");
+            VulkanConfig fallback_cfg = config;
+            fallback_cfg.custom_driver_dir.clear();
+            fallback_cfg.custom_driver_lib.clear();
+            fallback_cfg.patch_bcn_textures = false;
+            return initialize(native_window, fallback_cfg);
+        }
         shutdown();
         return VoidResult::err("vkCreateDevice failed");
     }
@@ -352,6 +576,8 @@ VoidResult VulkanBackend::initialize(void* native_window, const VulkanConfig& co
     vk->get_swapchain_images(vk->device, vk->swapchain, &img_count, nullptr);
     vk->images.resize(img_count);
     vk->get_swapchain_images(vk->device, vk->swapchain, &img_count, vk->images.data());
+
+    build_render_pass_and_pipeline(vk);
 
     VkCommandPoolCreateInfo cp_ci{};
     cp_ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -407,34 +633,65 @@ void VulkanBackend::present_frame(const Gx2State& gx2) {
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     vk->begin_cmd_buf(vk->cmd_buf, &bi);
 
-    VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    VkImageMemoryBarrier to_clear{};
-    to_clear.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    to_clear.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    to_clear.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    to_clear.image = vk->images[img_idx];
-    to_clear.subresourceRange = range;
-    to_clear.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    vk->cmd_barrier(vk->cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    0, 0, nullptr, 0, nullptr, 1, &to_clear);
-
     const auto& cc = gx2.clear_color();
-    VkClearColorValue clear_val{{cc.r, cc.g, cc.b, cc.a}};
-    vk->cmd_clear_color(vk->cmd_buf, vk->images[img_idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear_val, 1, &range);
+    VkClearValue clear_val{};
+    clear_val.color = {{cc.r, cc.g, cc.b, cc.a}};
 
-    VkImageMemoryBarrier to_present{};
-    to_present.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    to_present.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    to_present.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    to_present.image = vk->images[img_idx];
-    to_present.subresourceRange = range;
-    to_present.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    vk->cmd_barrier(vk->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                    0, 0, nullptr, 0, nullptr, 1, &to_present);
+    if (vk->render_pass != VK_NULL_HANDLE && img_idx < vk->framebuffers.size() &&
+        vk->framebuffers[img_idx] != VK_NULL_HANDLE && vk->cmd_begin_render_pass && vk->cmd_end_render_pass) {
+        VkRenderPassBeginInfo rp_bi{};
+        rp_bi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rp_bi.renderPass = vk->render_pass;
+        rp_bi.framebuffer = vk->framebuffers[img_idx];
+        rp_bi.renderArea = {{0, 0}, vk->extent};
+        rp_bi.clearValueCount = 1;
+        rp_bi.pClearValues = &clear_val;
+
+        vk->cmd_begin_render_pass(vk->cmd_buf, &rp_bi, VK_SUBPASS_CONTENTS_INLINE);
+        if (vk->graphics_pipeline != VK_NULL_HANDLE && vk->cmd_bind_pipeline &&
+            vk->cmd_set_viewport && vk->cmd_set_scissor) {
+            vk->cmd_bind_pipeline(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->graphics_pipeline);
+            VkViewport vp{};
+            vp.x = 0.0f;
+            vp.y = 0.0f;
+            vp.width = static_cast<float>(vk->extent.width);
+            vp.height = static_cast<float>(vk->extent.height);
+            vp.minDepth = 0.0f;
+            vp.maxDepth = 1.0f;
+            vk->cmd_set_viewport(vk->cmd_buf, 0, 1, &vp);
+            VkRect2D sc{{0, 0}, vk->extent};
+            vk->cmd_set_scissor(vk->cmd_buf, 0, 1, &sc);
+        }
+        vk->cmd_end_render_pass(vk->cmd_buf);
+    } else {
+        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkImageMemoryBarrier to_clear{};
+        to_clear.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        to_clear.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        to_clear.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        to_clear.image = vk->images[img_idx];
+        to_clear.subresourceRange = range;
+        to_clear.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vk->cmd_barrier(vk->cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0, 0, nullptr, 0, nullptr, 1, &to_clear);
+
+        vk->cmd_clear_color(vk->cmd_buf, vk->images[img_idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            &clear_val.color, 1, &range);
+
+        VkImageMemoryBarrier to_present{};
+        to_present.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        to_present.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        to_present.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        to_present.image = vk->images[img_idx];
+        to_present.subresourceRange = range;
+        to_present.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vk->cmd_barrier(vk->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                        0, 0, nullptr, 0, nullptr, 1, &to_present);
+    }
 
     vk->end_cmd_buf(vk->cmd_buf);
 
-    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.waitSemaphoreCount = 1;
@@ -469,6 +726,15 @@ void VulkanBackend::shutdown() {
     if (auto* vk = static_cast<AndroidVulkanImpl*>(impl_)) {
         if (vk->device != VK_NULL_HANDLE) {
             if (vk->device_wait_idle) vk->device_wait_idle(vk->device);
+            if (vk->graphics_pipeline && vk->destroy_pipeline) vk->destroy_pipeline(vk->device, vk->graphics_pipeline, nullptr);
+            if (vk->pipeline_layout && vk->destroy_pipeline_layout) vk->destroy_pipeline_layout(vk->device, vk->pipeline_layout, nullptr);
+            for (auto fb : vk->framebuffers) {
+                if (fb && vk->destroy_framebuffer) vk->destroy_framebuffer(vk->device, fb, nullptr);
+            }
+            for (auto iv : vk->image_views) {
+                if (iv && vk->destroy_image_view) vk->destroy_image_view(vk->device, iv, nullptr);
+            }
+            if (vk->render_pass && vk->destroy_render_pass) vk->destroy_render_pass(vk->device, vk->render_pass, nullptr);
             if (vk->in_flight && vk->destroy_fence) vk->destroy_fence(vk->device, vk->in_flight, nullptr);
             if (vk->render_done && vk->destroy_sem) vk->destroy_sem(vk->device, vk->render_done, nullptr);
             if (vk->img_avail && vk->destroy_sem) vk->destroy_sem(vk->device, vk->img_avail, nullptr);

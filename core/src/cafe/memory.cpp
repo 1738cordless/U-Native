@@ -11,10 +11,12 @@ GuestMemory::GuestMemory() {
 
 void GuestMemory::reset() {
     regions_.clear();
-    // Map default 32 MiB MEM2 heap + 2 MiB main thread stack
-    constexpr uint32_t DEFAULT_HEAP_SIZE = 32u * 1024u * 1024u;
+    // Map 256 MiB MEM2 heap + 4 MiB main thread stack + 32 MiB MEM1 (0xF4000000) + 1 MiB OS/TLS structs (0xE0000000)
+    constexpr uint32_t DEFAULT_HEAP_SIZE = 256u * 1024u * 1024u;
     map_region(HEAP_BASE, DEFAULT_HEAP_SIZE, true, false, "MEM2_HEAP");
     map_region(STACK_TOP - STACK_SIZE, STACK_SIZE, true, false, "MAIN_STACK");
+    map_region(0xF4000000u, 32u * 1024u * 1024u, true, false, "MEM1_MEM");
+    map_region(0xE0000000u, 1024u * 1024u, true, false, "CAFE_OS_STRUCTS");
     heap_cursor_ = HEAP_BASE;
     heap_end_ = HEAP_BASE + DEFAULT_HEAP_SIZE;
 }

@@ -1,0 +1,12 @@
+{
+  "titleId": "000500001019A600",
+  "name": "BADLAND: Game of the Year Edition",
+  "status": "boots",
+  "graphics": {
+    "recommendedScale": 1.0,
+    "accurateBarriers": false,
+    "bcnToAstcFallback": true
+  },
+  "screenMode": "tv_only",
+  "notes": "v0.2: 100% PowerPC decode coverage (1,602,607 insns). Initializes GX2, OSDynLoad, VPAD/KPAD, cooperative worker threads, and streams 18+ content files directly from .wua with zero missing Cafe OS imports."
+}

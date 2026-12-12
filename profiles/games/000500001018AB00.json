@@ -1,0 +1,12 @@
+{
+  "titleId": "000500001018AB00",
+  "name": "Affordable Space Adventures",
+  "status": "boots",
+  "graphics": {
+    "recommendedScale": 1.0,
+    "accurateBarriers": false,
+    "bcnToAstcFallback": true
+  },
+  "screenMode": "dual_screen",
+  "notes": "v0.2: 100% PowerPC decode coverage (3,633,592 insns). Initializes MEM1 (32 MB) pool; requires expanded MEM2 dlmalloc/allocator support and dual-screen GamePad HUD mapping."
+}

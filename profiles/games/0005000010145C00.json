@@ -1,0 +1,12 @@
+{
+  "titleId": "0005000010145C00",
+  "name": "Super Mario 3D World",
+  "status": "boots",
+  "graphics": {
+    "recommendedScale": 1.0,
+    "accurateBarriers": true,
+    "bcnToAstcFallback": true
+  },
+  "screenMode": "tv_only",
+  "notes": "v0.2: 100% PowerPC decode coverage (1,518,828 insns). Boots into engine config, initializes GX2 graphics state, and requires additional Cafe OS thread/FS services to advance past engine boot."
+}

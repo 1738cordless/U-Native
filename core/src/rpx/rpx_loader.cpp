@@ -159,7 +159,18 @@ Result<RpxModule> parse_rpx_module(std::span<const uint8_t> raw_bytes, const std
         }
     }
 
-    // 4. Parse SHT_RPL_FILEINFO, SHT_RPL_EXPORTS, and SHT_RPL_IMPORTS
+    // 4. Compute safe trampoline base right after highest executable section (within ±32 MiB for R_PPC_REL24!)
+    uint32_t max_exec_end = 0x02000000u;
+    for (const auto& sec : mod.sections) {
+        if ((sec.flags & SHF_EXECINSTR_ELF) && sec.type == SHT_PROGBITS_ELF && sec.vaddr != 0) {
+            const uint32_t end = sec.vaddr + sec.size;
+            if (end > max_exec_end) max_exec_end = end;
+        }
+    }
+    uint32_t next_trampoline_va = (max_exec_end + 0xFFFFu) & ~0xFFFFu;
+    std::unordered_map<uint32_t, uint32_t> import_remap; // original st_value (0xC000xxxx) -> trampoline_va
+
+    // 5. Parse SHT_RPL_FILEINFO, SHT_RPL_EXPORTS, and SHT_RPL_IMPORTS
     for (const auto& sec : mod.sections) {
         if (sec.type == SHT_RPL_FILEINFO) {
             parse_file_info_section(sec, mod.file_info);
@@ -181,13 +192,11 @@ Result<RpxModule> parse_rpx_module(std::span<const uint8_t> raw_bytes, const std
             // Header: uint32 count, uint32 crc, followed by null-terminated library name
             std::string lib_name = read_cstr_safe(sec.data, 8);
             if (lib_name.empty()) {
-                // Fallback: derive from section name (".fimport_coreinit" -> "coreinit")
                 auto pos = sec.name.find('_');
                 lib_name = (pos != std::string::npos) ? sec.name.substr(pos + 1) : sec.name;
             }
             const bool is_data = (sec.flags & SHF_EXECINSTR_ELF) == 0;
 
-            // Match symbols in symtab whose shndx == sec.index
             if (symtab_sec && strtab_sec && symtab_sec->entsize >= 16) {
                 const size_t num_syms = symtab_sec->data.size() / symtab_sec->entsize;
                 for (size_t s = 0; s < num_syms; ++s) {
@@ -196,13 +205,26 @@ Result<RpxModule> parse_rpx_module(std::span<const uint8_t> raw_bytes, const std
                     const uint32_t st_value = read_be32(sym + 4);
                     const uint16_t st_shndx = read_be16(sym + 14);
                     if (st_shndx == sec.index && st_name != 0) {
+                        const std::string sym_name = read_cstr_safe(strtab_sec->data, st_name);
+                        // Skip synthetic section-label symbols like ".fimport_coreinit"
+                        if (sym_name.rfind(".fimport_", 0) == 0 || sym_name.rfind(".dimport_", 0) == 0) {
+                            continue;
+                        }
                         RpxImportSymbol imp;
                         imp.module_name = lib_name;
-                        imp.symbol_name = read_cstr_safe(strtab_sec->data, st_name);
-                        imp.stub_vaddr = st_value;
+                        imp.symbol_name = sym_name;
+                        imp.original_vaddr = st_value;
                         imp.is_data = is_data;
+                        if (!is_data && st_value >= 0xC0000000u) {
+                            imp.stub_vaddr = next_trampoline_va;
+                            next_trampoline_va += 8;
+                            import_remap[st_value] = imp.stub_vaddr;
+                        } else {
+                            imp.stub_vaddr = st_value;
+                        }
                         const size_t idx = mod.imports.size();
                         mod.imports.push_back(std::move(imp));
+                        mod.import_by_vaddr[mod.imports[idx].stub_vaddr] = idx;
                         mod.import_by_vaddr[st_value] = idx;
                     }
                 }
@@ -210,7 +232,7 @@ Result<RpxModule> parse_rpx_module(std::span<const uint8_t> raw_bytes, const std
         }
     }
 
-    // 5. Apply SHT_RELA relocations against loaded section data
+    // 6. Apply SHT_RELA relocations against loaded section data (remapping 0xC000xxxx imports -> trampolines!)
     if (symtab_sec && symtab_sec->entsize >= 16) {
         const size_t num_syms = symtab_sec->data.size() / symtab_sec->entsize;
         for (const auto& rela_sec : mod.sections) {
@@ -234,7 +256,10 @@ Result<RpxModule> parse_rpx_module(std::span<const uint8_t> raw_bytes, const std
                 if (local_off + 4 > target.data.size()) continue;
 
                 const uint8_t* sym = symtab_sec->data.data() + sym_idx * symtab_sec->entsize;
-                const uint32_t sym_val = read_be32(sym + 4);
+                uint32_t sym_val = read_be32(sym + 4);
+                if (auto rm = import_remap.find(sym_val); rm != import_remap.end()) {
+                    sym_val = rm->second;
+                }
                 const uint32_t S = sym_val;
                 const int32_t  A = r_addend;
                 const uint32_t P = r_offset;
@@ -260,6 +285,9 @@ Result<RpxModule> parse_rpx_module(std::span<const uint8_t> raw_bytes, const std
                         write_be32(&target.data[local_off], insn);
                         break;
                     }
+                    case 109: // R_PPC_EMB_SDA21 (r2 / r13 small data relocation)
+                        // Handled via SDA base registers set at startup
+                        break;
                     case 251: { // R_PPC_GHS_REL16_HA
                         const uint32_t rel = val - P;
                         write_be16(&target.data[local_off], static_cast<uint16_t>(((rel + 0x8000u) >> 16) & 0xFFFFu));
