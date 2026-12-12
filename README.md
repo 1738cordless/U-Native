@@ -10,7 +10,7 @@
 [![Graphics](https://img.shields.io/badge/graphics-Vulkan%201.3-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](#architecture)
 [![Format](https://img.shields.io/badge/format-.wua%20(ZArchive)-6366F1?style=for-the-badge)](#using-wua-game-files)
 
-*Play your legally dumped Wii U `.wua` games natively on Android phones and gaming handhelds — built for maximum performance, zero-copy `.wua` streaming, and clean Vulkan accuracy.*
+*Play your legally dumped Wii U games natively on Android phones and gaming handhelds — built for maximum performance, Uses `.wua` Files, and clean Vulkan accuracy.*
 
 [Features](#-features) • [How It Works](#-architecture) • [Quick Start](#-quick-start) • [Compatibility](#-compatibility--diagnostics) • [Building](#-building-from-source) • [Legal](#-legal--byog-policy)
 
