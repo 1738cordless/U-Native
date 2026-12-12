@@ -39,6 +39,7 @@ jobs:
         with:
           name: "U Native ${{ github.ref_name }}"
           prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') }}
-          generate_release_notes: true
+          body_path: RELEASE_NOTES.md
+          generate_release_notes: false
           files: |
             android/app/build/outputs/apk/debug/U Native *.apk

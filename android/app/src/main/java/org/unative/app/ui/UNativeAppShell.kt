@@ -1,7 +1,12 @@
 package org.unative.app.ui
 
-import androidx.compose.animation.Crossfade
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -41,6 +46,7 @@ import org.unative.app.ui.components.ConsoleSideNavRail
 import org.unative.app.ui.components.ConsoleTopStatusRow
 import org.unative.app.ui.components.ControllerHintStrip
 import org.unative.app.ui.components.HorizonBackdrop
+import org.unative.app.ui.components.ProvideCursorBreath
 import org.unative.app.ui.components.consoleFocusable
 import org.unative.app.ui.screens.BuildScreen
 import org.unative.app.ui.screens.LibraryScreen
@@ -104,7 +110,8 @@ fun UNativeAppShell(
     val isLandscape = config.screenWidthDp >= 640
 
     UNativeTheme(themeMode = settings.themeMode) {
-        Box(
+        ProvideCursorBreath {
+            Box(
             modifier = Modifier
                 .fillMaxSize()
                 .onPreviewKeyEvent { ev ->
@@ -172,10 +179,14 @@ fun UNativeAppShell(
                                 .weight(1f)
                                 .fillMaxHeight()
                         ) {
-                            Crossfade(
+                            AnimatedContent(
                                 targetState = currentTab,
-                                animationSpec = tween(200),
-                                label = "mainTabCrossfade"
+                                transitionSpec = {
+                                    val dir = if (targetState >= initialState) 1 else -1
+                                    (fadeIn(tween(180)) + slideInVertically(tween(200)) { dir * it / 28 }) togetherWith
+                                        (fadeOut(tween(120)) + slideOutVertically(tween(140)) { -dir * it / 36 })
+                                },
+                                label = "mainTabTransition"
                             ) { tab ->
                                 when (tab) {
                                     0 -> LibraryScreen(
@@ -280,6 +291,7 @@ fun UNativeAppShell(
                     onDismiss = onDismissBuildLocationDialog
                 )
             }
+        }
         }
     }
 }

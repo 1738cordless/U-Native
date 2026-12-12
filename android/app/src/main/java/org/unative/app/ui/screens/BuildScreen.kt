@@ -78,7 +78,7 @@ private val PipelineStages = listOf(
     "ZArchive" to "Mount .wua",
     "RPX / RPL" to "Decompress",
     "PPC CFG" to "Analyze",
-    "ARM64" to "AOT Emit",
+    "ARM64" to "Native Code",
     "Pack" to "Verify"
 )
 
@@ -292,7 +292,7 @@ fun BuildScreen(
                             color = palette.textPrimary
                         )
                         Text(
-                            text = "Select a game from your Library (or the target strip above) to analyze its RPX/RPL binaries and compile native ARM64 AOT code.",
+                            text = "Select a game from your Library (or the target strip above) to compile it natively for Android.",
                             fontSize = 12.5.sp,
                             color = palette.textSecondary
                         )
@@ -379,7 +379,7 @@ fun BuildScreen(
                         )
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            text = "Decompressing RPX, analyzing PowerPC 750CL CFG & emitting native ARM64 AOT blocks...",
+                            text = "Decompressing game code and compiling native ARM64 build...",
                             fontSize = 12.sp,
                             color = palette.textSecondary
                         )
@@ -389,7 +389,7 @@ fun BuildScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             ConsolePrimaryButton(
-                                text = if (selectedGame.isBuilt) "Rebuild Native AOT" else "Compile Native AOT",
+                                text = if (selectedGame.isBuilt) "Rebuild Native" else "Compile Native",
                                 onClick = { onRunBuild(selectedGame) },
                                 modifier = Modifier.weight(1f),
                                 leadingIcon = {
@@ -763,7 +763,7 @@ private fun BuildHistorySection(
                 Icon(Icons.Rounded.History, null, tint = palette.textMuted, modifier = Modifier.size(38.dp))
                 Text("No Build History Yet", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                 Text(
-                    "Every native AOT compilation you run will be logged here with timestamp, PPC decode coverage, ARM64 block count, and build duration.",
+                    "Every native game build you run will be logged here with timestamp, coverage, native blocks, and build duration.",
                     fontSize = 12.5.sp,
                     color = palette.textSecondary
                 )

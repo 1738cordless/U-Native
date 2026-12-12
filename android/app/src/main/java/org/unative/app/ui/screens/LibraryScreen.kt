@@ -1,5 +1,10 @@
 package org.unative.app.ui.screens
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -379,17 +384,54 @@ fun LibraryScreen(
                     }
                 }
 
-                // Clean Centered Floating Title & Action Pill (Reference Image 2 signature element!)
+                // Clean Centered Floating Title & Action Pill + Page Indicator Dots (Reference Image 2!)
                 if (selectedGame != null) {
                     val stats = playtimeByTitleId[selectedGame.titleId]
+                    val pageSize = if (isLandscape) 15 else 9
+                    val pageCount = ((filteredGames.size - 1) / pageSize + 1).coerceAtLeast(1)
+                    val currentPage by remember(gridState, pageSize, pageCount) {
+                        derivedStateOf {
+                            (gridState.firstVisibleItemIndex / pageSize).coerceIn(0, pageCount - 1)
+                        }
+                    }
+
                     FloatingSelectedTitlePill(
                         game = selectedGame,
                         playtimeStats = stats,
                         onPlayClick = { onPlayClick(selectedGame) },
                         onBuildClick = { onBuildClick(selectedGame) },
                         onDetailsClick = { detailsGame = selectedGame },
-                        modifier = Modifier.padding(top = 6.dp, bottom = 10.dp)
+                        modifier = Modifier.padding(top = 6.dp, bottom = 6.dp)
                     )
+
+                    if (pageCount > 1) {
+                        Row(
+                            modifier = Modifier
+                                .padding(bottom = 8.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(palette.pillBackground)
+                                .border(1.dp, palette.glassBorder, RoundedCornerShape(999.dp))
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            for (p in 0 until pageCount) {
+                                val active = p == currentPage
+                                Box(
+                                    modifier = Modifier
+                                        .height(6.dp)
+                                        .width(if (active) 16.dp else 6.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (active) palette.focusRingPrimary
+                                            else palette.textMuted.copy(alpha = 0.45f)
+                                        )
+                                )
+                            }
+                        }
+                    } else {
+                        Spacer(Modifier.height(6.dp))
+                    }
                 }
             }
         }
@@ -493,7 +535,7 @@ private fun ConsoleGameTile(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalUNativeColors.current
-    val outerShape = RoundedCornerShape(18.dp)
+    val outerShape = RoundedCornerShape(19.dp)
     val innerShape = RoundedCornerShape(13.dp)
     val playtimeLabel = PlaytimeStore.formatCompactPlaytime(playtimeStats?.totalSeconds ?: 0L)
 
@@ -502,21 +544,22 @@ private fun ConsoleGameTile(
             .fillMaxWidth()
             .aspectRatio(1f)
             .shadow(
-                elevation = if (isSelected) 9.dp else 4.dp,
+                elevation = if (isSelected) 10.dp else 5.dp,
                 shape = outerShape,
-                ambientColor = Color.Black.copy(alpha = if (palette.isDark) 0.40f else 0.12f),
-                spotColor = Color.Black.copy(alpha = if (palette.isDark) 0.40f else 0.12f)
+                ambientColor = Color.Black.copy(alpha = if (palette.isDark) 0.42f else 0.13f),
+                spotColor = Color.Black.copy(alpha = if (palette.isDark) 0.42f else 0.13f)
             )
             .consoleFocusable(
-                cornerRadius = 18.dp,
+                cornerRadius = 19.dp,
                 scaleOnFocus = 1.045f,
                 isSelected = isSelected,
+                breatheWhenSelected = true,
                 onFocused = onFocused,
                 onClick = onClick
             )
             .background(palette.tileFrame, outerShape)
             .border(1.dp, palette.glassBorder, outerShape)
-            .padding(5.dp)
+            .padding(6.dp)
     ) {
         Box(
             modifier = Modifier
@@ -662,34 +705,41 @@ private fun FloatingSelectedTitlePill(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(
-                text = game.titleName,
-                fontSize = 14.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = palette.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Spacer(Modifier.height(2.dp))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+        AnimatedContent(
+            targetState = game,
+            transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(100)) },
+            label = "selectedTitleFade",
+            modifier = Modifier.weight(1f).padding(end = 12.dp)
+        ) { target ->
+            Column {
                 Text(
-                    text = if (game.isBuilt) "Compiled" else "Not Compiled",
-                    fontSize = 11.sp,
+                    text = target.titleName,
+                    fontSize = 14.5.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = if (game.isBuilt) UNativeAccentGreen else UNativeAmber
+                    color = palette.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
-                Text("•", fontSize = 11.sp, color = palette.textMuted)
-                Text(
-                    text = playtimeText,
-                    fontSize = 11.sp,
-                    color = palette.textSecondary
-                )
-                if (game.hasUpdate) ConsoleStatusPill("Update", UNativeCyan)
-                if (game.hasDlc) ConsoleStatusPill("DLC", UNativeViolet)
+                Spacer(Modifier.height(2.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (target.isBuilt) "Compiled" else "Not Compiled",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (target.isBuilt) UNativeAccentGreen else UNativeAmber
+                    )
+                    Text("•", fontSize = 11.sp, color = palette.textMuted)
+                    Text(
+                        text = playtimeText,
+                        fontSize = 11.sp,
+                        color = palette.textSecondary
+                    )
+                    if (target.hasUpdate) ConsoleStatusPill("Update", UNativeCyan)
+                    if (target.hasDlc) ConsoleStatusPill("DLC", UNativeViolet)
+                }
             }
         }
 

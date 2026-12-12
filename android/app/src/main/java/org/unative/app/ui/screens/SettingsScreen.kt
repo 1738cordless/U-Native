@@ -376,7 +376,7 @@ private fun SettingsCategoryBody(
                 Text("Build Output, Shader Cache & Saves", fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "Choose where compiled AOT builds and caches live to minimize internal storage usage.",
+                    "Choose where compiled game builds and caches live to minimize internal storage usage.",
                     fontSize = 12.sp,
                     color = palette.textSecondary
                 )

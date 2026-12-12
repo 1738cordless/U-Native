@@ -7,6 +7,7 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
@@ -55,7 +56,10 @@ import org.unative.app.model.OverlayVisibilityMode
 import org.unative.app.model.ScreenMode
 import org.unative.app.nativebridge.UNativeBridge
 import org.unative.app.ui.components.GamePadOverlay
+import org.unative.app.ui.components.InGameMenuCommand
+import org.unative.app.ui.components.InGameMenuCommandEvent
 import org.unative.app.ui.components.InGameRightDrawerHost
+import org.unative.app.ui.components.ProvideCursorBreath
 import org.unative.app.ui.state.PlaytimeStore
 import org.unative.app.ui.theme.UNativeTheme
 import org.unative.app.util.LogShareHelper
@@ -81,12 +85,16 @@ class GameActivity : ComponentActivity(), SensorEventListener {
     private var controllerConnectedState = mutableStateOf(false)
     private var controllerNameState = mutableStateOf<String?>(null)
     private var drawerOpenState = mutableStateOf(false)
+    private var drawerCommandState = mutableStateOf<InGameMenuCommandEvent?>(null)
     private var gyroEnabledState = mutableStateOf(true)
     private var sessionSecondsState = mutableLongStateOf(0L)
 
     private var activeTitleId: String = ""
     private var resumeElapsedMs: Long = 0L
     private var persistedSecondsThisLaunch: Long = 0L
+    private var drawerCommandSeq: Long = 0L
+    private var lastDrawerStickCmd: InGameMenuCommand? = null
+    private var lastDrawerStickMs: Long = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -188,6 +196,7 @@ class GameActivity : ComponentActivity(), SensorEventListener {
             }
 
             UNativeTheme(themeMode = themeMode) {
+                ProvideCursorBreath {
                 // Pure unobstructed full-window game canvas + invisible right-edge pull-out quick menu
                 Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
                     AndroidView(
@@ -263,7 +272,7 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            text = if (stoppedEarly) "Alpha Boot Stopped Before First Frame" else "Executing Native AOT Boot Pipeline...",
+                                            text = if (stoppedEarly) "Alpha Boot Stopped Before First Frame" else "Booting Native Game...",
                                             color = if (stoppedEarly) Color(0xFFFBBF24) else Color(0xFF38BDF8),
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.SemiBold
@@ -361,6 +370,7 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                     // Right-side pull-out drawer with ZERO visible edge icon when closed
                     InGameRightDrawerHost(
                         isOpen = isDrawerOpen,
+                        commandEvent = drawerCommandState.value,
                         titleName = titleName,
                         sessionSeconds = sessionSeconds,
                         priorTotalPlaytimeSeconds = priorPlaytimeSeconds,
@@ -396,6 +406,7 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                             finish()
                         }
                     )
+                }
                 }
             }
         }
@@ -470,40 +481,128 @@ class GameActivity : ComponentActivity(), SensorEventListener {
         UNativeBridge.nativeStopGame()
     }
 
-    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        // Controller Guide/Home button toggles the right-side quick menu cleanly
-        if (keyCode == KeyEvent.KEYCODE_BUTTON_MODE) {
-            drawerOpenState.value = !drawerOpenState.value
+    private fun emitDrawerCommand(cmd: InGameMenuCommand) {
+        drawerCommandSeq += 1L
+        drawerCommandState.value = InGameMenuCommandEvent(cmd, drawerCommandSeq)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val code = event.keyCode
+        val isDown = event.action == KeyEvent.ACTION_DOWN
+
+        // Guide/Home button toggles the right-side quick menu anytime
+        if (code == KeyEvent.KEYCODE_BUTTON_MODE) {
+            if (isDown && event.repeatCount == 0) {
+                drawerOpenState.value = !drawerOpenState.value
+                lastDrawerStickCmd = null
+            }
             return true
         }
-        // While the right-side quick menu is open, route D-Pad/A/B to Compose UI navigation!
+
+        // Deterministic, buttery-smooth controller routing whenever the in-game menu is open
         if (drawerOpenState.value) {
-            if (keyCode == KeyEvent.KEYCODE_BUTTON_B || keyCode == KeyEvent.KEYCODE_ESCAPE) {
-                drawerOpenState.value = false
+            when (code) {
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    if (isDown) emitDrawerCommand(InGameMenuCommand.UP)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    if (isDown) emitDrawerCommand(InGameMenuCommand.DOWN)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (isDown) emitDrawerCommand(InGameMenuCommand.LEFT)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (isDown) emitDrawerCommand(InGameMenuCommand.RIGHT)
+                    return true
+                }
+                KeyEvent.KEYCODE_BUTTON_A,
+                KeyEvent.KEYCODE_DPAD_CENTER,
+                KeyEvent.KEYCODE_ENTER,
+                KeyEvent.KEYCODE_NUMPAD_ENTER,
+                KeyEvent.KEYCODE_SPACE -> {
+                    if (isDown && event.repeatCount == 0) emitDrawerCommand(InGameMenuCommand.CONFIRM)
+                    return true
+                }
+                KeyEvent.KEYCODE_BUTTON_B,
+                KeyEvent.KEYCODE_BACK,
+                KeyEvent.KEYCODE_ESCAPE -> {
+                    if (isDown && event.repeatCount == 0) {
+                        drawerOpenState.value = false
+                        lastDrawerStickCmd = null
+                    }
+                    return true
+                }
+                // Consume remaining gamepad buttons while menu is open so nothing leaks into the game
+                KeyEvent.KEYCODE_BUTTON_X,
+                KeyEvent.KEYCODE_BUTTON_Y,
+                KeyEvent.KEYCODE_BUTTON_L1,
+                KeyEvent.KEYCODE_BUTTON_R1,
+                KeyEvent.KEYCODE_BUTTON_L2,
+                KeyEvent.KEYCODE_BUTTON_R2,
+                KeyEvent.KEYCODE_BUTTON_START,
+                KeyEvent.KEYCODE_BUTTON_SELECT,
+                KeyEvent.KEYCODE_BUTTON_THUMBL,
+                KeyEvent.KEYCODE_BUTTON_THUMBR -> return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        if (drawerOpenState.value) {
+            val isGamepad = (event.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
+                (event.source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+            if (isGamepad && event.action == MotionEvent.ACTION_MOVE) {
+                val axisX = event.getAxisValue(MotionEvent.AXIS_X)
+                val axisY = event.getAxisValue(MotionEvent.AXIS_Y)
+                val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
+                val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
+
+                val x = if (kotlin.math.abs(hatX) > kotlin.math.abs(axisX)) hatX else axisX
+                val y = if (kotlin.math.abs(hatY) > kotlin.math.abs(axisY)) hatY else axisY
+
+                val cmd = when {
+                    kotlin.math.abs(y) >= kotlin.math.abs(x) && y < -0.55f -> InGameMenuCommand.UP
+                    kotlin.math.abs(y) >= kotlin.math.abs(x) && y > 0.55f -> InGameMenuCommand.DOWN
+                    x < -0.55f -> InGameMenuCommand.LEFT
+                    x > 0.55f -> InGameMenuCommand.RIGHT
+                    else -> null
+                }
+
+                if (cmd == null) {
+                    lastDrawerStickCmd = null
+                } else {
+                    val now = SystemClock.uptimeMillis()
+                    val threshold = if (cmd == lastDrawerStickCmd) 155L else 0L
+                    if (now - lastDrawerStickMs >= threshold) {
+                        lastDrawerStickCmd = cmd
+                        lastDrawerStickMs = now
+                        emitDrawerCommand(cmd)
+                    }
+                }
                 return true
             }
-            return super.onKeyDown(keyCode, event)
         }
+        return super.dispatchGenericMotionEvent(event)
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (drawerOpenState.value) return true
         if (controllerManager.handleKeyEvent(keyCode, true)) return true
         return super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_BUTTON_MODE) return true
-        if (drawerOpenState.value) {
-            if (keyCode == KeyEvent.KEYCODE_BUTTON_B || keyCode == KeyEvent.KEYCODE_ESCAPE) {
-                return true
-            }
-            return super.onKeyUp(keyCode, event)
-        }
+        if (drawerOpenState.value) return true
         if (controllerManager.handleKeyEvent(keyCode, false)) return true
         return super.onKeyUp(keyCode, event)
     }
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
-        if (drawerOpenState.value) {
-            return super.onGenericMotionEvent(event)
-        }
+        if (drawerOpenState.value) return true
         if (controllerManager.handleMotionEvent(event)) return true
         return super.onGenericMotionEvent(event)
     }

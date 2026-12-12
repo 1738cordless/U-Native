@@ -7,8 +7,11 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -67,6 +70,8 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
 
     private val prefs by lazy { getSharedPreferences("unative_prefs", Context.MODE_PRIVATE) }
     private var inputManager: InputManager? = null
+    private var lastStickNavDir = 0
+    private var lastStickNavMs = 0L
 
     private val pickWuaLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -250,6 +255,44 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     override fun onDestroy() {
         super.onDestroy()
         inputManager?.unregisterInputDeviceListener(this)
+    }
+
+    // Butter-smooth Left Analog Stick & Hat D-Pad menu navigation for all Android handhelds & gamepads
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        val isGamepad = (ev.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
+            (ev.source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+        if (isGamepad && ev.action == MotionEvent.ACTION_MOVE) {
+            val axisX = ev.getAxisValue(MotionEvent.AXIS_X)
+            val axisY = ev.getAxisValue(MotionEvent.AXIS_Y)
+            val hatX = ev.getAxisValue(MotionEvent.AXIS_HAT_X)
+            val hatY = ev.getAxisValue(MotionEvent.AXIS_HAT_Y)
+
+            val x = if (kotlin.math.abs(hatX) > kotlin.math.abs(axisX)) hatX else axisX
+            val y = if (kotlin.math.abs(hatY) > kotlin.math.abs(axisY)) hatY else axisY
+
+            val keyCode = when {
+                x < -0.55f -> KeyEvent.KEYCODE_DPAD_LEFT
+                x > 0.55f -> KeyEvent.KEYCODE_DPAD_RIGHT
+                y < -0.55f -> KeyEvent.KEYCODE_DPAD_UP
+                y > 0.55f -> KeyEvent.KEYCODE_DPAD_DOWN
+                else -> 0
+            }
+
+            if (keyCode == 0) {
+                lastStickNavDir = 0
+            } else {
+                val now = SystemClock.uptimeMillis()
+                val threshold = if (keyCode == lastStickNavDir) 165L else 0L
+                if (now - lastStickNavMs >= threshold) {
+                    lastStickNavDir = keyCode
+                    lastStickNavMs = now
+                    dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+                    dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+                    return true
+                }
+            }
+        }
+        return super.dispatchGenericMotionEvent(ev)
     }
 
     override fun onInputDeviceAdded(deviceId: Int) = refreshControllerPresence()
@@ -440,7 +483,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         // Warm-load the AOT session into memory from the .wua before entering GameActivity
         if (isBuildingState.value) return
         isBuildingState.value = true
-        statusBannerState.value = "Loading native AOT build for ${game.titleName}..."
+        statusBannerState.value = "Loading native build for ${game.titleName}..."
         lifecycleScope.launch(Dispatchers.IO) {
             val res = UNativeBridge.buildGameUri(contentResolver, Uri.parse(game.filePath), game.titleName)
             withContext(Dispatchers.Main) {
