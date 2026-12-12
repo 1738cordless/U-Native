@@ -11,7 +11,7 @@ namespace {
 
 void print_usage() {
     std::cout
-        << "U Native CLI v0.2 - Wii U (.wua) Static Recompiler & Diagnostic Tool\n"
+        << "U Native CLI v0.3-alpha - Wii U (.wua) Static Recompiler & Diagnostic Tool\n"
         << "Usage:\n"
         << "  unative-cli inspect <game.wua>                 Inspect .wua metadata, RPX imports & PPC coverage\n"
         << "  unative-cli audit   <game.wua>                 Print full unknown (op,xo) & missing Cafe OS imports\n"

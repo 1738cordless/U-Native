@@ -1,0 +1,372 @@
+package org.unative.app.ui
+
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.SdStorage
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import org.unative.app.gpu.InstalledGpuDriver
+import org.unative.app.model.AppThemeMode
+import org.unative.app.model.BuildResultInfo
+import org.unative.app.model.UNativeSettings
+import org.unative.app.model.WuaGameEntry
+import org.unative.app.storage.StorageManager
+import org.unative.app.storage.StorageVolumeOption
+import org.unative.app.ui.components.ConsoleGlassCard
+import org.unative.app.ui.components.ConsolePrimaryButton
+import org.unative.app.ui.components.ConsoleSecondaryButton
+import org.unative.app.ui.components.ConsoleTabCapsule
+import org.unative.app.ui.components.ConsoleTopBar
+import org.unative.app.ui.components.ControllerHintStrip
+import org.unative.app.ui.components.HorizonBackdrop
+import org.unative.app.ui.components.consoleFocusable
+import org.unative.app.ui.screens.BuildScreen
+import org.unative.app.ui.screens.LibraryScreen
+import org.unative.app.ui.screens.SettingsScreen
+import org.unative.app.ui.screens.SetupWizardScreen
+import org.unative.app.ui.state.BuildHistoryEntry
+import org.unative.app.ui.state.PlaytimeStats
+import org.unative.app.ui.theme.LocalUNativeColors
+import org.unative.app.ui.theme.UNativeTheme
+
+@Composable
+fun UNativeAppShell(
+    settings: UNativeSettings,
+    setupCompleted: Boolean,
+    currentTab: Int,
+    games: List<WuaGameEntry>,
+    selectedGame: WuaGameEntry?,
+    isBuilding: Boolean,
+    lastBuildResult: BuildResultInfo?,
+    buildHistory: List<BuildHistoryEntry>,
+    playtimeByTitleId: Map<String, PlaytimeStats>,
+    diagnosticsText: String,
+    statusBanner: String?,
+    buildLocationPath: String,
+    installedDrivers: List<InstalledGpuDriver>,
+    storageVolumes: List<StorageVolumeOption>,
+    gameFolderUris: List<String>,
+    cacheSizeBytes: Long,
+    controllerConnected: Boolean,
+    controllerName: String?,
+    showBuildLocationDialog: Boolean,
+    hasPendingBuildGame: Boolean,
+    onSelectTab: (Int) -> Unit,
+    onSelectGame: (WuaGameEntry) -> Unit,
+    onSelectThemeMode: (AppThemeMode) -> Unit,
+    onCompleteSetup: () -> Unit,
+    onRerunSetup: () -> Unit,
+    onSelectGameFolderClick: () -> Unit,
+    onImportWuaClick: () -> Unit,
+    onRescanFoldersClick: () -> Unit,
+    onRemoveGameFolderClick: (String) -> Unit,
+    onShareLogsClick: () -> Unit,
+    onDismissBanner: () -> Unit,
+    onBuildClick: (WuaGameEntry) -> Unit,
+    onPlayClick: (WuaGameEntry) -> Unit,
+    onOpenBuildTabForGame: (WuaGameEntry) -> Unit,
+    onChangeBuildLocationClick: () -> Unit,
+    onRefreshDiagnostics: () -> Unit,
+    onClearBuildHistory: () -> Unit,
+    onSettingsChanged: (UNativeSettings) -> Unit,
+    onInstallDriverZipClick: () -> Unit,
+    onDeleteDriverClick: (InstalledGpuDriver) -> Unit,
+    onClearCacheClick: () -> Unit,
+    onSelectStorageVolumeInDialog: (String) -> Unit,
+    onConfirmBuildLocationDialog: () -> Unit,
+    onDismissBuildLocationDialog: () -> Unit
+) {
+    val config = LocalConfiguration.current
+    val showCenterTabsInTopBar = config.screenWidthDp >= 680
+
+    UNativeTheme(themeMode = settings.themeMode) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .onPreviewKeyEvent { ev ->
+                    if (!setupCompleted || showBuildLocationDialog) return@onPreviewKeyEvent false
+                    if (ev.type == KeyEventType.KeyDown) {
+                        when (ev.key) {
+                            Key.ButtonL1 -> {
+                                onSelectTab((currentTab + 2) % 3)
+                                true
+                            }
+                            Key.ButtonR1 -> {
+                                onSelectTab((currentTab + 1) % 3)
+                                true
+                            }
+                            else -> false
+                        }
+                    } else false
+                }
+        ) {
+            HorizonBackdrop()
+
+            if (!setupCompleted) {
+                SetupWizardScreen(
+                    currentThemeMode = settings.themeMode,
+                    gameFolderUris = gameFolderUris,
+                    discoveredGameCount = games.size,
+                    storageVolumes = storageVolumes,
+                    selectedStorageVolumeId = settings.dataStorageVolumeId,
+                    controllerConnected = controllerConnected,
+                    onSelectTheme = onSelectThemeMode,
+                    onSelectGameFolder = onSelectGameFolderClick,
+                    onRemoveGameFolder = onRemoveGameFolderClick,
+                    onSelectStorageVolume = { volId ->
+                        onSettingsChanged(settings.copy(dataStorageVolumeId = volId))
+                    },
+                    onCompleteSetup = onCompleteSetup
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                ) {
+                    // Console Top Status & Navigation Chrome
+                    ConsoleTopBar(
+                        currentTab = currentTab,
+                        isBuilding = isBuilding,
+                        controllerConnected = controllerConnected,
+                        controllerName = controllerName,
+                        showCenterTabs = showCenterTabsInTopBar,
+                        onSelectTab = onSelectTab
+                    )
+
+                    // Main Tab Content
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        Crossfade(
+                            targetState = currentTab,
+                            animationSpec = tween(220),
+                            label = "mainTabCrossfade"
+                        ) { tab ->
+                            when (tab) {
+                                0 -> LibraryScreen(
+                                    games = games,
+                                    statusBanner = statusBanner,
+                                    playtimeByTitleId = playtimeByTitleId,
+                                    folderCount = gameFolderUris.size,
+                                    onSelectGameFolderClick = onSelectGameFolderClick,
+                                    onImportWuaClick = onImportWuaClick,
+                                    onRescanFoldersClick = onRescanFoldersClick,
+                                    onShareLogsClick = onShareLogsClick,
+                                    onBuildClick = onBuildClick,
+                                    onPlayClick = onPlayClick,
+                                    onOpenBuildTabForGame = onOpenBuildTabForGame,
+                                    onDismissBanner = onDismissBanner
+                                )
+                                1 -> BuildScreen(
+                                    selectedGame = selectedGame,
+                                    buildLocationPath = buildLocationPath,
+                                    isBuilding = isBuilding,
+                                    lastResult = lastBuildResult,
+                                    diagnosticsText = diagnosticsText,
+                                    allGames = games,
+                                    buildHistory = buildHistory,
+                                    onSelectGame = onSelectGame,
+                                    onChangeBuildLocationClick = onChangeBuildLocationClick,
+                                    onRunBuild = onBuildClick,
+                                    onLaunchGame = onPlayClick,
+                                    onRefreshDiagnostics = onRefreshDiagnostics,
+                                    onShareLogsClick = onShareLogsClick,
+                                    onClearHistoryClick = onClearBuildHistory
+                                )
+                                else -> SettingsScreen(
+                                    settings = settings,
+                                    installedDrivers = installedDrivers,
+                                    storageVolumes = storageVolumes,
+                                    gameFolderUris = gameFolderUris,
+                                    cacheSizeBytes = cacheSizeBytes,
+                                    controllerConnected = controllerConnected,
+                                    controllerName = controllerName,
+                                    onSettingsChanged = onSettingsChanged,
+                                    onInstallDriverZipClick = onInstallDriverZipClick,
+                                    onDeleteDriverClick = onDeleteDriverClick,
+                                    onAddGameFolderClick = onSelectGameFolderClick,
+                                    onRemoveGameFolderClick = onRemoveGameFolderClick,
+                                    onClearCacheClick = onClearCacheClick,
+                                    onRescanFoldersClick = onRescanFoldersClick,
+                                    onRerunSetupClick = onRerunSetup,
+                                    onShareLogsClick = onShareLogsClick
+                                )
+                            }
+                        }
+                    }
+
+                    // Bottom Dock: Portrait floating tab capsule OR Landscape controller shortcut strip
+                    if (!showCenterTabsInTopBar) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 10.dp, top = 4.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            ConsoleTabCapsule(
+                                currentTab = currentTab,
+                                isBuilding = isBuilding,
+                                showBumperHints = controllerConnected,
+                                onSelectTab = onSelectTab
+                            )
+                        }
+                    } else if (controllerConnected) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            ControllerHintStrip(
+                                hints = when (currentTab) {
+                                    0 -> listOf("D-Pad" to "Browse", "A" to "Play / Build", "L1/R1" to "Switch Tab")
+                                    1 -> listOf("D-Pad" to "Navigate", "A" to "Select", "L1/R1" to "Switch Tab")
+                                    else -> listOf("D-Pad" to "Adjust", "A" to "Toggle", "L1/R1" to "Switch Tab")
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Polished Ceramic-Glass Build Location Dialog
+            if (showBuildLocationDialog) {
+                BuildLocationDialog(
+                    volumes = storageVolumes,
+                    selectedVolumeId = settings.dataStorageVolumeId,
+                    hasPendingBuild = hasPendingBuildGame,
+                    onSelectVolume = onSelectStorageVolumeInDialog,
+                    onConfirm = onConfirmBuildLocationDialog,
+                    onDismiss = onDismissBuildLocationDialog
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BuildLocationDialog(
+    volumes: List<StorageVolumeOption>,
+    selectedVolumeId: String,
+    hasPendingBuild: Boolean,
+    onSelectVolume: (String) -> Unit,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalUNativeColors.current
+    Dialog(onDismissRequest = onDismiss) {
+        ConsoleGlassCard(
+            modifier = Modifier.widthIn(min = 310.dp, max = 480.dp),
+            cornerRadius = 24.dp,
+            elevated = true,
+            contentPadding = PaddingValues(22.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(Icons.Rounded.SdStorage, null, tint = palette.accentPrimary, modifier = Modifier.size(22.dp))
+                Text(
+                    text = "Choose Build Storage",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "Select where U Native saves compiled ARM64 builds, shader caches, and game saves.",
+                fontSize = 12.5.sp,
+                color = palette.textSecondary
+            )
+            Spacer(Modifier.height(14.dp))
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                volumes.forEach { vol ->
+                    val isSelected = selectedVolumeId == vol.id ||
+                        (selectedVolumeId.isBlank() && vol.isRemovableSdCard) ||
+                        (selectedVolumeId.isBlank() && volumes.size == 1)
+                    val shape = RoundedCornerShape(15.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .consoleFocusable(
+                                cornerRadius = 15.dp,
+                                scaleOnFocus = 1.02f,
+                                isSelected = isSelected,
+                                onClick = { onSelectVolume(vol.id) }
+                            )
+                            .background(
+                                if (isSelected) palette.accentPrimary.copy(alpha = if (palette.isDark) 0.18f else 0.12f)
+                                else palette.glassCardSubtle,
+                                shape
+                            )
+                            .border(
+                                width = if (isSelected) 1.4.dp else 1.dp,
+                                color = if (isSelected) palette.accentPrimary.copy(alpha = 0.7f) else palette.glassBorder,
+                                shape = shape
+                            )
+                            .padding(horizontal = 13.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(20.dp)
+                                .clip(CircleShape)
+                                .border(2.dp, if (isSelected) palette.accentPrimary else palette.textMuted, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (isSelected) {
+                                Icon(Icons.Rounded.CheckCircle, null, tint = palette.accentPrimary, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(vol.label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                            Text(
+                                "${StorageManager.formatBytes(vol.freeBytes)} free",
+                                fontSize = 11.5.sp,
+                                color = palette.textSecondary
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(18.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                ConsoleSecondaryButton(text = "Cancel", onClick = onDismiss)
+                Spacer(Modifier.width(8.dp))
+                ConsolePrimaryButton(
+                    text = if (hasPendingBuild) "Save & Build" else "Save Location",
+                    onClick = onConfirm
+                )
+            }
+        }
+    }
+}

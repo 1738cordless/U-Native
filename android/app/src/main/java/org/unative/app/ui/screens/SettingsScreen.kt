@@ -2,24 +2,51 @@ package org.unative.app.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.SdStorage
-import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Replay
+import androidx.compose.material.icons.rounded.SdStorage
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.SportsEsports
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import org.unative.app.BuildConfig
 import org.unative.app.gpu.InstalledGpuDriver
 import org.unative.app.model.AppThemeMode
 import org.unative.app.model.OverlayVisibilityMode
@@ -27,7 +54,28 @@ import org.unative.app.model.ScreenMode
 import org.unative.app.model.UNativeSettings
 import org.unative.app.storage.StorageManager
 import org.unative.app.storage.StorageVolumeOption
+import org.unative.app.ui.components.ConsoleGlassCard
+import org.unative.app.ui.components.ConsolePrimaryButton
+import org.unative.app.ui.components.ConsoleSecondaryButton
+import org.unative.app.ui.components.ConsoleStatusPill
+import org.unative.app.ui.components.ThemePreviewCard
+import org.unative.app.ui.components.consoleFocusable
 import org.unative.app.ui.theme.LocalUNativeColors
+import org.unative.app.ui.theme.UNativeAccentGreen
+import org.unative.app.ui.theme.UNativeCyan
+import org.unative.app.ui.theme.UNativeCyanGlow
+import org.unative.app.ui.theme.UNativeViolet
+
+private enum class SettingsCategory(
+    val label: String,
+    val icon: ImageVector,
+    val accent: Color
+) {
+    STORAGE("Storage & Folders", Icons.Rounded.SdStorage, UNativeCyan),
+    GRAPHICS("Graphics & Drivers", Icons.Rounded.Memory, UNativeAccentGreen),
+    CONTROLS("Controls & Input", Icons.Rounded.SportsEsports, UNativeViolet),
+    APPEARANCE("Appearance & Setup", Icons.Rounded.Palette, UNativeCyanGlow)
+}
 
 @Composable
 fun SettingsScreen(
@@ -36,308 +84,660 @@ fun SettingsScreen(
     storageVolumes: List<StorageVolumeOption>,
     gameFolderUris: List<String>,
     cacheSizeBytes: Long,
+    controllerConnected: Boolean = false,
+    controllerName: String? = null,
     onSettingsChanged: (UNativeSettings) -> Unit,
     onInstallDriverZipClick: () -> Unit,
     onDeleteDriverClick: (InstalledGpuDriver) -> Unit,
     onAddGameFolderClick: () -> Unit,
     onRemoveGameFolderClick: (String) -> Unit,
-    onClearCacheClick: () -> Unit
+    onClearCacheClick: () -> Unit,
+    onRescanFoldersClick: () -> Unit = {},
+    onRerunSetupClick: () -> Unit = {},
+    onShareLogsClick: () -> Unit = {}
+) {
+    val palette = LocalUNativeColors.current
+    val config = LocalConfiguration.current
+    val isWide = config.screenWidthDp >= 680
+    var activeCategory by remember { mutableStateOf(SettingsCategory.STORAGE) }
+
+    if (isWide) {
+        // Landscape Handheld / Tablet Wii U-style 2-pane Settings layout
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // Left Frosted Category Rail
+            ConsoleGlassCard(
+                modifier = Modifier
+                    .width(216.dp)
+                    .fillMaxHeight(),
+                cornerRadius = 22.dp,
+                contentPadding = PaddingValues(12.dp)
+            ) {
+                Text(
+                    text = "System Settings",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                )
+                Spacer(Modifier.height(4.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SettingsCategory.entries.forEach { cat ->
+                        val selected = activeCategory == cat
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .consoleFocusable(
+                                    cornerRadius = 15.dp,
+                                    scaleOnFocus = 1.03f,
+                                    isSelected = selected,
+                                    onClick = { activeCategory = cat }
+                                )
+                                .background(
+                                    if (selected) cat.accent.copy(alpha = if (palette.isDark) 0.22f else 0.14f)
+                                    else Color.Transparent,
+                                    RoundedCornerShape(15.dp)
+                                )
+                                .border(
+                                    width = if (selected) 1.dp else 0.dp,
+                                    color = if (selected) cat.accent.copy(alpha = 0.55f) else Color.Transparent,
+                                    shape = RoundedCornerShape(15.dp)
+                                )
+                                .padding(horizontal = 12.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = cat.icon,
+                                contentDescription = null,
+                                tint = if (selected) cat.accent else palette.textSecondary,
+                                modifier = Modifier.size(19.dp)
+                            )
+                            Text(
+                                text = cat.label,
+                                fontSize = 13.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) palette.textPrimary else palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                HorizontalDivider(color = palette.divider)
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = "U Native v${BuildConfig.VERSION_NAME}",
+                    fontSize = 11.sp,
+                    color = palette.textMuted,
+                    modifier = Modifier.padding(horizontal = 8.dp)
+                )
+            }
+
+            // Right Category Detail Content
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                SettingsCategoryBody(
+                    category = activeCategory,
+                    settings = settings,
+                    installedDrivers = installedDrivers,
+                    storageVolumes = storageVolumes,
+                    gameFolderUris = gameFolderUris,
+                    cacheSizeBytes = cacheSizeBytes,
+                    controllerConnected = controllerConnected,
+                    controllerName = controllerName,
+                    onSettingsChanged = onSettingsChanged,
+                    onInstallDriverZipClick = onInstallDriverZipClick,
+                    onDeleteDriverClick = onDeleteDriverClick,
+                    onAddGameFolderClick = onAddGameFolderClick,
+                    onRemoveGameFolderClick = onRemoveGameFolderClick,
+                    onClearCacheClick = onClearCacheClick,
+                    onRescanFoldersClick = onRescanFoldersClick,
+                    onRerunSetupClick = onRerunSetupClick,
+                    onShareLogsClick = onShareLogsClick
+                )
+                Spacer(Modifier.height(12.dp))
+            }
+        }
+    } else {
+        // Portrait Phone Layout: Horizontal Category Pill Strip + Scrollable Cards
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SettingsCategory.entries.forEach { cat ->
+                    ConsoleSecondaryButton(
+                        text = cat.label,
+                        selected = activeCategory == cat,
+                        onClick = { activeCategory = cat },
+                        leadingIcon = {
+                            Icon(cat.icon, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                SettingsCategoryBody(
+                    category = activeCategory,
+                    settings = settings,
+                    installedDrivers = installedDrivers,
+                    storageVolumes = storageVolumes,
+                    gameFolderUris = gameFolderUris,
+                    cacheSizeBytes = cacheSizeBytes,
+                    controllerConnected = controllerConnected,
+                    controllerName = controllerName,
+                    onSettingsChanged = onSettingsChanged,
+                    onInstallDriverZipClick = onInstallDriverZipClick,
+                    onDeleteDriverClick = onDeleteDriverClick,
+                    onAddGameFolderClick = onAddGameFolderClick,
+                    onRemoveGameFolderClick = onRemoveGameFolderClick,
+                    onClearCacheClick = onClearCacheClick,
+                    onRescanFoldersClick = onRescanFoldersClick,
+                    onRerunSetupClick = onRerunSetupClick,
+                    onShareLogsClick = onShareLogsClick
+                )
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsCategoryBody(
+    category: SettingsCategory,
+    settings: UNativeSettings,
+    installedDrivers: List<InstalledGpuDriver>,
+    storageVolumes: List<StorageVolumeOption>,
+    gameFolderUris: List<String>,
+    cacheSizeBytes: Long,
+    controllerConnected: Boolean,
+    controllerName: String?,
+    onSettingsChanged: (UNativeSettings) -> Unit,
+    onInstallDriverZipClick: () -> Unit,
+    onDeleteDriverClick: (InstalledGpuDriver) -> Unit,
+    onAddGameFolderClick: () -> Unit,
+    onRemoveGameFolderClick: (String) -> Unit,
+    onClearCacheClick: () -> Unit,
+    onRescanFoldersClick: () -> Unit,
+    onRerunSetupClick: () -> Unit,
+    onShareLogsClick: () -> Unit
 ) {
     val palette = LocalUNativeColors.current
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(18.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(20.dp))
-                .background(palette.glassCard)
-                .border(1.dp, palette.glassBorder, RoundedCornerShape(20.dp))
-                .padding(horizontal = 16.dp, vertical = 14.dp)
-        ) {
-            Text(
-                "Storage, Drivers, Controls & Graphics",
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.primary
-            )
-        }
-
-        // 1. Storage & Folders (SD Card <-> Internal Storage switching, Peanuts Native-style)
-        GlassSectionCard("Storage & Directories (Minimize Internal Space)") {
-            Text(
-                "Data, Shader Cache & Saves Location",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = palette.textPrimary
-            )
-            storageVolumes.forEach { vol ->
-                val isSelected = settings.dataStorageVolumeId == vol.id ||
-                    (settings.dataStorageVolumeId.isBlank() && vol.isRemovableSdCard) ||
-                    (settings.dataStorageVolumeId.isBlank() && storageVolumes.size == 1)
+    when (category) {
+        SettingsCategory.STORAGE -> {
+            // Game Folders Card
+            ConsoleGlassCard(cornerRadius = 22.dp, contentPadding = PaddingValues(18.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    RadioButton(
-                        selected = isSelected,
-                        onClick = { onSettingsChanged(settings.copy(dataStorageVolumeId = vol.id)) }
-                    )
-                    Icon(
-                        Icons.Default.SdStorage,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(vol.label, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text("Game Folders (.wua)", fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                         Text(
-                            "${StorageManager.formatBytes(vol.freeBytes)} free • ${vol.rootPath}",
-                            fontSize = 11.sp,
-                            color = palette.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            "Zero-copy folders scanned for your Wii U archives.",
+                            fontSize = 12.sp,
+                            color = palette.textSecondary
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ConsoleSecondaryButton(
+                            text = "Rescan",
+                            onClick = onRescanFoldersClick,
+                            leadingIcon = { Icon(Icons.Rounded.Refresh, null, Modifier.size(15.dp)) }
+                        )
+                        ConsolePrimaryButton(
+                            text = "Select Folder",
+                            onClick = onAddGameFolderClick,
+                            leadingIcon = { Icon(Icons.Rounded.FolderOpen, null, Modifier.size(16.dp)) }
                         )
                     }
                 }
-            }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    "Build & Shader Cache: ${StorageManager.formatBytes(cacheSizeBytes)}",
-                    fontSize = 12.sp,
-                    color = palette.textSecondary
-                )
-                OutlinedButton(onClick = onClearCacheClick, shape = RoundedCornerShape(12.dp)) {
-                    Text("Clear Cache", fontSize = 12.sp)
-                }
-            }
+                Spacer(Modifier.height(12.dp))
 
-            HorizontalDivider(color = palette.glassBorder)
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Wii U (.wua) Game Folders", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-                FilledTonalButton(onClick = onAddGameFolderClick, shape = RoundedCornerShape(12.dp)) {
-                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Add Folder", fontSize = 12.sp)
-                }
-            }
-
-            if (gameFolderUris.isEmpty()) {
-                Text(
-                    "Add a folder on your SD card or internal storage to auto-scan all .wua games with zero copying.",
-                    fontSize = 12.sp,
-                    color = palette.textSecondary
-                )
-            } else {
-                gameFolderUris.forEach { folderUri ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            folderUri.substringAfterLast("%3A").replace("%2F", "/"),
-                            fontSize = 12.sp,
-                            color = palette.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        IconButton(onClick = { onRemoveGameFolderClick(folderUri) }) {
-                            Icon(Icons.Default.Delete, contentDescription = "Remove Folder", modifier = Modifier.size(18.dp))
+                if (gameFolderUris.isEmpty()) {
+                    Text(
+                        "No folders linked yet. Tap \"Select Folder\" to point U Native at your .wua directory on SD card or internal storage.",
+                        fontSize = 12.5.sp,
+                        color = palette.textSecondary
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        gameFolderUris.forEach { uri ->
+                            val clean = uri.substringAfterLast("%3A").replace("%2F", "/").ifBlank { uri }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(palette.glassCardSubtle)
+                                    .border(1.dp, palette.glassBorder, RoundedCornerShape(14.dp))
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Rounded.FolderOpen, null, tint = palette.accentPrimary, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = clean,
+                                    fontSize = 12.5.sp,
+                                    color = palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .consoleFocusable(cornerRadius = 10.dp, onClick = { onRemoveGameFolderClick(uri) })
+                                        .padding(6.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Delete, "Remove Folder", tint = palette.textSecondary, modifier = Modifier.size(18.dp))
+                                }
+                            }
                         }
                     }
                 }
             }
-        }
 
-        // 2. Custom GPU Driver Manager (.zip Mesa Turnip / Adreno via libadrenotools)
-        GlassSectionCard("GPU Driver (Mesa Turnip .zip / Adreno 722 & 650)") {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            // Build & Data Storage Location Card
+            ConsoleGlassCard(cornerRadius = 22.dp, contentPadding = PaddingValues(18.dp)) {
+                Text("Build Output, Shader Cache & Saves", fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                Spacer(Modifier.height(4.dp))
                 Text(
-                    "Supports standard Turnip .zip driver packages via libadrenotools.",
+                    "Choose where compiled AOT builds and caches live to minimize internal storage usage.",
                     fontSize = 12.sp,
-                    color = palette.textSecondary,
-                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                    color = palette.textSecondary
                 )
-                Button(onClick = onInstallDriverZipClick, shape = RoundedCornerShape(12.dp)) {
-                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("Install .zip", fontSize = 12.sp)
-                }
-            }
+                Spacer(Modifier.height(12.dp))
 
-            // System Default Driver option
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                RadioButton(
-                    selected = settings.selectedDriverFolder.isBlank(),
-                    onClick = { onSettingsChanged(settings.copy(selectedDriverFolder = "")) }
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("System Vulkan Driver (Default)", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
-                    Text("Recommended fallback if an experimental Adreno 722 Turnip build fails", fontSize = 11.sp, color = palette.textSecondary)
-                }
-            }
-
-            installedDrivers.forEach { drv ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    RadioButton(
-                        selected = settings.selectedDriverFolder == drv.folderName,
-                        onClick = { onSettingsChanged(settings.copy(selectedDriverFolder = drv.folderName)) }
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(drv.label, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
-                        Text(
-                            listOf(drv.vendor, drv.libraryName, drv.description).filter { it.isNotBlank() }.joinToString(" • "),
-                            fontSize = 11.sp,
-                            color = palette.textSecondary,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    storageVolumes.forEach { vol ->
+                        val isSelected = settings.dataStorageVolumeId == vol.id ||
+                            (settings.dataStorageVolumeId.isBlank() && vol.isRemovableSdCard) ||
+                            (settings.dataStorageVolumeId.isBlank() && storageVolumes.size == 1)
+                        SelectableOptionRow(
+                            title = vol.label,
+                            subtitle = "${StorageManager.formatBytes(vol.freeBytes)} free • ${vol.rootPath}",
+                            selected = isSelected,
+                            onClick = { onSettingsChanged(settings.copy(dataStorageVolumeId = vol.id)) }
                         )
                     }
-                    IconButton(onClick = { onDeleteDriverClick(drv) }) {
-                        Icon(Icons.Default.Delete, contentDescription = "Delete Driver", modifier = Modifier.size(18.dp))
+                }
+
+                Spacer(Modifier.height(12.dp))
+                HorizontalDivider(color = palette.divider)
+                Spacer(Modifier.height(12.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text("Build & Shader Cache", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                        Text("Currently using ${StorageManager.formatBytes(cacheSizeBytes)}", fontSize = 11.5.sp, color = palette.textSecondary)
+                    }
+                    ConsoleSecondaryButton(
+                        text = "Clear Cache",
+                        onClick = onClearCacheClick,
+                        leadingIcon = { Icon(Icons.Rounded.DeleteSweep, null, Modifier.size(16.dp)) }
+                    )
+                }
+            }
+        }
+
+        SettingsCategory.GRAPHICS -> {
+            // Vulkan GX2 Renderer & Display Mode
+            ConsoleGlassCard(cornerRadius = 22.dp, contentPadding = PaddingValues(18.dp)) {
+                Text("Vulkan GX2 Renderer", fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                Spacer(Modifier.height(10.dp))
+
+                ConsoleSliderRow(
+                    label = "Internal Resolution Scale",
+                    valueText = "${"%.2f".format(settings.resolutionScale)}x",
+                    value = settings.resolutionScale,
+                    valueRange = 0.75f..2.5f,
+                    step = 0.25f,
+                    steps = 6,
+                    onValueChange = { onSettingsChanged(settings.copy(resolutionScale = it)) }
+                )
+
+                Spacer(Modifier.height(8.dp))
+                ConsoleToggleRow(
+                    title = "V-Sync Frame Pacing",
+                    subtitle = "Synchronizes Vulkan swapchain to eliminate tearing",
+                    checked = settings.vsyncEnabled,
+                    onCheckedChange = { onSettingsChanged(settings.copy(vsyncEnabled = it)) }
+                )
+                ConsoleToggleRow(
+                    title = "In-Game Performance HUD",
+                    subtitle = "Displays a compact Vulkan status & session timer badge",
+                    checked = settings.showPerfHud,
+                    onCheckedChange = { onSettingsChanged(settings.copy(showPerfHud = it)) }
+                )
+
+                Spacer(Modifier.height(10.dp))
+                HorizontalDivider(color = palette.divider)
+                Spacer(Modifier.height(12.dp))
+
+                Text("Display & Dual-Screen Mode", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                Spacer(Modifier.height(8.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ScreenMode.entries.forEach { mode ->
+                        SelectableOptionRow(
+                            title = mode.label,
+                            subtitle = when (mode) {
+                                ScreenMode.TV_ONLY -> "Primary 16:9 TV output on main display"
+                                ScreenMode.GAMEPAD_ONLY -> "Dedicated DRC GamePad viewport"
+                                ScreenMode.PIP -> "TV display with GamePad overlay inset"
+                                ScreenMode.DUAL_SCREEN -> "Outputs GamePad display to attached secondary screen"
+                            },
+                            selected = settings.screenMode == mode,
+                            onClick = { onSettingsChanged(settings.copy(screenMode = mode)) }
+                        )
                     }
                 }
             }
 
-            SettingToggle(
-                title = "Adreno BCn Texture Patch (libadrenotools)",
-                subtitle = "Enables hardware BC1–BC7 texture decode for Wii U textures on Adreno GPUs",
-                checked = settings.patchBcnTextures,
-                onChecked = { onSettingsChanged(settings.copy(patchBcnTextures = it)) }
-            )
-        }
-
-        // 3. Appearance & Wallpaper
-        GlassSectionCard("Appearance & Wallpaper") {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                AppThemeMode.entries.forEach { tm ->
-                    FilterChip(
-                        selected = settings.themeMode == tm,
-                        onClick = { onSettingsChanged(settings.copy(themeMode = tm)) },
-                        label = { Text(tm.label, fontSize = 12.sp) }
+            // Custom GPU Drivers Card
+            ConsoleGlassCard(cornerRadius = 22.dp, contentPadding = PaddingValues(18.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text("Custom GPU Driver (Mesa Turnip)", fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                        Text(
+                            "Install Turnip .zip driver packages via libadrenotools.",
+                            fontSize = 12.sp,
+                            color = palette.textSecondary
+                        )
+                    }
+                    ConsolePrimaryButton(
+                        text = "Install .zip",
+                        onClick = onInstallDriverZipClick,
+                        leadingIcon = { Icon(Icons.Rounded.Add, null, Modifier.size(16.dp)) }
                     )
                 }
+
+                Spacer(Modifier.height(12.dp))
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SelectableOptionRow(
+                        title = "System Vulkan Driver (Default)",
+                        subtitle = "Built-in device GPU driver — reliable fallback",
+                        selected = settings.selectedDriverFolder.isBlank(),
+                        onClick = { onSettingsChanged(settings.copy(selectedDriverFolder = "")) }
+                    )
+
+                    installedDrivers.forEach { drv ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            SelectableOptionRow(
+                                title = drv.label,
+                                subtitle = listOf(drv.vendor, drv.libraryName, drv.description)
+                                    .filter { it.isNotBlank() }
+                                    .joinToString(" • "),
+                                selected = settings.selectedDriverFolder == drv.folderName,
+                                onClick = { onSettingsChanged(settings.copy(selectedDriverFolder = drv.folderName)) },
+                                modifier = Modifier.weight(1f)
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .consoleFocusable(cornerRadius = 12.dp, onClick = { onDeleteDriverClick(drv) })
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(palette.glassCardSubtle)
+                                    .border(1.dp, palette.glassBorder, RoundedCornerShape(12.dp))
+                                    .padding(10.dp)
+                            ) {
+                                Icon(Icons.Rounded.Delete, "Delete Driver", tint = palette.textSecondary, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                ConsoleToggleRow(
+                    title = "Adreno BCn Texture Patch",
+                    subtitle = "Hardware BC1–BC7 texture decode acceleration on Adreno GPUs",
+                    checked = settings.patchBcnTextures,
+                    onCheckedChange = { onSettingsChanged(settings.copy(patchBcnTextures = it)) }
+                )
             }
         }
 
-        // 4. On-Screen Controls & Hardware Controller
-        GlassSectionCard("On-Screen Controls & Gamepad") {
-            Text("On-Screen Controls Visibility", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-            OverlayVisibilityMode.entries.forEach { om ->
+        SettingsCategory.CONTROLS -> {
+            // Live Controller Status Card
+            ConsoleGlassCard(cornerRadius = 22.dp, contentPadding = PaddingValues(18.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    RadioButton(
-                        selected = settings.overlayMode == om,
-                        onClick = { onSettingsChanged(settings.copy(overlayMode = om)) }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(
+                                    if (controllerConnected) UNativeAccentGreen.copy(alpha = 0.16f)
+                                    else palette.accentPrimary.copy(alpha = 0.14f)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Rounded.SportsEsports,
+                                contentDescription = null,
+                                tint = if (controllerConnected) UNativeAccentGreen else palette.accentPrimary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = if (controllerConnected) (controllerName ?: "Controller Connected") else "No Hardware Controller Detected",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                text = if (controllerConnected) {
+                                    "D-Pad, Sticks, A/B, and L1/R1 navigate all menus automatically"
+                                } else {
+                                    "Connect Bluetooth, USB-C, or built-in handheld controls anytime"
+                                },
+                                fontSize = 11.5.sp,
+                                color = palette.textSecondary
+                            )
+                        }
+                    }
+                    ConsoleStatusPill(
+                        text = if (controllerConnected) "Active" else "Touch",
+                        accentColor = if (controllerConnected) UNativeAccentGreen else palette.accentPrimary
                     )
-                    Text(om.label, fontSize = 13.sp, color = palette.textPrimary)
                 }
             }
 
-            Text("Touch Overlay Opacity: ${(settings.overlayOpacity * 100).toInt()}%", fontSize = 12.sp, color = palette.textSecondary)
-            Slider(
-                value = settings.overlayOpacity,
-                onValueChange = { onSettingsChanged(settings.copy(overlayOpacity = it)) },
-                valueRange = 0.25f..1.0f
-            )
+            // On-Screen Touch & Gamepad Configuration
+            ConsoleGlassCard(cornerRadius = 22.dp, contentPadding = PaddingValues(18.dp)) {
+                Text("On-Screen Touch Overlay", fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                Spacer(Modifier.height(8.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OverlayVisibilityMode.entries.forEach { om ->
+                        SelectableOptionRow(
+                            title = om.label,
+                            subtitle = when (om) {
+                                OverlayVisibilityMode.AUTO_HIDE_ON_CONTROLLER -> "Hides touch buttons whenever a physical controller is active"
+                                OverlayVisibilityMode.ALWAYS_SHOW -> "Keeps touch controls visible even with a gamepad"
+                                OverlayVisibilityMode.ALWAYS_HIDE -> "Clean unobstructed screen at all times"
+                            },
+                            selected = settings.overlayMode == om,
+                            onClick = { onSettingsChanged(settings.copy(overlayMode = om)) }
+                        )
+                    }
+                }
 
-            Text("Touch Overlay Scale: ${(settings.overlayScale * 100).toInt()}%", fontSize = 12.sp, color = palette.textSecondary)
-            Slider(
-                value = settings.overlayScale,
-                onValueChange = { onSettingsChanged(settings.copy(overlayScale = it)) },
-                valueRange = 0.75f..1.35f
-            )
+                Spacer(Modifier.height(12.dp))
 
-            Text("Controller Stick Deadzone: ${(settings.stickDeadzone * 100).toInt()}%", fontSize = 12.sp, color = palette.textSecondary)
-            Slider(
-                value = settings.stickDeadzone,
-                onValueChange = { onSettingsChanged(settings.copy(stickDeadzone = it)) },
-                valueRange = 0.0f..0.35f
-            )
+                ConsoleSliderRow(
+                    label = "Touch Overlay Opacity",
+                    valueText = "${(settings.overlayOpacity * 100).toInt()}%",
+                    value = settings.overlayOpacity,
+                    valueRange = 0.25f..1.0f,
+                    step = 0.05f,
+                    onValueChange = { onSettingsChanged(settings.copy(overlayOpacity = it)) }
+                )
+                ConsoleSliderRow(
+                    label = "Touch Overlay Scale",
+                    valueText = "${(settings.overlayScale * 100).toInt()}%",
+                    value = settings.overlayScale,
+                    valueRange = 0.75f..1.35f,
+                    step = 0.05f,
+                    onValueChange = { onSettingsChanged(settings.copy(overlayScale = it)) }
+                )
+                ConsoleSliderRow(
+                    label = "Analog Stick Deadzone",
+                    valueText = "${(settings.stickDeadzone * 100).toInt()}%",
+                    value = settings.stickDeadzone,
+                    valueRange = 0.0f..0.35f,
+                    step = 0.02f,
+                    onValueChange = { onSettingsChanged(settings.copy(stickDeadzone = it)) }
+                )
 
-            SettingToggle(
-                title = "Nintendo Face Button Layout (A/B & X/Y)",
-                subtitle = "Matches Wii U positions on Xbox/Android controllers",
-                checked = settings.swapNintendoFaceButtons,
-                onChecked = { onSettingsChanged(settings.copy(swapNintendoFaceButtons = it)) }
-            )
-            SettingToggle(
-                title = "Touch Control Haptic Feedback",
-                subtitle = "Subtle vibration when tapping on-screen buttons",
-                checked = settings.hapticFeedback,
-                onChecked = { onSettingsChanged(settings.copy(hapticFeedback = it)) }
-            )
-            SettingToggle(
-                title = "Native Device Gyroscope → GamePad Motion",
-                subtitle = "Forwards phone/handheld gyroscope directly into VPADRead",
-                checked = settings.gyroEnabled,
-                onChecked = { onSettingsChanged(settings.copy(gyroEnabled = it)) }
-            )
+                Spacer(Modifier.height(8.dp))
+                ConsoleToggleRow(
+                    title = "Nintendo Face Button Layout (A/B & X/Y)",
+                    subtitle = "Matches Wii U physical positions on Xbox & Android gamepads",
+                    checked = settings.swapNintendoFaceButtons,
+                    onCheckedChange = { onSettingsChanged(settings.copy(swapNintendoFaceButtons = it)) }
+                )
+                ConsoleToggleRow(
+                    title = "Touch Control Haptic Feedback",
+                    subtitle = "Tactile vibration when tapping on-screen buttons",
+                    checked = settings.hapticFeedback,
+                    onCheckedChange = { onSettingsChanged(settings.copy(hapticFeedback = it)) }
+                )
+                ConsoleToggleRow(
+                    title = "Device Gyroscope Motion",
+                    subtitle = "Forwards phone/handheld IMU directly to GamePad motion",
+                    checked = settings.gyroEnabled,
+                    onCheckedChange = { onSettingsChanged(settings.copy(gyroEnabled = it)) }
+                )
+            }
         }
 
-        // 5. Graphics & Screen Mode
-        GlassSectionCard("Vulkan GX2 Renderer & Display Mode") {
-            Text("Resolution Scale: ${"%.2f".format(settings.resolutionScale)}x", fontSize = 13.sp, color = palette.textPrimary)
-            Slider(
-                value = settings.resolutionScale,
-                onValueChange = { onSettingsChanged(settings.copy(resolutionScale = it)) },
-                valueRange = 0.75f..2.5f,
-                steps = 6
-            )
-            SettingToggle(
-                title = "V-Sync Frame Pacing",
-                subtitle = "Eliminates tearing on Vulkan swapchain",
-                checked = settings.vsyncEnabled,
-                onChecked = { onSettingsChanged(settings.copy(vsyncEnabled = it)) }
-            )
-            SettingToggle(
-                title = "Show In-Game Performance Pill",
-                subtitle = "Displays Vulkan AOT status & resolution scale",
-                checked = settings.showPerfHud,
-                onChecked = { onSettingsChanged(settings.copy(showPerfHud = it)) }
-            )
+        SettingsCategory.APPEARANCE -> {
+            // Theme Preview Card Picker
+            ConsoleGlassCard(cornerRadius = 22.dp, contentPadding = PaddingValues(18.dp)) {
+                Text("Theme & Visual Atmosphere", fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Choose between bright pearlescent glass or sleek midnight horizon.",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary
+                )
+                Spacer(Modifier.height(12.dp))
 
-            HorizontalDivider(color = palette.glassBorder)
-            Text("Screen Mode (Single-Screen & Dual-Screen Ready)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-            ScreenMode.entries.forEach { mode ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    ThemePreviewCard(
+                        mode = AppThemeMode.LIGHT,
+                        title = "Classic Pearl",
+                        subtitle = "Glossy bright console glass",
+                        selected = settings.themeMode == AppThemeMode.LIGHT,
+                        onClick = { onSettingsChanged(settings.copy(themeMode = AppThemeMode.LIGHT)) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    ThemePreviewCard(
+                        mode = AppThemeMode.DARK,
+                        title = "Midnight Horizon",
+                        subtitle = "Deep obsidian cyan glow",
+                        selected = settings.themeMode == AppThemeMode.DARK,
+                        onClick = { onSettingsChanged(settings.copy(themeMode = AppThemeMode.DARK)) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Spacer(Modifier.height(10.dp))
+
+                ConsoleSecondaryButton(
+                    text = "Follow Device System Theme",
+                    selected = settings.themeMode == AppThemeMode.SYSTEM,
+                    onClick = { onSettingsChanged(settings.copy(themeMode = AppThemeMode.SYSTEM)) },
+                    leadingIcon = { Icon(Icons.Rounded.AutoAwesome, null, Modifier.size(15.dp)) }
+                )
+            }
+
+            // Setup Assistant & Diagnostics Card
+            ConsoleGlassCard(cornerRadius = 22.dp, contentPadding = PaddingValues(18.dp)) {
+                Text("Setup Assistant & Diagnostics", fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Re-open the guided onboarding flow anytime or export full runtime diagnostics.",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary
+                )
+                Spacer(Modifier.height(12.dp))
+
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ConsolePrimaryButton(
+                        text = "Run Setup Assistant",
+                        onClick = onRerunSetupClick,
+                        leadingIcon = { Icon(Icons.Rounded.Replay, null, Modifier.size(16.dp)) }
+                    )
+                    ConsoleSecondaryButton(
+                        text = "Share Diagnostics",
+                        onClick = onShareLogsClick,
+                        leadingIcon = { Icon(Icons.Rounded.Share, null, Modifier.size(16.dp)) }
+                    )
+                }
+
+                Spacer(Modifier.height(14.dp))
+                HorizontalDivider(color = palette.divider)
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    RadioButton(
-                        selected = settings.screenMode == mode,
-                        onClick = { onSettingsChanged(settings.copy(screenMode = mode)) }
-                    )
-                    Text(mode.label, fontSize = 13.sp, color = palette.textPrimary)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Rounded.Tune, null, tint = palette.accentPrimary, modifier = Modifier.size(16.dp))
+                        Text("U Native Android", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                    }
+                    ConsoleStatusPill("v${BuildConfig.VERSION_NAME}", palette.accentPrimary)
                 }
             }
         }
@@ -345,42 +745,175 @@ fun SettingsScreen(
 }
 
 @Composable
-private fun GlassSectionCard(
+private fun SelectableOptionRow(
     title: String,
-    content: @Composable ColumnScope.() -> Unit
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val palette = LocalUNativeColors.current
-    Column(
-        modifier = Modifier
+    val shape = RoundedCornerShape(15.dp)
+
+    Row(
+        modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(20.dp))
-            .background(palette.glassCard)
-            .border(1.dp, palette.glassBorder, RoundedCornerShape(20.dp))
-            .padding(18.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .consoleFocusable(
+                cornerRadius = 15.dp,
+                scaleOnFocus = 1.02f,
+                isSelected = selected,
+                onClick = onClick
+            )
+            .background(
+                if (selected) palette.accentPrimary.copy(alpha = if (palette.isDark) 0.18f else 0.11f)
+                else palette.glassCardSubtle,
+                shape
+            )
+            .border(
+                width = if (selected) 1.4.dp else 1.dp,
+                color = if (selected) palette.accentPrimary.copy(alpha = 0.7f) else palette.glassBorder,
+                shape = shape
+            )
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(title, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = palette.textPrimary)
-        content()
+        Box(
+            modifier = Modifier
+                .size(20.dp)
+                .clip(CircleShape)
+                .border(
+                    width = 2.dp,
+                    color = if (selected) palette.accentPrimary else palette.textMuted,
+                    shape = CircleShape
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            if (selected) {
+                Icon(
+                    Icons.Rounded.CheckCircle,
+                    contentDescription = null,
+                    tint = palette.accentPrimary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (subtitle.isNotBlank()) {
+                Text(
+                    text = subtitle,
+                    fontSize = 11.sp,
+                    color = palette.textSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
     }
 }
 
 @Composable
-private fun SettingToggle(
+private fun ConsoleToggleRow(
     title: String,
     subtitle: String,
     checked: Boolean,
-    onChecked: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit
 ) {
     val palette = LocalUNativeColors.current
+    val shape = RoundedCornerShape(15.dp)
+
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp)
+            .consoleFocusable(
+                cornerRadius = 15.dp,
+                scaleOnFocus = 1.02f,
+                onClick = { onCheckedChange(!checked) }
+            )
+            .background(palette.glassCardSubtle, shape)
+            .border(1.dp, palette.glassBorder, shape)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-            Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
             Text(subtitle, fontSize = 11.sp, color = palette.textSecondary)
         }
-        Switch(checked = checked, onCheckedChange = onChecked)
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = palette.accentPrimary
+            )
+        )
+    }
+}
+
+@Composable
+private fun ConsoleSliderRow(
+    label: String,
+    valueText: String,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    step: Float,
+    steps: Int = 0,
+    onValueChange: (Float) -> Unit
+) {
+    val palette = LocalUNativeColors.current
+    val shape = RoundedCornerShape(15.dp)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp)
+            .onPreviewKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyDown) {
+                    when (ev.key) {
+                        Key.DirectionLeft -> {
+                            onValueChange((value - step).coerceIn(valueRange.start, valueRange.endInclusive))
+                            true
+                        }
+                        Key.DirectionRight -> {
+                            onValueChange((value + step).coerceIn(valueRange.start, valueRange.endInclusive))
+                            true
+                        }
+                        else -> false
+                    }
+                } else false
+            }
+            .consoleFocusable(cornerRadius = 15.dp, scaleOnFocus = 1.015f)
+            .background(palette.glassCardSubtle, shape)
+            .border(1.dp, palette.glassBorder, shape)
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+            ConsoleStatusPill(valueText, palette.accentPrimary)
+        }
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            valueRange = valueRange,
+            steps = steps,
+            colors = SliderDefaults.colors(
+                thumbColor = palette.accentPrimary,
+                activeTrackColor = palette.accentPrimary
+            )
+        )
     }
 }

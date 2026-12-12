@@ -2,41 +2,25 @@ package org.unative.app
 
 import android.content.Context
 import android.content.Intent
+import android.hardware.input.InputManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
+import android.view.InputDevice
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import org.json.JSONObject
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Build
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.SportsEsports
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.res.painterResource
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import org.unative.app.gpu.GpuDriverManager
 import org.unative.app.gpu.InstalledGpuDriver
 import org.unative.app.model.AppThemeMode
@@ -48,32 +32,38 @@ import org.unative.app.model.WuaGameEntry
 import org.unative.app.nativebridge.UNativeBridge
 import org.unative.app.storage.StorageManager
 import org.unative.app.storage.StorageVolumeOption
-import org.unative.app.ui.screens.BuildScreen
-import org.unative.app.ui.screens.LibraryScreen
-import org.unative.app.ui.screens.SettingsScreen
-import org.unative.app.ui.theme.LocalUNativeColors
-import org.unative.app.ui.theme.UNativeTheme
+import org.unative.app.ui.UNativeAppShell
+import org.unative.app.ui.state.BuildHistoryEntry
+import org.unative.app.ui.state.BuildHistoryStore
+import org.unative.app.ui.state.PlaytimeStats
+import org.unative.app.ui.state.PlaytimeStore
 import org.unative.app.util.LogShareHelper
 
-class MainActivity : ComponentActivity() {
+class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
 
     private var gamesState = mutableStateOf<List<WuaGameEntry>>(emptyList())
     private var selectedGameState = mutableStateOf<WuaGameEntry?>(null)
     private var currentTabState = mutableIntStateOf(0)
     private var isBuildingState = mutableStateOf(false)
     private var lastBuildResultState = mutableStateOf<BuildResultInfo?>(null)
+    private var buildHistoryState = mutableStateOf<List<BuildHistoryEntry>>(emptyList())
+    private var playtimeState = mutableStateOf<Map<String, PlaytimeStats>>(emptyMap())
     private var diagnosticsState = mutableStateOf("")
     private var statusBannerState = mutableStateOf<String?>(null)
-    private var settingsState = mutableStateOf(UNativeSettings())
+    private var settingsState = mutableStateOf(UNativeSettings(themeMode = AppThemeMode.LIGHT))
     private var driversState = mutableStateOf<List<InstalledGpuDriver>>(emptyList())
     private var volumesState = mutableStateOf<List<StorageVolumeOption>>(emptyList())
     private var gameFoldersState = mutableStateOf<List<String>>(emptyList())
     private var cacheBytesState = mutableLongStateOf(0L)
     private var showBuildLocationDialogState = mutableStateOf(false)
     private var pendingBuildGameState = mutableStateOf<WuaGameEntry?>(null)
+    private var setupCompletedState = mutableStateOf(false)
+    private var controllerConnectedState = mutableStateOf(false)
+    private var controllerNameState = mutableStateOf<String?>(null)
     private var activeCompiledPath: String? = null
 
     private val prefs by lazy { getSharedPreferences("unative_prefs", Context.MODE_PRIVATE) }
+    private var inputManager: InputManager? = null
 
     private val pickWuaLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -95,189 +85,170 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         LogShareHelper.installCrashHandler(applicationContext)
+
         loadSavedSettings()
+        setupCompletedState.value = prefs.getBoolean("setup_completed", false)
+        buildHistoryState.value = BuildHistoryStore.getHistory(this)
+        playtimeState.value = PlaytimeStore.getAll(this)
+
+        inputManager = getSystemService(Context.INPUT_SERVICE) as? InputManager
+        inputManager?.registerInputDeviceListener(this, Handler(Looper.getMainLooper()))
+        refreshControllerPresence()
+
         refreshStorageAndDrivers()
         reloadSavedWuaLibrary()
 
         setContent {
-            val settings by settingsState
-            UNativeTheme(themeMode = settings.themeMode) {
-                val palette = LocalUNativeColors.current
-                val tab by currentTabState
-
-                Box(modifier = Modifier.fillMaxSize()) {
-                    Image(
-                        painter = painterResource(
-                            if (palette.isDark) R.drawable.u_native_bg_dark else R.drawable.u_native_bg_light
-                        ),
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-
-                    Scaffold(
-                        containerColor = Color.Transparent,
-                        bottomBar = {
-                            NavigationBar(containerColor = palette.glassNavBar) {
-                                NavigationBarItem(
-                                    selected = tab == 0,
-                                    onClick = { currentTabState.intValue = 0 },
-                                    icon = { Icon(Icons.Default.SportsEsports, contentDescription = null) },
-                                    label = { Text("Library") }
-                                )
-                                NavigationBarItem(
-                                    selected = tab == 1,
-                                    onClick = { currentTabState.intValue = 1 },
-                                    icon = { Icon(Icons.Default.Build, contentDescription = null) },
-                                    label = { Text("Builder") }
-                                )
-                                NavigationBarItem(
-                                    selected = tab == 2,
-                                    onClick = {
-                                        currentTabState.intValue = 2
-                                        refreshStorageAndDrivers()
-                                    },
-                                    icon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                                    label = { Text("Settings") }
-                                )
-                            }
-                        }
-                    ) { padding ->
-                        Box(modifier = Modifier.padding(padding)) {
-                            when (tab) {
-                                0 -> LibraryScreen(
-                                    games = gamesState.value,
-                                    statusBanner = statusBannerState.value,
-                                    onImportWuaClick = { pickWuaLauncher.launch(arrayOf("*/*")) },
-                                    onShareLogsClick = { shareCurrentLogs() },
-                                    onBuildClick = { game -> requestBuildWithLocationCheck(game) },
-                                    onPlayClick = { game -> launchOrPrepareGame(game) }
-                                )
-                                1 -> BuildScreen(
-                                    selectedGame = selectedGameState.value,
-                                    buildLocationPath = StorageManager.buildsRootDir(
-                                        this@MainActivity,
-                                        settings.dataStorageVolumeId
-                                    ).absolutePath,
-                                    isBuilding = isBuildingState.value,
-                                    lastResult = lastBuildResultState.value,
-                                    diagnosticsText = diagnosticsState.value,
-                                    onChangeBuildLocationClick = { showBuildLocationDialogState.value = true },
-                                    onRunBuild = { requestBuildWithLocationCheck(it) },
-                                    onLaunchGame = { launchOrPrepareGame(it) },
-                                    onRefreshDiagnostics = {
-                                        diagnosticsState.value = LogShareHelper.buildCompleteReport(this@MainActivity)
-                                    },
-                                    onShareLogsClick = { shareCurrentLogs() }
-                                )
-                                2 -> SettingsScreen(
-                                    settings = settings,
-                                    installedDrivers = driversState.value,
-                                    storageVolumes = volumesState.value,
-                                    gameFolderUris = gameFoldersState.value,
-                                    cacheSizeBytes = cacheBytesState.longValue,
-                                    onSettingsChanged = { updated ->
-                                        settingsState.value = updated
-                                        saveSettings(updated)
-                                        refreshStorageAndDrivers()
-                                    },
-                                    onInstallDriverZipClick = {
-                                        pickDriverZipLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
-                                    },
-                                    onDeleteDriverClick = { drv ->
-                                        GpuDriverManager.deleteDriver(this@MainActivity, drv.folderName)
-                                        if (settingsState.value.selectedDriverFolder == drv.folderName) {
-                                            val reset = settingsState.value.copy(selectedDriverFolder = "")
-                                            settingsState.value = reset
-                                            saveSettings(reset)
-                                        }
-                                        refreshStorageAndDrivers()
-                                    },
-                                    onAddGameFolderClick = { pickGameFolderLauncher.launch(null) },
-                                    onRemoveGameFolderClick = { folderUri -> removeGameFolder(folderUri) },
-                                    onClearCacheClick = {
-                                        val freed = StorageManager.clearCaches(this@MainActivity, settingsState.value.dataStorageVolumeId)
-                                        statusBannerState.value = "Cleared ${StorageManager.formatBytes(freed)} of build & shader cache."
-                                        refreshStorageAndDrivers()
-                                    }
-                                )
-                            }
-                        }
+            val settings = settingsState.value
+            UNativeAppShell(
+                settings = settings,
+                setupCompleted = setupCompletedState.value,
+                currentTab = currentTabState.intValue,
+                games = gamesState.value,
+                selectedGame = selectedGameState.value,
+                isBuilding = isBuildingState.value,
+                lastBuildResult = lastBuildResultState.value,
+                buildHistory = buildHistoryState.value,
+                playtimeByTitleId = playtimeState.value,
+                diagnosticsText = diagnosticsState.value,
+                statusBanner = statusBannerState.value,
+                buildLocationPath = StorageManager.buildsRootDir(
+                    this@MainActivity,
+                    settings.dataStorageVolumeId
+                ).absolutePath,
+                installedDrivers = driversState.value,
+                storageVolumes = volumesState.value,
+                gameFolderUris = gameFoldersState.value,
+                cacheSizeBytes = cacheBytesState.longValue,
+                controllerConnected = controllerConnectedState.value,
+                controllerName = controllerNameState.value,
+                showBuildLocationDialog = showBuildLocationDialogState.value,
+                hasPendingBuildGame = pendingBuildGameState.value != null,
+                onSelectTab = { newTab ->
+                    currentTabState.intValue = newTab
+                    if (newTab == 2) refreshStorageAndDrivers()
+                },
+                onSelectGame = { game -> selectedGameState.value = game },
+                onSelectThemeMode = { mode ->
+                    val updated = settingsState.value.copy(themeMode = mode)
+                    settingsState.value = updated
+                    saveSettings(updated)
+                },
+                onCompleteSetup = {
+                    prefs.edit().putBoolean("setup_completed", true).apply()
+                    setupCompletedState.value = true
+                    reloadSavedWuaLibrary()
+                },
+                onRerunSetup = {
+                    setupCompletedState.value = false
+                },
+                onSelectGameFolderClick = { pickGameFolderLauncher.launch(null) },
+                onImportWuaClick = { pickWuaLauncher.launch(arrayOf("*/*")) },
+                onRescanFoldersClick = {
+                    statusBannerState.value = "Rescanning linked game folders..."
+                    reloadSavedWuaLibrary()
+                },
+                onRemoveGameFolderClick = { folderUri -> removeGameFolder(folderUri) },
+                onShareLogsClick = { shareCurrentLogs() },
+                onDismissBanner = { statusBannerState.value = null },
+                onBuildClick = { game -> requestBuildWithLocationCheck(game) },
+                onPlayClick = { game -> launchOrPrepareGame(game) },
+                onOpenBuildTabForGame = { game ->
+                    selectedGameState.value = game
+                    currentTabState.intValue = 1
+                },
+                onChangeBuildLocationClick = {
+                    refreshStorageAndDrivers()
+                    showBuildLocationDialogState.value = true
+                },
+                onRefreshDiagnostics = {
+                    diagnosticsState.value = LogShareHelper.buildCompleteReport(this@MainActivity)
+                },
+                onClearBuildHistory = {
+                    BuildHistoryStore.clearHistory(this@MainActivity)
+                    buildHistoryState.value = emptyList()
+                },
+                onSettingsChanged = { updated ->
+                    settingsState.value = updated
+                    saveSettings(updated)
+                    refreshStorageAndDrivers()
+                },
+                onInstallDriverZipClick = {
+                    pickDriverZipLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+                },
+                onDeleteDriverClick = { drv ->
+                    GpuDriverManager.deleteDriver(this@MainActivity, drv.folderName)
+                    if (settingsState.value.selectedDriverFolder == drv.folderName) {
+                        val reset = settingsState.value.copy(selectedDriverFolder = "")
+                        settingsState.value = reset
+                        saveSettings(reset)
                     }
-
-                    if (showBuildLocationDialogState.value) {
-                        val vols = volumesState.value
-                        AlertDialog(
-                            onDismissRequest = {
-                                showBuildLocationDialogState.value = false
-                                pendingBuildGameState.value = null
-                            },
-                            title = { Text("Choose Build Location", fontWeight = FontWeight.Bold) },
-                            text = {
-                                Column {
-                                    Text(
-                                        "Where should U Native store compiled game builds, shader caches, and saves?",
-                                        fontSize = 13.sp
-                                    )
-                                    Spacer(Modifier.height(10.dp))
-                                    vols.forEach { vol ->
-                                        val selected = settings.dataStorageVolumeId == vol.id ||
-                                            (settings.dataStorageVolumeId.isBlank() && vol.isRemovableSdCard) ||
-                                            (settings.dataStorageVolumeId.isBlank() && vols.size == 1)
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            RadioButton(
-                                                selected = selected,
-                                                onClick = {
-                                                    val upd = settingsState.value.copy(dataStorageVolumeId = vol.id)
-                                                    settingsState.value = upd
-                                                    saveSettings(upd)
-                                                    prefs.edit().putBoolean("build_location_confirmed", true).apply()
-                                                    refreshStorageAndDrivers()
-                                                }
-                                            )
-                                            Spacer(Modifier.width(6.dp))
-                                            Column {
-                                                Text(vol.label, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                                                Text(
-                                                    "${StorageManager.formatBytes(vol.freeBytes)} free",
-                                                    fontSize = 11.sp
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            },
-                            confirmButton = {
-                                Button(onClick = {
-                                    prefs.edit().putBoolean("build_location_confirmed", true).apply()
-                                    showBuildLocationDialogState.value = false
-                                    pendingBuildGameState.value?.let { pending ->
-                                        pendingBuildGameState.value = null
-                                        selectedGameState.value = pending
-                                        currentTabState.intValue = 1
-                                        triggerBuild(pending)
-                                    }
-                                }) {
-                                    Text(if (pendingBuildGameState.value != null) "Save & Build" else "Save Location")
-                                }
-                            },
-                            dismissButton = {
-                                TextButton(onClick = {
-                                    showBuildLocationDialogState.value = false
-                                    pendingBuildGameState.value = null
-                                }) {
-                                    Text("Cancel")
-                                }
-                            }
-                        )
+                    refreshStorageAndDrivers()
+                },
+                onClearCacheClick = {
+                    val freed = StorageManager.clearCaches(this@MainActivity, settingsState.value.dataStorageVolumeId)
+                    statusBannerState.value = "Cleared ${StorageManager.formatBytes(freed)} of build & shader cache."
+                    refreshStorageAndDrivers()
+                },
+                onSelectStorageVolumeInDialog = { volId ->
+                    val upd = settingsState.value.copy(dataStorageVolumeId = volId)
+                    settingsState.value = upd
+                    saveSettings(upd)
+                    prefs.edit().putBoolean("build_location_confirmed", true).apply()
+                    refreshStorageAndDrivers()
+                },
+                onConfirmBuildLocationDialog = {
+                    prefs.edit().putBoolean("build_location_confirmed", true).apply()
+                    showBuildLocationDialogState.value = false
+                    pendingBuildGameState.value?.let { pending ->
+                        pendingBuildGameState.value = null
+                        selectedGameState.value = pending
+                        currentTabState.intValue = 1
+                        triggerBuild(pending)
                     }
+                },
+                onDismissBuildLocationDialog = {
+                    showBuildLocationDialogState.value = false
+                    pendingBuildGameState.value = null
                 }
+            )
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Refresh recorded playtime immediately when returning from GameActivity
+        playtimeState.value = PlaytimeStore.getAll(this)
+        refreshControllerPresence()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        inputManager?.unregisterInputDeviceListener(this)
+    }
+
+    override fun onInputDeviceAdded(deviceId: Int) = refreshControllerPresence()
+    override fun onInputDeviceRemoved(deviceId: Int) = refreshControllerPresence()
+    override fun onInputDeviceChanged(deviceId: Int) = refreshControllerPresence()
+
+    private fun refreshControllerPresence() {
+        val mgr = inputManager ?: return
+        var foundName: String? = null
+        for (id in mgr.inputDeviceIds) {
+            val dev = mgr.getInputDevice(id) ?: continue
+            if (dev.isVirtual) continue
+            val src = dev.sources
+            val isPad = (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+                (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+            if (isPad) {
+                foundName = dev.name
+                break
             }
         }
+        controllerConnectedState.value = foundName != null
+        controllerNameState.value = foundName
     }
 
     private fun refreshStorageAndDrivers() {
@@ -302,7 +273,10 @@ class MainActivity : ComponentActivity() {
     private fun reloadSavedWuaLibrary() {
         val savedFiles = prefs.getStringSet("wua_uris", emptySet())?.toList() ?: emptyList()
         val savedFolders = prefs.getStringSet("game_folder_uris", emptySet())?.toList() ?: emptyList()
-        if (savedFiles.isEmpty() && savedFolders.isEmpty()) return
+        if (savedFiles.isEmpty() && savedFolders.isEmpty()) {
+            gamesState.value = emptyList()
+            return
+        }
 
         lifecycleScope.launch(Dispatchers.IO) {
             val entries = linkedMapOf<String, WuaGameEntry>()
@@ -328,8 +302,21 @@ class MainActivity : ComponentActivity() {
             }
             withContext(Dispatchers.Main) {
                 val volId = settingsState.value.dataStorageVolumeId
-                gamesState.value = entries.values.map { g ->
+                val loaded = entries.values.map { g ->
                     g.copy(isBuilt = StorageManager.isGameBuilt(this@MainActivity, volId, g.titleId))
+                }
+                gamesState.value = loaded
+                if (selectedGameState.value == null && loaded.isNotEmpty()) {
+                    selectedGameState.value = loaded.first()
+                }
+                if (statusBannerState.value?.startsWith("Scanning") == true ||
+                    statusBannerState.value?.startsWith("Rescanning") == true
+                ) {
+                    statusBannerState.value = if (loaded.isEmpty()) {
+                        "No .wua archives found in the selected folder(s)."
+                    } else {
+                        "Library synced: ${loaded.size} .wua game${if (loaded.size == 1) "" else "s"} ready."
+                    }
                 }
             }
         }
@@ -392,10 +379,14 @@ class MainActivity : ComponentActivity() {
             withContext(Dispatchers.Main) {
                 diagnosticsState.value = diag
                 if (inspected != null) {
-                    val merged = (gamesState.value.filterNot { it.filePath == inspected.filePath }) + inspected
+                    val volId = settingsState.value.dataStorageVolumeId
+                    val entry = inspected.copy(
+                        isBuilt = StorageManager.isGameBuilt(this@MainActivity, volId, inspected.titleId)
+                    )
+                    val merged = (gamesState.value.filterNot { it.filePath == entry.filePath }) + entry
                     gamesState.value = merged
-                    selectedGameState.value = inspected
-                    statusBannerState.value = "Loaded ${inspected.titleName} (${inspected.titleId}) — ready to build!"
+                    selectedGameState.value = entry
+                    statusBannerState.value = "Loaded ${entry.titleName} (${entry.titleId}) — ready to build!"
                     val stored = prefs.getStringSet("wua_uris", emptySet())?.toMutableSet() ?: mutableSetOf()
                     stored.add(uri.toString())
                     prefs.edit().putStringSet("wua_uris", stored).apply()
@@ -474,14 +465,25 @@ class MainActivity : ComponentActivity() {
                     diag
                 ).absolutePath
             }
+            val updatedHistory = BuildHistoryStore.recordBuild(
+                context = this@MainActivity,
+                result = result,
+                fallbackTitleName = game.titleName,
+                fallbackTitleId = game.titleId,
+                outputPath = savedPackDir ?: ""
+            )
             withContext(Dispatchers.Main) {
                 isBuildingState.value = false
                 lastBuildResultState.value = result
+                buildHistoryState.value = updatedHistory
                 diagnosticsState.value = diag
                 if (result.success) {
                     activeCompiledPath = game.filePath
                     statusBannerState.value = "Built ${game.titleName} to ${savedPackDir ?: "build folder"}"
                     gamesState.value = gamesState.value.map {
+                        if (it.filePath == game.filePath) it.copy(isBuilt = true) else it
+                    }
+                    selectedGameState.value = selectedGameState.value?.let {
                         if (it.filePath == game.filePath) it.copy(isBuilt = true) else it
                     }
                     refreshStorageAndDrivers()
@@ -496,12 +498,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun loadSavedSettings() {
-        val themeId = prefs.getInt("theme_mode", AppThemeMode.DARK.id)
+        // Default new installations to Classic Pearl (Light) — users pick their preference in Setup!
+        val themeId = prefs.getInt("theme_mode", AppThemeMode.LIGHT.id)
         val screenVal = prefs.getInt("screen_mode", ScreenMode.TV_ONLY.nativeValue)
         val overlayId = prefs.getInt("overlay_mode", OverlayVisibilityMode.AUTO_HIDE_ON_CONTROLLER.id)
 
         settingsState.value = UNativeSettings(
-            themeMode = AppThemeMode.entries.firstOrNull { it.id == themeId } ?: AppThemeMode.DARK,
+            themeMode = AppThemeMode.entries.firstOrNull { it.id == themeId } ?: AppThemeMode.LIGHT,
             resolutionScale = prefs.getFloat("res_scale", 1.0f),
             vsyncEnabled = prefs.getBoolean("vsync", true),
             screenMode = ScreenMode.entries.firstOrNull { it.nativeValue == screenVal } ?: ScreenMode.TV_ONLY,
@@ -548,6 +551,7 @@ class MainActivity : ComponentActivity() {
             putExtra("wua_path", game.filePath)
             putExtra("title_name", game.titleName)
             putExtra("title_id", game.titleId)
+            putExtra("theme_mode", s.themeMode.id)
             putExtra("res_scale", s.resolutionScale)
             putExtra("vsync", s.vsyncEnabled)
             putExtra("screen_mode", s.screenMode.nativeValue)
