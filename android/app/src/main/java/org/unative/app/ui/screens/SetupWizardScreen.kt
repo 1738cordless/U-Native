@@ -3,8 +3,6 @@ package org.unative.app.ui.screens
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -15,23 +13,21 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.ArrowForward
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.SdStorage
-import androidx.compose.material.icons.rounded.SportsEsports
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -43,26 +39,21 @@ import org.unative.app.R
 import org.unative.app.model.AppThemeMode
 import org.unative.app.storage.StorageManager
 import org.unative.app.storage.StorageVolumeOption
-import org.unative.app.ui.components.ConsoleGlassCard
 import org.unative.app.ui.components.ConsolePrimaryButton
 import org.unative.app.ui.components.ConsoleSecondaryButton
 import org.unative.app.ui.components.ConsoleStatusPill
-import org.unative.app.ui.components.ControllerHintStrip
 import org.unative.app.ui.components.ThemePreviewCard
 import org.unative.app.ui.components.consoleFocusable
 import org.unative.app.ui.theme.LocalUNativeColors
 import org.unative.app.ui.theme.UNativeAccentGreen
-import org.unative.app.ui.theme.UNativeAzure
-import org.unative.app.ui.theme.UNativeCyanGlow
 
 /**
- * Extensible step registry for the U Native first-launch Setup Assistant.
- * Future startup options (e.g. Controller Mapping, GPU Drivers, Dual-Screen) can be appended here cleanly.
+ * Extensible first-launch setup steps. Additional startup options can be added here cleanly.
  */
 enum class SetupStep(val title: String) {
     WELCOME("Welcome"),
     THEME("Appearance"),
-    GAME_FOLDER("Game Files")
+    GAME_FOLDER("Game Folder")
 }
 
 @Composable
@@ -84,189 +75,158 @@ fun SetupWizardScreen(
     var stepIndex by remember { mutableIntStateOf(0) }
     val currentStep = steps[stepIndex]
 
-    Box(
+    Column(
         modifier = Modifier
             .fillMaxSize()
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 16.dp)
+            .displayCutoutPadding()
+            .onPreviewKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyDown && ev.key == Key.ButtonB && stepIndex > 0) {
+                    stepIndex -= 1
+                    true
+                } else {
+                    false
+                }
+            }
     ) {
-        Column(
+        // 1. Fixed Minimal Header (always visible, compact)
+        Row(
             modifier = Modifier
-                .fillMaxSize()
-                .widthIn(max = 680.dp)
-                .align(Alignment.Center),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp, vertical = 14.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            // Compact Step Indicator Pills
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(bottom = 14.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                steps.forEachIndexed { idx, step ->
-                    val active = idx == stepIndex
-                    val completed = idx < stepIndex
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(
-                                when {
-                                    active -> palette.accentPrimary.copy(alpha = if (palette.isDark) 0.25f else 0.16f)
-                                    completed -> UNativeAccentGreen.copy(alpha = 0.15f)
-                                    else -> palette.pillBackground.copy(alpha = 0.65f)
-                                }
-                            )
-                            .border(
-                                width = 1.dp,
-                                color = when {
-                                    active -> palette.accentPrimary.copy(alpha = 0.7f)
-                                    completed -> UNativeAccentGreen.copy(alpha = 0.45f)
-                                    else -> palette.glassBorder
-                                },
-                                shape = RoundedCornerShape(999.dp)
-                            )
-                            .padding(horizontal = 11.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    when {
-                                        active -> palette.accentPrimary
-                                        completed -> UNativeAccentGreen
-                                        else -> palette.textMuted.copy(alpha = 0.5f)
-                                    }
-                                )
-                        )
-                        Text(
-                            text = step.title,
-                            fontSize = 11.5.sp,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                            color = if (active) palette.textPrimary else palette.textSecondary
-                        )
-                    }
-                }
-            }
-
-            // Main Frosted Ceramic Setup Panel
-            ConsoleGlassCard(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f, fill = false),
-                cornerRadius = 26.dp,
-                elevated = true,
-                contentPadding = PaddingValues(24.dp)
-            ) {
-                AnimatedContent(
-                    targetState = currentStep,
-                    transitionSpec = {
-                        if (targetState.ordinal >= initialState.ordinal) {
-                            (slideInHorizontally { it / 5 } + fadeIn()) togetherWith
-                                (slideOutHorizontally { -it / 5 } + fadeOut())
-                        } else {
-                            (slideInHorizontally { -it / 5 } + fadeIn()) togetherWith
-                                (slideOutHorizontally { it / 5 } + fadeOut())
-                        }
-                    },
-                    label = "setupStepTransition"
-                ) { step ->
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .verticalScroll(rememberScrollState()),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        when (step) {
-                            SetupStep.WELCOME -> WelcomeStepContent()
-                            SetupStep.THEME -> ThemeStepContent(
-                                currentThemeMode = currentThemeMode,
-                                onSelectTheme = onSelectTheme
-                            )
-                            SetupStep.GAME_FOLDER -> GameFolderStepContent(
-                                gameFolderUris = gameFolderUris,
-                                discoveredGameCount = discoveredGameCount,
-                                storageVolumes = storageVolumes,
-                                selectedStorageVolumeId = selectedStorageVolumeId,
-                                onSelectGameFolder = onSelectGameFolder,
-                                onRemoveGameFolder = onRemoveGameFolder,
-                                onSelectStorageVolume = onSelectStorageVolume
-                            )
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(20.dp))
-
-                // Footer Navigation Bar
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (stepIndex > 0) {
-                        ConsoleSecondaryButton(
-                            text = "Back",
-                            onClick = { stepIndex -= 1 },
-                            leadingIcon = {
-                                Icon(
-                                    Icons.AutoMirrored.Rounded.ArrowBack,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        )
-                    } else {
-                        ConsoleSecondaryButton(
-                            text = "Skip Setup",
-                            onClick = onCompleteSetup
-                        )
-                    }
-
-                    if (stepIndex < steps.lastIndex) {
-                        ConsolePrimaryButton(
-                            text = if (stepIndex == 0) "Get Started" else "Continue",
-                            onClick = { stepIndex += 1 },
-                            leadingIcon = {
-                                Icon(
-                                    Icons.AutoMirrored.Rounded.ArrowForward,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        )
-                    } else {
-                        ConsolePrimaryButton(
-                            text = if (gameFolderUris.isNotEmpty()) "Launch Library" else "Finish Setup",
-                            accentStart = UNativeAccentGreen,
-                            accentEnd = Color(0xFF0E9F6E),
-                            onClick = onCompleteSetup,
-                            leadingIcon = {
-                                Icon(
-                                    Icons.Rounded.CheckCircle,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(17.dp)
-                                )
-                            }
-                        )
-                    }
-                }
-            }
-
-            if (controllerConnected) {
-                Spacer(Modifier.height(12.dp))
-                ControllerHintStrip(
-                    hints = listOf(
-                        "D-Pad" to "Navigate",
-                        "A" to "Select",
-                        "B" to "Back"
-                    )
+                Image(
+                    painter = painterResource(R.drawable.ic_launcher_art),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(26.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                )
+                Text(
+                    text = "U Native",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
                 )
             }
+
+            // Clean step dots + label
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = currentStep.title,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.textSecondary
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    steps.forEachIndexed { idx, _ ->
+                        Box(
+                            modifier = Modifier
+                                .height(6.dp)
+                                .width(if (idx == stepIndex) 18.dp else 6.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (idx <= stepIndex) palette.accentPrimary
+                                    else palette.glassBorder
+                                )
+                        )
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(color = palette.divider)
+
+        // 2. Flexible Scrollable Center Stage (weight(1f) guarantees footer NEVER clips or disappears!)
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            AnimatedContent(
+                targetState = currentStep,
+                transitionSpec = { fadeIn() togetherWith fadeOut() },
+                label = "setupStepFade"
+            ) { step ->
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 560.dp)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(vertical = 16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    when (step) {
+                        SetupStep.WELCOME -> WelcomeStepContent()
+                        SetupStep.THEME -> ThemeStepContent(
+                            currentThemeMode = currentThemeMode,
+                            onSelectTheme = onSelectTheme
+                        )
+                        SetupStep.GAME_FOLDER -> GameFolderStepContent(
+                            gameFolderUris = gameFolderUris,
+                            discoveredGameCount = discoveredGameCount,
+                            storageVolumes = storageVolumes,
+                            selectedStorageVolumeId = selectedStorageVolumeId,
+                            onSelectGameFolder = onSelectGameFolder,
+                            onRemoveGameFolder = onRemoveGameFolder,
+                            onSelectStorageVolume = onSelectStorageVolume
+                        )
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(color = palette.divider)
+
+        // 3. Pinned Bottom Navigation Footer — Equal-sized, clearly labeled buttons!
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(palette.glassNavBar)
+                .padding(horizontal = 24.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ConsoleSecondaryButton(
+                text = if (stepIndex == 0) "Skip" else "Back",
+                onClick = {
+                    if (stepIndex == 0) onCompleteSetup() else stepIndex -= 1
+                },
+                modifier = Modifier
+                    .width(136.dp)
+                    .height(44.dp)
+            )
+
+            if (controllerConnected) {
+                Text(
+                    text = "D-Pad to select  •  A Confirm  •  B Back",
+                    fontSize = 11.sp,
+                    color = palette.textMuted
+                )
+            }
+
+            ConsolePrimaryButton(
+                text = if (stepIndex < steps.lastIndex) "Next" else "Finish",
+                accentStart = if (stepIndex == steps.lastIndex) UNativeAccentGreen else palette.accentPrimary,
+                accentEnd = if (stepIndex == steps.lastIndex) UNativeAccentGreen else palette.accentPrimary,
+                onClick = {
+                    if (stepIndex < steps.lastIndex) stepIndex += 1 else onCompleteSetup()
+                },
+                modifier = Modifier
+                    .width(136.dp)
+                    .height(44.dp)
+            )
         }
     }
 }
@@ -280,56 +240,32 @@ private fun WelcomeStepContent() {
         verticalArrangement = Arrangement.spacedBy(12.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
-        // Redesigned Glossy Ceramic App Icon Preview
-        Box(
-            modifier = Modifier
-                .size(74.dp)
-                .shadow(12.dp, RoundedCornerShape(22.dp), spotColor = UNativeCyanGlow.copy(alpha = 0.35f))
-                .clip(RoundedCornerShape(22.dp))
-                .border(1.5.dp, palette.glassHighlightTop, RoundedCornerShape(22.dp))
-        ) {
-            Image(
-                painter = painterResource(R.drawable.ic_launcher_art),
-                contentDescription = "U Native Icon",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
-        }
-
         Image(
-            painter = painterResource(R.drawable.u_native_logo),
+            painter = painterResource(R.drawable.ic_launcher_art),
             contentDescription = "U Native",
-            contentScale = ContentScale.Fit,
-            modifier = Modifier.height(28.dp)
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .size(64.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .border(1.dp, palette.glassBorder, RoundedCornerShape(16.dp))
         )
 
         Text(
-            text = "Native Ahead-of-Time Wii U Runtime",
-            fontSize = 16.sp,
+            text = "Welcome to U Native",
+            fontSize = 22.sp,
             fontWeight = FontWeight.Bold,
             color = palette.textPrimary,
             textAlign = TextAlign.Center
         )
 
         Text(
-            text = "Stream your legally dumped .wua game folders directly with zero file copying, zero console keys, and full hardware controller support.",
-            fontSize = 13.sp,
+            text = "Choose your theme and point U Native to your .wua game folder. Your files stay in place with no copying required.",
+            fontSize = 13.5.sp,
             color = palette.textSecondary,
             textAlign = TextAlign.Center,
-            lineHeight = 19.sp,
-            modifier = Modifier.widthIn(max = 460.dp)
+            lineHeight = 20.sp,
+            modifier = Modifier.widthIn(max = 420.dp)
         )
-
-        Spacer(Modifier.height(4.dp))
-
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            ConsoleStatusPill("Zero-Copy .wua", palette.accentPrimary)
-            ConsoleStatusPill("Native ARM64 AOT", UNativeAccentGreen)
-            ConsoleStatusPill("Controller Ready", UNativeAzure)
-        }
     }
 }
 
@@ -345,49 +281,29 @@ private fun ThemeStepContent(
         verticalArrangement = Arrangement.spacedBy(14.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Icon(
-                Icons.Rounded.Palette,
-                contentDescription = null,
-                tint = palette.accentPrimary,
-                modifier = Modifier.size(22.dp)
-            )
-            Text(
-                text = "Choose Your Look",
-                fontSize = 19.sp,
-                fontWeight = FontWeight.Bold,
-                color = palette.textPrimary
-            )
-        }
-
         Text(
-            text = "Pick the atmosphere that feels best on your screen. You can change this anytime in Settings.",
-            fontSize = 12.5.sp,
-            color = palette.textSecondary,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.widthIn(max = 440.dp)
+            text = "Choose Appearance",
+            fontSize = 19.sp,
+            fontWeight = FontWeight.Bold,
+            color = palette.textPrimary
         )
 
-        // Clean, compact side-by-side miniature previews of Light & Dark
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             ThemePreviewCard(
                 mode = AppThemeMode.LIGHT,
-                title = "Classic Pearl",
-                subtitle = "Bright glossy console glass",
+                title = "Light",
+                subtitle = "Classic Pearl",
                 selected = currentThemeMode == AppThemeMode.LIGHT,
                 onClick = { onSelectTheme(AppThemeMode.LIGHT) },
                 modifier = Modifier.weight(1f)
             )
             ThemePreviewCard(
                 mode = AppThemeMode.DARK,
-                title = "Midnight Horizon",
-                subtitle = "Sleek deep obsidian glow",
+                title = "Dark",
+                subtitle = "Midnight Slate",
                 selected = currentThemeMode == AppThemeMode.DARK,
                 onClick = { onSelectTheme(AppThemeMode.DARK) },
                 modifier = Modifier.weight(1f)
@@ -395,16 +311,9 @@ private fun ThemeStepContent(
         }
 
         ConsoleSecondaryButton(
-            text = "Follow Device System Theme",
+            text = "Match System Theme",
             selected = currentThemeMode == AppThemeMode.SYSTEM,
-            onClick = { onSelectTheme(AppThemeMode.SYSTEM) },
-            leadingIcon = {
-                Icon(
-                    Icons.Rounded.AutoAwesome,
-                    contentDescription = null,
-                    modifier = Modifier.size(15.dp)
-                )
-            }
+            onClick = { onSelectTheme(AppThemeMode.SYSTEM) }
         )
     }
 }
@@ -426,37 +335,26 @@ private fun GameFolderStepContent(
         verticalArrangement = Arrangement.spacedBy(12.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Icon(
-                Icons.Rounded.FolderOpen,
-                contentDescription = null,
-                tint = palette.accentPrimary,
-                modifier = Modifier.size(22.dp)
-            )
-            Text(
-                text = "Where Are Your Game Files?",
-                fontSize = 19.sp,
-                fontWeight = FontWeight.Bold,
-                color = palette.textPrimary
-            )
-        }
+        Text(
+            text = "Where Are Your Game Files?",
+            fontSize = 19.sp,
+            fontWeight = FontWeight.Bold,
+            color = palette.textPrimary,
+            textAlign = TextAlign.Center
+        )
 
         Text(
-            text = "Point U Native to the folder containing your .wua archives on internal storage or microSD. Your files stay right where they are.",
-            fontSize = 12.5.sp,
+            text = "Select the folder containing your .wua files on internal storage or microSD.",
+            fontSize = 13.sp,
             color = palette.textSecondary,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.widthIn(max = 460.dp)
+            textAlign = TextAlign.Center
         )
 
         ConsolePrimaryButton(
             text = if (gameFolderUris.isEmpty()) "Select Game Folder" else "Add Another Folder",
             onClick = onSelectGameFolder,
             leadingIcon = {
-                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
             }
         )
 
@@ -464,9 +362,9 @@ private fun GameFolderStepContent(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(palette.glassCardSubtle)
-                    .border(1.dp, palette.glassBorder, RoundedCornerShape(16.dp))
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(palette.glassCard)
+                    .border(1.dp, palette.glassBorder, RoundedCornerShape(14.dp))
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -476,13 +374,13 @@ private fun GameFolderStepContent(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Linked Folders (${gameFolderUris.size})",
+                        text = "Selected Folders",
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.SemiBold,
                         color = palette.textPrimary
                     )
                     ConsoleStatusPill(
-                        text = if (discoveredGameCount == 1) "1 game found" else "$discoveredGameCount games found",
+                        text = if (discoveredGameCount == 1) "1 game" else "$discoveredGameCount games",
                         accentColor = UNativeAccentGreen
                     )
                 }
@@ -492,14 +390,14 @@ private fun GameFolderStepContent(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(palette.pillBackground)
-                            .border(1.dp, palette.glassBorder, RoundedCornerShape(12.dp))
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.glassCardSubtle)
+                            .border(1.dp, palette.glassBorder, RoundedCornerShape(10.dp))
                             .padding(horizontal = 10.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
-                            Icons.Rounded.SportsEsports,
+                            Icons.Rounded.FolderOpen,
                             contentDescription = null,
                             tint = palette.accentPrimary,
                             modifier = Modifier.size(16.dp)
@@ -515,7 +413,7 @@ private fun GameFolderStepContent(
                         )
                         Box(
                             modifier = Modifier
-                                .consoleFocusable(cornerRadius = 10.dp, onClick = { onRemoveGameFolder(uri) })
+                                .consoleFocusable(cornerRadius = 8.dp, onClick = { onRemoveGameFolder(uri) })
                                 .padding(4.dp)
                         ) {
                             Icon(
@@ -530,31 +428,25 @@ private fun GameFolderStepContent(
             }
         }
 
-        // Compact build storage selector only if multiple storage volumes (e.g. SD card) exist
         if (storageVolumes.size > 1) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(palette.glassCardSubtle)
-                    .border(1.dp, palette.glassBorder, RoundedCornerShape(16.dp))
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(palette.glassCard)
+                    .border(1.dp, palette.glassBorder, RoundedCornerShape(14.dp))
                     .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(
-                        Icons.Rounded.SdStorage,
-                        contentDescription = null,
-                        tint = palette.accentPrimary,
-                        modifier = Modifier.size(15.dp)
-                    )
+                    Icon(Icons.Rounded.SdStorage, null, tint = palette.accentPrimary, modifier = Modifier.size(15.dp))
                     Text(
-                        text = "Compiled Builds & Saves Storage",
+                        text = "Build & Save Storage",
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.SemiBold,
                         color = palette.textPrimary
                     )
                 }

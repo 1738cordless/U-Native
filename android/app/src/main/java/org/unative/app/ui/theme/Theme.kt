@@ -15,25 +15,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import org.unative.app.model.AppThemeMode
 
-// Core U Native Brand Accents — 100% original Horizon Ceramic Glass palette
-val UNativeCyan = Color(0xFF0096D6)
-val UNativeCyanGlow = Color(0xFF28C8FF)
+// Clean, restrained console accent palette (Wii / Wii U inspired, 100% original)
+val UNativeCyan = Color(0xFF0091D5)
+val UNativeCyanGlow = Color(0xFF2CB7F5)
 val UNativeAzure = Color(0xFF0072B5)
-val UNativeAccentGreen = Color(0xFF1EC98B)
-val UNativeAmber = Color(0xFFF5A524)
-val UNativeCoral = Color(0xFFEF5A6F)
-val UNativeViolet = Color(0xFF7B74FF)
+val UNativeAccentGreen = Color(0xFF18A974)
+val UNativeAmber = Color(0xFFD98A16)
+val UNativeCoral = Color(0xFFD94B5C)
+val UNativeViolet = Color(0xFF6366F1)
 
 @Immutable
 data class UNativeExtraColors(
     val isDark: Boolean,
-    // Backdrop layers
     val backdropTop: Color,
     val backdropBottom: Color,
     val backdropDotColor: Color,
-    val backdropOrbColor: Color,
-    val horizonGlow: Color,
-    // Frosted ceramic / glass cards & pills
     val glassCard: Color,
     val glassCardElevated: Color,
     val glassCardSubtle: Color,
@@ -41,17 +37,13 @@ data class UNativeExtraColors(
     val glassHighlightTop: Color,
     val glassNavBar: Color,
     val pillBackground: Color,
-    // Game tiles
     val tileFrame: Color,
     val tileSurface: Color,
-    // Controller focus ring
     val focusRingPrimary: Color,
     val focusRingOuterGlow: Color,
-    // Text
     val textPrimary: Color,
     val textSecondary: Color,
     val textMuted: Color,
-    // Accents
     val accentPrimary: Color,
     val accentSuccess: Color,
     val accentWarning: Color,
@@ -61,110 +53,102 @@ data class UNativeExtraColors(
 
 private val DarkExtra = UNativeExtraColors(
     isDark = true,
-    backdropTop = Color(0xFF0B1220),
-    backdropBottom = Color(0xFF0F1B2E),
-    backdropDotColor = Color(0x16FFFFFF),
-    backdropOrbColor = Color(0x1428C8FF),
-    horizonGlow = Color(0x8828C8FF),
-    glassCard = Color(0xD4121D2F),
-    glassCardElevated = Color(0xE81A2A42),
-    glassCardSubtle = Color(0xA8101A2B),
-    glassBorder = Color(0x4538C8FF),
-    glassHighlightTop = Color(0x2EFFFFFF),
-    glassNavBar = Color(0xE80E1726),
-    pillBackground = Color(0xDE16243A),
-    tileFrame = Color(0xFF22334D),
-    tileSurface = Color(0xFF162236),
-    focusRingPrimary = Color(0xFF35D0FF),
-    focusRingOuterGlow = Color(0x6628C8FF),
-    textPrimary = Color(0xFFF4F8FC),
-    textSecondary = Color(0xFFA7BBD4),
-    textMuted = Color(0xFF6F84A0),
-    accentPrimary = Color(0xFF28C8FF),
-    accentSuccess = Color(0xFF22D392),
-    accentWarning = Color(0xFFF7B23B),
-    accentDanger = Color(0xFFFF6B7D),
-    divider = Color(0x24FFFFFF)
+    backdropTop = Color(0xFF11151C),
+    backdropBottom = Color(0xFF151B24),
+    backdropDotColor = Color(0x12FFFFFF),
+    glassCard = Color(0xFF1A202B),
+    glassCardElevated = Color(0xFF212938),
+    glassCardSubtle = Color(0xFF151A23),
+    glassBorder = Color(0xFF2B3547),
+    glassHighlightTop = Color(0xFF344156),
+    glassNavBar = Color(0xF0181E29),
+    pillBackground = Color(0xFF1D2431),
+    tileFrame = Color(0xFF252F40),
+    tileSurface = Color(0xFF171D28),
+    focusRingPrimary = Color(0xFF2CB7F5),
+    focusRingOuterGlow = Color(0x402CB7F5),
+    textPrimary = Color(0xFFF1F5F9),
+    textSecondary = Color(0xFF94A3B8),
+    textMuted = Color(0xFF64748B),
+    accentPrimary = Color(0xFF2CB7F5),
+    accentSuccess = Color(0xFF22C58B),
+    accentWarning = Color(0xFFF5A524),
+    accentDanger = Color(0xFFEF5A6F),
+    divider = Color(0xFF263042)
 )
 
 private val LightExtra = UNativeExtraColors(
     isDark = false,
-    backdropTop = Color(0xFFF5F9FD),
-    backdropBottom = Color(0xFFE5EFF8),
-    backdropDotColor = Color(0x1E7B98B6),
-    backdropOrbColor = Color(0x2600A8E8),
-    horizonGlow = Color(0xAA00A8E8),
-    glassCard = Color(0xEBFFFFFF),
-    glassCardElevated = Color(0xF8FFFFFF),
-    glassCardSubtle = Color(0xC8F1F7FC),
-    glassBorder = Color(0x400084C2),
+    backdropTop = Color(0xFFF2F5F9),
+    backdropBottom = Color(0xFFE9EFF6),
+    backdropDotColor = Color(0x1A647A94),
+    glassCard = Color(0xFFFFFFFF),
+    glassCardElevated = Color(0xFFFFFFFF),
+    glassCardSubtle = Color(0xFFF4F7FB),
+    glassBorder = Color(0xFFD8E1EC),
     glassHighlightTop = Color(0xFFFFFFFF),
-    glassNavBar = Color(0xF2FFFFFF),
-    pillBackground = Color(0xE8FFFFFF),
-    tileFrame = Color(0xFFD8E5F1),
-    tileSurface = Color(0xFFF7FBFF),
-    focusRingPrimary = Color(0xFF00A8E8),
-    focusRingOuterGlow = Color(0x5500A8E8),
-    textPrimary = Color(0xFF142436),
-    textSecondary = Color(0xFF4F667E),
-    textMuted = Color(0xFF7B90A6),
-    accentPrimary = Color(0xFF0096D6),
-    accentSuccess = Color(0xFF16A874),
-    accentWarning = Color(0xFFDD8A14),
-    accentDanger = Color(0xFFD94458),
-    divider = Color(0x1F1A3450)
+    glassNavBar = Color(0xF5FFFFFF),
+    pillBackground = Color(0xFFFFFFFF),
+    tileFrame = Color(0xFFFFFFFF),
+    tileSurface = Color(0xFFF3F6FA),
+    focusRingPrimary = Color(0xFF0095DB),
+    focusRingOuterGlow = Color(0x380095DB),
+    textPrimary = Color(0xFF15202E),
+    textSecondary = Color(0xFF526378),
+    textMuted = Color(0xFF8393A7),
+    accentPrimary = Color(0xFF0091D5),
+    accentSuccess = Color(0xFF159C6A),
+    accentWarning = Color(0xFFD4820E),
+    accentDanger = Color(0xFFD43E52),
+    divider = Color(0xFFE3EAF2)
 )
 
 val LocalUNativeColors = staticCompositionLocalOf { LightExtra }
 
 private val DarkScheme = darkColorScheme(
     primary = UNativeCyanGlow,
-    onPrimary = Color(0xFF031521),
-    primaryContainer = Color(0xFF123650),
-    onPrimaryContainer = Color(0xFFCFF3FF),
+    onPrimary = Color(0xFF04141F),
+    primaryContainer = Color(0xFF173147),
+    onPrimaryContainer = Color(0xFFD4F2FF),
     secondary = UNativeAccentGreen,
-    onSecondary = Color(0xFF031D14),
-    secondaryContainer = Color(0xFF10382B),
-    onSecondaryContainer = Color(0xFFC5F7E3),
-    background = Color(0xFF0B1220),
-    surface = Color(0xFF121D2F),
-    surfaceVariant = Color(0xFF1A2A42),
-    onBackground = Color(0xFFF4F8FC),
-    onSurface = Color(0xFFF4F8FC),
-    onSurfaceVariant = Color(0xFFA7BBD4),
-    error = Color(0xFFFF6B7D),
-    onError = Color(0xFF28060B)
+    onSecondary = Color(0xFF041A12),
+    background = Color(0xFF11151C),
+    surface = Color(0xFF1A202B),
+    surfaceVariant = Color(0xFF212938),
+    onBackground = Color(0xFFF1F5F9),
+    onSurface = Color(0xFFF1F5F9),
+    onSurfaceVariant = Color(0xFF94A3B8),
+    error = Color(0xFFEF5A6F),
+    onError = Color.White
 )
 
 private val LightScheme = lightColorScheme(
     primary = UNativeCyan,
     onPrimary = Color.White,
-    primaryContainer = Color(0xFFD8F3FF),
-    onPrimaryContainer = Color(0xFF00354D),
-    secondary = Color(0xFF16A874),
+    primaryContainer = Color(0xFFDDF3FF),
+    onPrimaryContainer = Color(0xFF00324A),
+    secondary = UNativeAccentGreen,
     onSecondary = Color.White,
-    secondaryContainer = Color(0xFFD2F7E8),
-    onSecondaryContainer = Color(0xFF043B27),
-    background = Color(0xFFF2F7FC),
+    background = Color(0xFFF2F5F9),
     surface = Color(0xFFFFFFFF),
-    surfaceVariant = Color(0xFFE7F0F8),
-    onBackground = Color(0xFF142436),
-    onSurface = Color(0xFF142436),
-    onSurfaceVariant = Color(0xFF4F667E),
-    error = Color(0xFFD94458),
+    surfaceVariant = Color(0xFFF4F7FB),
+    onBackground = Color(0xFF15202E),
+    onSurface = Color(0xFF15202E),
+    onSurfaceVariant = Color(0xFF526378),
+    error = Color(0xFFD43E52),
     onError = Color.White
 )
 
 private val UNativeTypography = Typography(
     headlineMedium = TextStyle(
         fontWeight = FontWeight.Bold,
-        fontSize = 24.sp,
-        lineHeight = 30.sp,
+        fontSize = 22.sp,
+        lineHeight = 28.sp,
         letterSpacing = (-0.3).sp
     ),
     titleLarge = TextStyle(
-        fontWeight = FontWeight.Bold,
-        fontSize = 19.sp,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 18.sp,
         lineHeight = 24.sp,
         letterSpacing = (-0.2).sp
     ),
@@ -181,8 +165,7 @@ private val UNativeTypography = Typography(
     labelMedium = TextStyle(
         fontWeight = FontWeight.SemiBold,
         fontSize = 12.sp,
-        lineHeight = 16.sp,
-        letterSpacing = 0.2.sp
+        lineHeight = 16.sp
     )
 )
 

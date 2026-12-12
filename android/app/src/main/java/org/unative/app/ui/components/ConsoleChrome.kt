@@ -4,14 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -21,7 +14,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.BatteryFull
 import androidx.compose.material.icons.rounded.BatteryStd
-import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Settings
@@ -37,25 +29,20 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
-import org.unative.app.R
 import org.unative.app.model.AppThemeMode
 import org.unative.app.ui.theme.LocalUNativeColors
 import org.unative.app.ui.theme.UNativeAccentGreen
 import org.unative.app.ui.theme.UNativeAmber
 import org.unative.app.ui.theme.UNativeCyan
-import org.unative.app.ui.theme.UNativeCyanGlow
-import org.unative.app.ui.theme.UNativeViolet
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -83,7 +70,7 @@ fun rememberSystemStatus(): SystemStatusSnapshot {
 private fun readSystemStatus(context: Context): SystemStatusSnapshot {
     val now = Date()
     val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
-    val dateFmt = SimpleDateFormat("dd/MM", Locale.getDefault())
+    val dateFmt = SimpleDateFormat("dd/MM/yyyy", Locale.getDefault())
     var pct = 100
     var charging = false
     try {
@@ -108,16 +95,15 @@ private fun readSystemStatus(context: Context): SystemStatusSnapshot {
     )
 }
 
-enum class MainNavTab(val index: Int, val label: String, val icon: ImageVector, val accent: Color) {
-    LIBRARY(0, "Library", Icons.Rounded.ViewModule, UNativeCyan),
-    BUILDS(1, "Builds", Icons.Rounded.Memory, UNativeAccentGreen),
-    SETTINGS(2, "Settings", Icons.Rounded.Settings, UNativeViolet)
+enum class MainNavTab(val index: Int, val label: String, val icon: ImageVector) {
+    LIBRARY(0, "Library", Icons.Rounded.ViewModule),
+    BUILDS(1, "Builds", Icons.Rounded.Memory),
+    SETTINGS(2, "Settings", Icons.Rounded.Settings)
 }
 
 /**
- * Wii U / modern console-inspired floating status & tab chrome bar.
- * Shows live clock/date, center frosted tab capsule (on wide/landscape screens),
- * and live battery + controller indicator pill.
+ * Clean, minimal console status & navigation header modeled after the user's handheld reference:
+ * Left floating clock/date pill, center segmented tab bar, right battery/controller pill.
  */
 @Composable
 fun ConsoleTopBar(
@@ -139,47 +125,32 @@ fun ConsoleTopBar(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Left: Brand + Live Clock Pill (reference image 2 style!)
-        Row(
+        // Left: Clean Clock & Date Pill
+        Column(
             modifier = Modifier
-                .shadow(6.dp, RoundedCornerShape(20.dp), ambientColor = Color.Black.copy(alpha = 0.12f))
-                .clip(RoundedCornerShape(20.dp))
+                .shadow(4.dp, RoundedCornerShape(16.dp), ambientColor = Color.Black.copy(alpha = 0.08f))
+                .clip(RoundedCornerShape(16.dp))
                 .background(palette.pillBackground)
-                .border(1.dp, palette.glassBorder, RoundedCornerShape(20.dp))
-                .padding(horizontal = 12.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                .border(1.dp, palette.glassBorder, RoundedCornerShape(16.dp))
+                .padding(horizontal = 14.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Image(
-                painter = painterResource(R.drawable.u_native_logo),
-                contentDescription = "U Native",
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.height(20.dp)
+            Text(
+                text = status.timeText,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = palette.textPrimary,
+                lineHeight = 16.sp
             )
-            Box(
-                modifier = Modifier
-                    .width(1.dp)
-                    .height(18.dp)
-                    .background(palette.divider)
+            Text(
+                text = status.dateText,
+                fontSize = 9.5.sp,
+                color = palette.textSecondary,
+                lineHeight = 11.sp
             )
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    text = status.timeText,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = palette.textPrimary,
-                    lineHeight = 14.sp
-                )
-                Text(
-                    text = status.dateText,
-                    fontSize = 9.5.sp,
-                    color = palette.textSecondary,
-                    lineHeight = 11.sp
-                )
-            }
         }
 
-        // Center: Floating Console Tab Capsule (shown in top bar on landscape/tablet)
+        // Center: Clean Segmented Navigation Capsule (landscape / tablet)
         if (showCenterTabs) {
             ConsoleTabCapsule(
                 currentTab = currentTab,
@@ -189,39 +160,28 @@ fun ConsoleTopBar(
             )
         }
 
-        // Right: Controller Indicator + Live Battery Pill
+        // Right: Battery & Controller Status Pill
         Row(
             modifier = Modifier
-                .shadow(6.dp, RoundedCornerShape(20.dp), ambientColor = Color.Black.copy(alpha = 0.12f))
-                .clip(RoundedCornerShape(20.dp))
+                .shadow(4.dp, RoundedCornerShape(16.dp), ambientColor = Color.Black.copy(alpha = 0.08f))
+                .clip(RoundedCornerShape(16.dp))
                 .background(palette.pillBackground)
-                .border(1.dp, palette.glassBorder, RoundedCornerShape(20.dp))
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .border(1.dp, palette.glassBorder, RoundedCornerShape(16.dp))
+                .padding(horizontal = 14.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             if (controllerConnected) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(UNativeAccentGreen)
-                    )
-                    Icon(
-                        imageVector = Icons.Rounded.SportsEsports,
-                        contentDescription = controllerName ?: "Controller Connected",
-                        tint = UNativeAccentGreen,
-                        modifier = Modifier.size(17.dp)
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Rounded.SportsEsports,
+                    contentDescription = controllerName ?: "Controller Connected",
+                    tint = palette.accentSuccess,
+                    modifier = Modifier.size(18.dp)
+                )
                 Box(
                     modifier = Modifier
                         .width(1.dp)
-                        .height(16.dp)
+                        .height(14.dp)
                         .background(palette.divider)
                 )
             }
@@ -231,10 +191,10 @@ fun ConsoleTopBar(
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 val batteryTint = when {
-                    status.isCharging -> UNativeAccentGreen
+                    status.isCharging -> palette.accentSuccess
                     status.batteryPercent <= 18 -> palette.accentDanger
                     status.batteryPercent <= 35 -> UNativeAmber
-                    else -> UNativeAccentGreen
+                    else -> palette.accentSuccess
                 }
                 Icon(
                     imageVector = when {
@@ -248,7 +208,7 @@ fun ConsoleTopBar(
                 )
                 Text(
                     text = "${status.batteryPercent}%",
-                    fontSize = 12.sp,
+                    fontSize = 12.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = palette.textPrimary
                 )
@@ -257,9 +217,6 @@ fun ConsoleTopBar(
     }
 }
 
-/**
- * Floating frosted console navigation capsule (used in top bar on landscape & bottom dock on portrait).
- */
 @Composable
 fun ConsoleTabCapsule(
     currentTab: Int,
@@ -269,26 +226,16 @@ fun ConsoleTabCapsule(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalUNativeColors.current
-    val pulseAlpha = if (isBuilding) {
-        val inf = rememberInfiniteTransition(label = "buildDot")
-        val a by inf.animateFloat(
-            initialValue = 0.35f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(tween(700, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-            label = "buildDotAlpha"
-        )
-        a
-    } else 1f
 
     Row(
         modifier = modifier
-            .shadow(10.dp, RoundedCornerShape(24.dp), ambientColor = Color.Black.copy(alpha = 0.16f))
-            .clip(RoundedCornerShape(24.dp))
+            .shadow(4.dp, RoundedCornerShape(18.dp), ambientColor = Color.Black.copy(alpha = 0.08f))
+            .clip(RoundedCornerShape(18.dp))
             .background(palette.glassNavBar)
-            .border(1.2.dp, palette.glassBorder, RoundedCornerShape(24.dp))
-            .padding(horizontal = 8.dp, vertical = 6.dp),
+            .border(1.dp, palette.glassBorder, RoundedCornerShape(18.dp))
+            .padding(horizontal = 6.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         if (showBumperHints) {
             BumperHintTag("L1")
@@ -296,60 +243,48 @@ fun ConsoleTabCapsule(
 
         MainNavTab.entries.forEach { tab ->
             val selected = currentTab == tab.index
-            val pillShape = RoundedCornerShape(18.dp)
+            val pillShape = RoundedCornerShape(13.dp)
             Row(
                 modifier = Modifier
                     .consoleFocusable(
-                        cornerRadius = 18.dp,
-                        scaleOnFocus = 1.05f,
+                        cornerRadius = 13.dp,
+                        scaleOnFocus = 1.03f,
                         isSelected = selected,
                         onClick = { onSelectTab(tab.index) }
                     )
                     .background(
-                        brush = if (selected) {
-                            Brush.horizontalGradient(
-                                listOf(
-                                    tab.accent.copy(alpha = if (palette.isDark) 0.34f else 0.18f),
-                                    UNativeCyanGlow.copy(alpha = if (palette.isDark) 0.24f else 0.12f)
-                                )
-                            )
-                        } else {
-                            Brush.horizontalGradient(listOf(Color.Transparent, Color.Transparent))
-                        },
+                        color = if (selected) {
+                            palette.accentPrimary.copy(alpha = if (palette.isDark) 0.22f else 0.12f)
+                        } else Color.Transparent,
                         shape = pillShape
                     )
-                    .border(
-                        width = if (selected) 1.dp else 0.dp,
-                        color = if (selected) tab.accent.copy(alpha = 0.65f) else Color.Transparent,
-                        shape = pillShape
-                    )
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Box {
                     Icon(
                         imageVector = tab.icon,
                         contentDescription = tab.label,
-                        tint = if (selected) tab.accent else palette.textSecondary,
-                        modifier = Modifier.size(18.dp)
+                        tint = if (selected) palette.accentPrimary else palette.textSecondary,
+                        modifier = Modifier.size(17.dp)
                     )
                     if (tab == MainNavTab.BUILDS && isBuilding) {
                         Box(
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
                                 .offset(x = 3.dp, y = (-2).dp)
-                                .size(8.dp)
+                                .size(7.dp)
                                 .clip(CircleShape)
-                                .background(UNativeCyanGlow.copy(alpha = pulseAlpha))
+                                .background(UNativeAccentGreen)
                         )
                     }
                 }
                 Text(
                     text = tab.label,
                     fontSize = 13.sp,
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                    color = if (selected) palette.textPrimary else palette.textSecondary,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (selected) palette.accentPrimary else palette.textSecondary,
                     maxLines = 1
                 )
             }
@@ -366,9 +301,9 @@ private fun BumperHintTag(label: String) {
     val palette = LocalUNativeColors.current
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(palette.textMuted.copy(alpha = 0.16f))
-            .border(1.dp, palette.glassBorder, RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(6.dp))
+            .background(palette.glassCardSubtle)
+            .border(1.dp, palette.glassBorder, RoundedCornerShape(6.dp))
             .padding(horizontal = 6.dp, vertical = 2.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -381,9 +316,6 @@ private fun BumperHintTag(label: String) {
     }
 }
 
-/**
- * Compact controller glyph bar at the bottom of the screen (shows relevant shortcuts).
- */
 @Composable
 fun ControllerHintStrip(
     hints: List<Pair<String, String>>,
@@ -393,7 +325,7 @@ fun ControllerHintStrip(
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(999.dp))
-            .background(palette.pillBackground.copy(alpha = 0.9f))
+            .background(palette.pillBackground)
             .border(1.dp, palette.glassBorder, RoundedCornerShape(999.dp))
             .padding(horizontal = 14.dp, vertical = 5.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -406,17 +338,17 @@ fun ControllerHintStrip(
             ) {
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(palette.accentPrimary.copy(alpha = 0.18f))
-                        .border(1.dp, palette.accentPrimary.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(palette.glassCardSubtle)
+                        .border(1.dp, palette.glassBorder, RoundedCornerShape(5.dp))
                         .padding(horizontal = 5.dp, vertical = 1.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = glyph,
                         fontSize = 10.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = palette.accentPrimary
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
                     )
                 }
                 Text(
@@ -433,8 +365,8 @@ fun ControllerHintStrip(
 }
 
 /**
- * Clean, compact miniature console theme preview card (Classic Pearl Light vs Midnight Horizon Dark).
- * Used in both First-Launch Setup Wizard and Settings -> Appearance.
+ * Compact, refined miniature Light / Dark console UI preview card.
+ * Tasteful proportions that fit comfortably on both landscape handhelds and phones.
  */
 @Composable
 fun ThemePreviewCard(
@@ -447,13 +379,13 @@ fun ThemePreviewCard(
 ) {
     val palette = LocalUNativeColors.current
     val previewDark = mode == AppThemeMode.DARK
-    val shape = RoundedCornerShape(20.dp)
+    val shape = RoundedCornerShape(16.dp)
 
     Column(
         modifier = modifier
             .consoleFocusable(
-                cornerRadius = 20.dp,
-                scaleOnFocus = 1.03f,
+                cornerRadius = 16.dp,
+                scaleOnFocus = 1.02f,
                 isSelected = selected,
                 onClick = onClick
             )
@@ -463,98 +395,91 @@ fun ThemePreviewCard(
                 color = if (selected) palette.accentPrimary else palette.glassBorder,
                 shape = shape
             )
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Compact miniature console screen preview (16:9 ratio, tasteful height)
+        // Compact 16:9 miniature screen preview
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(92.dp)
-                .clip(RoundedCornerShape(14.dp))
+                .height(74.dp)
+                .clip(RoundedCornerShape(10.dp))
                 .border(
                     width = 1.dp,
-                    color = if (previewDark) Color(0x4435D0FF) else Color(0x330084C2),
-                    shape = RoundedCornerShape(14.dp)
+                    color = if (previewDark) Color(0xFF2B3547) else Color(0xFFD6E0EC),
+                    shape = RoundedCornerShape(10.dp)
                 )
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val bgTop = if (previewDark) Color(0xFF0B1322) else Color(0xFFF6FAFE)
-                val bgBottom = if (previewDark) Color(0xFF132238) else Color(0xFFE3EEF8)
-                drawRect(Brush.verticalGradient(listOf(bgTop, bgBottom)))
+                val bg = if (previewDark) Color(0xFF121720) else Color(0xFFF0F4F9)
+                drawRect(bg)
 
-                // Mini top clock & battery pills
-                val pillFill = if (previewDark) Color(0xCC1B2B44) else Color(0xEFFFFFFF)
+                val pill = if (previewDark) Color(0xFF1F2735) else Color.White
+                // Mini clock & battery pills
                 drawRoundRect(
-                    color = pillFill,
+                    color = pill,
                     topLeft = Offset(size.width * 0.05f, size.height * 0.08f),
-                    size = Size(size.width * 0.22f, size.height * 0.15f),
-                    cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx())
+                    size = Size(size.width * 0.20f, size.height * 0.15f),
+                    cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
                 )
                 drawRoundRect(
-                    color = pillFill,
-                    topLeft = Offset(size.width * 0.74f, size.height * 0.08f),
-                    size = Size(size.width * 0.21f, size.height * 0.15f),
-                    cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx())
+                    color = pill,
+                    topLeft = Offset(size.width * 0.75f, size.height * 0.08f),
+                    size = Size(size.width * 0.20f, size.height * 0.15f),
+                    cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
                 )
 
-                // Mini 4x2 glossy tile grid with 1st tile highlighted in cyan
-                val tileColors = listOf(
-                    Color(0xFF00A8E8), Color(0xFF22C58B), Color(0xFFF5A524), Color(0xFF7B74FF),
-                    Color(0xFFEF5A6F), Color(0xFF38BDF8), Color(0xFF34D399), Color(0xFFA78BFA)
-                )
+                // Clean 4x2 neutral tile grid with 1st tile highlighted in sky blue
                 val cols = 4
                 val rows = 2
-                val padX = size.width * 0.08f
-                val gapX = size.width * 0.035f
+                val padX = size.width * 0.10f
+                val gapX = size.width * 0.04f
                 val tileW = (size.width - padX * 2f - gapX * (cols - 1)) / cols
-                val tileH = size.height * 0.23f
+                val tileH = size.height * 0.22f
                 val startY = size.height * 0.30f
                 val gapY = size.height * 0.08f
+                val tileColor = if (previewDark) Color(0xFF232C3C) else Color.White
+                val innerColor = if (previewDark) Color(0xFF2E3A4F) else Color(0xFFE3EBF4)
 
                 for (r in 0 until rows) {
                     for (c in 0 until cols) {
-                        val idx = r * cols + c
                         val left = padX + c * (tileW + gapX)
                         val top = startY + r * (tileH + gapY)
-                        val isFirst = idx == 0
-                        val tileBg = if (previewDark) Color(0xFF1D2E48) else Color.White
+                        val isFirst = r == 0 && c == 0
                         drawRoundRect(
-                            color = tileBg,
+                            color = tileColor,
                             topLeft = Offset(left, top),
                             size = Size(tileW, tileH),
-                            cornerRadius = CornerRadius(5.dp.toPx(), 5.dp.toPx())
+                            cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
                         )
-                        // Mini cover swatch inside tile
                         drawRoundRect(
-                            color = tileColors[idx].copy(alpha = if (previewDark) 0.85f else 0.78f),
+                            color = if (isFirst) UNativeCyan.copy(alpha = 0.28f) else innerColor,
                             topLeft = Offset(left + 2.dp.toPx(), top + 2.dp.toPx()),
                             size = Size(tileW - 4.dp.toPx(), tileH - 4.dp.toPx()),
-                            cornerRadius = CornerRadius(3.5.dp.toPx(), 3.5.dp.toPx())
+                            cornerRadius = CornerRadius(2.5.dp.toPx(), 2.5.dp.toPx())
                         )
                         if (isFirst) {
                             drawRoundRect(
-                                color = Color(0xFF28C8FF),
-                                topLeft = Offset(left - 1.5.dp.toPx(), top - 1.5.dp.toPx()),
-                                size = Size(tileW + 3.dp.toPx(), tileH + 3.dp.toPx()),
-                                cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
-                                style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.8.dp.toPx())
+                                color = UNativeCyan,
+                                topLeft = Offset(left - 1.dp.toPx(), top - 1.dp.toPx()),
+                                size = Size(tileW + 2.dp.toPx(), tileH + 2.dp.toPx()),
+                                cornerRadius = CornerRadius(4.5.dp.toPx(), 4.5.dp.toPx()),
+                                style = Stroke(width = 1.5.dp.toPx())
                             )
                         }
                     }
                 }
 
-                // Mini bottom selected title pill
+                // Mini bottom title bar
                 drawRoundRect(
-                    color = pillFill,
-                    topLeft = Offset(size.width * 0.28f, size.height * 0.85f),
-                    size = Size(size.width * 0.44f, size.height * 0.10f),
-                    cornerRadius = CornerRadius(5.dp.toPx(), 5.dp.toPx())
+                    color = pill,
+                    topLeft = Offset(size.width * 0.30f, size.height * 0.85f),
+                    size = Size(size.width * 0.40f, size.height * 0.09f),
+                    cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
                 )
             }
         }
 
-        // Caption + selected checkmark
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -563,8 +488,8 @@ fun ThemePreviewCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = title,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
                     color = palette.textPrimary,
                     maxLines = 1
                 )
@@ -581,7 +506,7 @@ fun ThemePreviewCard(
                     imageVector = Icons.Rounded.CheckCircle,
                     contentDescription = "Selected",
                     tint = palette.accentPrimary,
-                    modifier = Modifier.size(20.dp)
+                    modifier = Modifier.size(18.dp)
                 )
             }
         }

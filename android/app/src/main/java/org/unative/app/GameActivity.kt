@@ -267,6 +267,11 @@ class GameActivity : ComponentActivity(), SensorEventListener {
         resumeElapsedMs = SystemClock.elapsedRealtime()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) enterImmersiveMode()
+    }
+
     override fun onPause() {
         super.onPause()
         flushPlaytime()

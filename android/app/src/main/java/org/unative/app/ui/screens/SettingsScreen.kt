@@ -10,7 +10,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
@@ -675,16 +674,16 @@ private fun SettingsCategoryBody(
                 ) {
                     ThemePreviewCard(
                         mode = AppThemeMode.LIGHT,
-                        title = "Classic Pearl",
-                        subtitle = "Glossy bright console glass",
+                        title = "Light",
+                        subtitle = "Classic Pearl",
                         selected = settings.themeMode == AppThemeMode.LIGHT,
                         onClick = { onSettingsChanged(settings.copy(themeMode = AppThemeMode.LIGHT)) },
                         modifier = Modifier.weight(1f)
                     )
                     ThemePreviewCard(
                         mode = AppThemeMode.DARK,
-                        title = "Midnight Horizon",
-                        subtitle = "Deep obsidian cyan glow",
+                        title = "Dark",
+                        subtitle = "Midnight Slate",
                         selected = settings.themeMode == AppThemeMode.DARK,
                         onClick = { onSettingsChanged(settings.copy(themeMode = AppThemeMode.DARK)) },
                         modifier = Modifier.weight(1f)
@@ -694,10 +693,9 @@ private fun SettingsCategoryBody(
                 Spacer(Modifier.height(10.dp))
 
                 ConsoleSecondaryButton(
-                    text = "Follow Device System Theme",
+                    text = "Match System Theme",
                     selected = settings.themeMode == AppThemeMode.SYSTEM,
-                    onClick = { onSettingsChanged(settings.copy(themeMode = AppThemeMode.SYSTEM)) },
-                    leadingIcon = { Icon(Icons.Rounded.AutoAwesome, null, Modifier.size(15.dp)) }
+                    onClick = { onSettingsChanged(settings.copy(themeMode = AppThemeMode.SYSTEM)) }
                 )
             }
 

@@ -1,14 +1,8 @@
 package org.unative.app.ui.components
 
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -42,21 +36,20 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.unative.app.ui.theme.LocalUNativeColors
-import org.unative.app.ui.theme.UNativeAzure
 import org.unative.app.ui.theme.UNativeCyan
-import org.unative.app.ui.theme.UNativeCyanGlow
 
 /**
- * Console-grade focusable modifier with tactile spring lift + Wii U-inspired glowing cyan ring.
- * Works uniformly with touch, D-Pad, Left Stick, and physical controller A/Enter confirmation.
+ * Clean, understated console focus modifier with crisp sky-blue selection ring
+ * and subtle tactile scale. Works identically with touch, D-Pad, Stick, and A/Enter.
  */
 fun Modifier.consoleFocusable(
-    cornerRadius: Dp = 18.dp,
-    scaleOnFocus: Float = 1.035f,
+    cornerRadius: Dp = 14.dp,
+    scaleOnFocus: Float = 1.025f,
     enabled: Boolean = true,
     isSelected: Boolean = false,
     onFocused: (() -> Unit)? = null,
@@ -69,25 +62,11 @@ fun Modifier.consoleFocusable(
     val scale by animateFloatAsState(
         targetValue = if (isFocused) scaleOnFocus else 1f,
         animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness = Spring.StiffnessMedium
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow
         ),
         label = "consoleFocusScale"
     )
-
-    val pulseAlpha = if (isFocused) {
-        val infinite = rememberInfiniteTransition(label = "focusPulse")
-        val anim by infinite.animateFloat(
-            initialValue = 0.55f,
-            targetValue = 1.0f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 850, easing = FastOutSlowInEasing),
-                repeatMode = RepeatMode.Reverse
-            ),
-            label = "focusPulseAlpha"
-        )
-        anim
-    } else 0f
 
     val shape = RoundedCornerShape(cornerRadius)
 
@@ -115,27 +94,27 @@ fun Modifier.consoleFocusable(
         .drawBehind {
             val cr = CornerRadius(cornerRadius.toPx(), cornerRadius.toPx())
             if (isFocused) {
-                val glowPad = 5.dp.toPx()
+                val glowPad = 4.dp.toPx()
                 drawRoundRect(
-                    color = palette.focusRingOuterGlow.copy(alpha = 0.48f * pulseAlpha),
+                    color = palette.focusRingOuterGlow,
                     topLeft = Offset(-glowPad, -glowPad),
                     size = Size(size.width + glowPad * 2f, size.height + glowPad * 2f),
                     cornerRadius = CornerRadius(cr.x + glowPad, cr.y + glowPad)
                 )
                 drawRoundRect(
-                    color = palette.focusRingPrimary.copy(alpha = 0.95f),
+                    color = palette.focusRingPrimary,
                     topLeft = Offset(-1.5.dp.toPx(), -1.5.dp.toPx()),
                     size = Size(size.width + 3.dp.toPx(), size.height + 3.dp.toPx()),
                     cornerRadius = CornerRadius(cr.x + 1.5.dp.toPx(), cr.y + 1.5.dp.toPx()),
-                    style = Stroke(width = 2.8.dp.toPx())
+                    style = Stroke(width = 2.5.dp.toPx())
                 )
             } else if (isSelected) {
                 drawRoundRect(
-                    color = palette.focusRingPrimary.copy(alpha = 0.65f),
+                    color = palette.focusRingPrimary.copy(alpha = 0.85f),
                     topLeft = Offset(-1.dp.toPx(), -1.dp.toPx()),
                     size = Size(size.width + 2.dp.toPx(), size.height + 2.dp.toPx()),
                     cornerRadius = CornerRadius(cr.x + 1.dp.toPx(), cr.y + 1.dp.toPx()),
-                    style = Stroke(width = 2.dp.toPx())
+                    style = Stroke(width = 2.2.dp.toPx())
                 )
             }
         }
@@ -155,44 +134,21 @@ fun Modifier.consoleFocusable(
 }
 
 /**
- * Procedural Wii / Wii U-inspired "Horizon Ceramic Glass" backdrop.
- * Subtle geometric dot texture, soft ambient glass shapes, and a luminous horizon curve.
- * 100% original clean-room Compose Canvas artwork — zero copyrighted assets.
+ * Clean, quiet architectural dot-grid backdrop (inspired by Wii / Wii U home menus).
+ * No loud neon glows or artificial orbs — just calm surface depth.
  */
 @Composable
 fun HorizonBackdrop(modifier: Modifier = Modifier) {
     val palette = LocalUNativeColors.current
     Canvas(modifier = modifier.fillMaxSize()) {
-        // Base smooth vertical atmosphere gradient
         drawRect(
             brush = Brush.verticalGradient(
                 colors = listOf(palette.backdropTop, palette.backdropBottom)
             )
         )
 
-        // Subtle soft ambient geometric light spheres (clean depth like classic console home menus)
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(palette.backdropOrbColor, Color.Transparent),
-                center = Offset(size.width * 0.16f, size.height * 0.22f),
-                radius = size.minDimension * 0.45f
-            ),
-            radius = size.minDimension * 0.45f,
-            center = Offset(size.width * 0.16f, size.height * 0.22f)
-        )
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(palette.backdropOrbColor.copy(alpha = palette.backdropOrbColor.alpha * 0.85f), Color.Transparent),
-                center = Offset(size.width * 0.86f, size.height * 0.72f),
-                radius = size.minDimension * 0.52f
-            ),
-            radius = size.minDimension * 0.52f,
-            center = Offset(size.width * 0.86f, size.height * 0.72f)
-        )
-
-        // Subtle architectural dot grid texture (inspired by modern console launchers)
-        val step = 28.dp.toPx()
-        val dotRadius = 1.35.dp.toPx()
+        val step = 26.dp.toPx()
+        val dotRadius = 1.15.dp.toPx()
         var y = step * 0.5f
         while (y < size.height) {
             var x = step * 0.5f
@@ -206,45 +162,16 @@ fun HorizonBackdrop(modifier: Modifier = Modifier) {
             }
             y += step
         }
-
-        // Signature luminous Horizon curve along the bottom edge
-        val horizonY = size.height * 0.935f
-        drawOval(
-            brush = Brush.radialGradient(
-                colors = listOf(palette.horizonGlow.copy(alpha = 0.24f), Color.Transparent),
-                center = Offset(size.width * 0.5f, horizonY + 14.dp.toPx()),
-                radius = size.width * 0.55f
-            ),
-            topLeft = Offset(-size.width * 0.1f, horizonY - 26.dp.toPx()),
-            size = Size(size.width * 1.2f, 90.dp.toPx())
-        )
-        drawArc(
-            brush = Brush.horizontalGradient(
-                colors = listOf(
-                    Color.Transparent,
-                    palette.horizonGlow.copy(alpha = 0.55f),
-                    palette.focusRingPrimary.copy(alpha = 0.85f),
-                    palette.horizonGlow.copy(alpha = 0.55f),
-                    Color.Transparent
-                )
-            ),
-            startAngle = 192f,
-            sweepAngle = 156f,
-            useCenter = false,
-            topLeft = Offset(-size.width * 0.22f, horizonY),
-            size = Size(size.width * 1.44f, size.height * 0.36f),
-            style = Stroke(width = 2.dp.toPx())
-        )
     }
 }
 
 /**
- * Tactile sculpted ceramic-glass card with soft shadow, frosted surface, and top specular bevel.
+ * Clean matte ceramic surface card with subtle shadow and crisp 1dp hairline border.
  */
 @Composable
 fun ConsoleGlassCard(
     modifier: Modifier = Modifier,
-    cornerRadius: Dp = 22.dp,
+    cornerRadius: Dp = 18.dp,
     elevated: Boolean = false,
     contentPadding: PaddingValues = PaddingValues(18.dp),
     content: @Composable ColumnScope.() -> Unit
@@ -252,31 +179,25 @@ fun ConsoleGlassCard(
     val palette = LocalUNativeColors.current
     val shape = RoundedCornerShape(cornerRadius)
     val bgColor = if (elevated) palette.glassCardElevated else palette.glassCard
-    val topBevel = Brush.verticalGradient(
-        colors = listOf(
-            palette.glassHighlightTop.copy(alpha = if (palette.isDark) 0.14f else 0.9f),
-            palette.glassBorder
-        )
-    )
 
     Column(
         modifier = modifier
             .shadow(
-                elevation = if (palette.isDark) 10.dp else 8.dp,
+                elevation = if (palette.isDark) 4.dp else 5.dp,
                 shape = shape,
-                ambientColor = Color.Black.copy(alpha = if (palette.isDark) 0.45f else 0.12f),
-                spotColor = UNativeCyan.copy(alpha = if (palette.isDark) 0.16f else 0.10f)
+                ambientColor = Color.Black.copy(alpha = if (palette.isDark) 0.35f else 0.08f),
+                spotColor = Color.Black.copy(alpha = if (palette.isDark) 0.35f else 0.08f)
             )
             .clip(shape)
             .background(bgColor)
-            .border(width = 1.2.dp, brush = topBevel, shape = shape)
+            .border(width = 1.dp, color = palette.glassBorder, shape = shape)
             .padding(contentPadding),
         content = content
     )
 }
 
 /**
- * Primary glossy console button with gradient depth, specular rim, and controller focus halo.
+ * Solid, crisp primary action button with guaranteed minimum touch/controller height.
  */
 @Composable
 fun ConsolePrimaryButton(
@@ -284,54 +205,48 @@ fun ConsolePrimaryButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    accentStart: Color = UNativeCyanGlow,
-    accentEnd: Color = UNativeAzure,
+    accentStart: Color = UNativeCyan,
+    accentEnd: Color = UNativeCyan,
     leadingIcon: (@Composable () -> Unit)? = null
 ) {
-    val shape = RoundedCornerShape(16.dp)
-    val gradient = if (enabled) {
-        Brush.verticalGradient(listOf(accentStart, accentEnd))
-    } else {
-        Brush.verticalGradient(listOf(Color.Gray.copy(alpha = 0.4f), Color.Gray.copy(alpha = 0.5f)))
-    }
+    val shape = RoundedCornerShape(12.dp)
+    val fill = if (enabled) accentStart else Color.Gray.copy(alpha = 0.45f)
 
     Row(
         modifier = modifier
+            .defaultMinSize(minHeight = 42.dp)
             .consoleFocusable(
-                cornerRadius = 16.dp,
-                scaleOnFocus = 1.04f,
+                cornerRadius = 12.dp,
+                scaleOnFocus = 1.025f,
                 enabled = enabled,
                 onClick = onClick
             )
-            .background(gradient, shape)
-            .border(
-                width = 1.dp,
-                brush = Brush.verticalGradient(
-                    listOf(Color.White.copy(alpha = 0.55f), Color.Transparent)
-                ),
-                shape = shape
-            )
-            .padding(horizontal = 18.dp, vertical = 11.dp),
+            .background(fill, shape)
+            .padding(horizontal = 18.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically
     ) {
         CompositionLocalProvider(LocalContentColor provides Color.White) {
             if (leadingIcon != null) {
                 leadingIcon()
-                Spacer(Modifier.width(7.dp))
+                if (text.isNotEmpty()) Spacer(Modifier.width(7.dp))
             }
-            Text(
-                text = text,
-                color = Color.White,
-                fontWeight = FontWeight.Bold,
-                fontSize = 13.5.sp
-            )
+            if (text.isNotEmpty()) {
+                Text(
+                    text = text,
+                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }
 
 /**
- * Secondary frosted glass pill button with controller focus halo.
+ * Clean secondary surface button with matching height and hairline border.
  */
 @Composable
 fun ConsoleSecondaryButton(
@@ -343,9 +258,9 @@ fun ConsoleSecondaryButton(
     leadingIcon: (@Composable () -> Unit)? = null
 ) {
     val palette = LocalUNativeColors.current
-    val shape = RoundedCornerShape(15.dp)
+    val shape = RoundedCornerShape(12.dp)
     val bg = if (selected) {
-        palette.accentPrimary.copy(alpha = if (palette.isDark) 0.24f else 0.16f)
+        palette.accentPrimary.copy(alpha = if (palette.isDark) 0.22f else 0.12f)
     } else {
         palette.pillBackground
     }
@@ -353,9 +268,10 @@ fun ConsoleSecondaryButton(
 
     Row(
         modifier = modifier
+            .defaultMinSize(minHeight = 40.dp)
             .consoleFocusable(
-                cornerRadius = 15.dp,
-                scaleOnFocus = 1.04f,
+                cornerRadius = 12.dp,
+                scaleOnFocus = 1.025f,
                 enabled = enabled,
                 isSelected = selected,
                 onClick = onClick
@@ -366,48 +282,52 @@ fun ConsoleSecondaryButton(
                 color = if (selected) palette.accentPrimary.copy(alpha = 0.7f) else palette.glassBorder,
                 shape = shape
             )
-            .padding(horizontal = 14.dp, vertical = 9.dp),
+            .padding(horizontal = if (text.isEmpty()) 11.dp else 14.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically
     ) {
         CompositionLocalProvider(LocalContentColor provides contentColor) {
             if (leadingIcon != null) {
                 leadingIcon()
-                Spacer(Modifier.width(6.dp))
+                if (text.isNotEmpty()) Spacer(Modifier.width(6.dp))
             }
-            Text(
-                text = text,
-                color = contentColor,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
-                fontSize = 13.sp
-            )
+            if (text.isNotEmpty()) {
+                Text(
+                    text = text,
+                    color = contentColor,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }
 
 /**
- * Small frosted badge/pill used for status tags, playtime, updates, and DLC indicators.
+ * Compact status pill for build readiness, updates, DLC, or version tags.
  */
 @Composable
 fun ConsoleStatusPill(
     text: String,
     accentColor: Color,
     modifier: Modifier = Modifier,
-    shape: Shape = RoundedCornerShape(999.dp)
+    shape: Shape = RoundedCornerShape(8.dp)
 ) {
     Box(
         modifier = modifier
             .clip(shape)
-            .background(accentColor.copy(alpha = 0.15f))
-            .border(1.dp, accentColor.copy(alpha = 0.45f), shape)
-            .padding(horizontal = 9.dp, vertical = 3.dp),
+            .background(accentColor.copy(alpha = 0.13f))
+            .padding(horizontal = 8.dp, vertical = 3.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = text,
             color = accentColor,
             fontSize = 11.sp,
-            fontWeight = FontWeight.Bold
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1
         )
     }
 }

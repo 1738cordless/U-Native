@@ -477,21 +477,6 @@ private fun GlossyChannelTile(
                 GeneratedTileArtwork(titleName = game.titleName)
             }
 
-            // Subtle glossy top specular crescent sheen (tactile Wii/Wii U ceramic feel)
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                drawRect(
-                    brush = Brush.verticalGradient(
-                        colors = listOf(
-                            Color.White.copy(alpha = 0.22f),
-                            Color.White.copy(alpha = 0.04f),
-                            Color.Transparent
-                        ),
-                        startY = 0f,
-                        endY = size.height * 0.42f
-                    )
-                )
-            }
-
             // Top-right Native Built Status Badge
             Box(
                 modifier = Modifier

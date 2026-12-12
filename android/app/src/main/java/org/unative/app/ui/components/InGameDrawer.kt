@@ -33,7 +33,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -176,28 +175,19 @@ fun BoxScope.InGameRightDrawerHost(
             .align(Alignment.CenterEnd)
             .fillMaxHeight()
     ) {
-        val drawerShape = RoundedCornerShape(topStart = 26.dp, bottomStart = 26.dp)
+        val drawerShape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp)
         val totalSeconds = priorTotalPlaytimeSeconds + sessionSeconds
         var closeDragAccum by remember { mutableFloatStateOf(0f) }
 
         Column(
             modifier = Modifier
-                .width(324.dp)
+                .width(320.dp)
                 .fillMaxHeight()
                 .clip(drawerShape)
-                .background(
-                    Brush.verticalGradient(
-                        listOf(
-                            palette.glassCardElevated.copy(alpha = 0.96f),
-                            palette.glassNavBar.copy(alpha = 0.98f)
-                        )
-                    )
-                )
+                .background(palette.glassCardElevated.copy(alpha = 0.97f))
                 .border(
-                    width = 1.4.dp,
-                    brush = Brush.verticalGradient(
-                        listOf(UNativeCyanGlow.copy(alpha = 0.7f), palette.glassBorder)
-                    ),
+                    width = 1.dp,
+                    color = palette.glassBorder,
                     shape = drawerShape
                 )
                 .pointerInput(Unit) {
@@ -216,7 +206,7 @@ fun BoxScope.InGameRightDrawerHost(
                         }
                     )
                 }
-                .systemBarsPadding()
+                .displayCutoutPadding()
                 .padding(horizontal = 18.dp, vertical = 16.dp)
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp)

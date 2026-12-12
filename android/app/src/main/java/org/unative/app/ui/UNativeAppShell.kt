@@ -143,8 +143,7 @@ fun UNativeAppShell(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .statusBarsPadding()
-                        .navigationBarsPadding()
+                        .displayCutoutPadding()
                 ) {
                     // Console Top Status & Navigation Chrome
                     ConsoleTopBar(
