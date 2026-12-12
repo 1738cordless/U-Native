@@ -18,6 +18,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -255,16 +256,21 @@ fun ConsoleRailIconButton(
 
 /**
  * Floating left-side vertical navigation rail for landscape / handheld displays.
+ * Includes the Library Filter button cleanly when on Library so the right edge stays completely clear.
  */
 @Composable
 fun ConsoleSideNavRail(
     currentTab: Int,
     isBuilding: Boolean,
+    showFilterButton: Boolean = false,
+    hasActiveFilter: Boolean = false,
     onSelectTab: (Int) -> Unit,
+    onFilterClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalUNativeColors.current
     Column(
-        modifier = modifier.padding(start = 16.dp, end = 6.dp),
+        modifier = modifier.padding(start = 16.dp, end = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -279,6 +285,23 @@ fun ConsoleSideNavRail(
                 onClick = { onSelectTab(tab.index) }
             )
         }
+        if (showFilterButton) {
+            Box(
+                modifier = Modifier
+                    .width(24.dp)
+                    .height(1.dp)
+                    .background(palette.divider)
+            )
+            ConsoleRailIconButton(
+                icon = Icons.Rounded.Tune,
+                contentDescription = "Filter and Sort",
+                accentColor = UNativeCyan,
+                selected = hasActiveFilter,
+                showBadgeDot = hasActiveFilter,
+                badgeColor = UNativeCyan,
+                onClick = onFilterClick
+            )
+        }
     }
 }
 
@@ -289,7 +312,10 @@ fun ConsoleSideNavRail(
 fun ConsoleBottomNavDock(
     currentTab: Int,
     isBuilding: Boolean,
+    showFilterButton: Boolean = false,
+    hasActiveFilter: Boolean = false,
     onSelectTab: (Int) -> Unit,
+    onFilterClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val palette = LocalUNativeColors.current
@@ -300,7 +326,7 @@ fun ConsoleBottomNavDock(
             .background(palette.glassNavBar)
             .border(1.dp, palette.glassBorder, RoundedCornerShape(22.dp))
             .padding(horizontal = 10.dp, vertical = 7.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         MainNavTab.entries.forEach { tab ->
@@ -319,9 +345,9 @@ fun ConsoleBottomNavDock(
                         else Color.Transparent,
                         shape = pillShape
                     )
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                    .padding(horizontal = 13.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Box {
                     Icon(
@@ -346,6 +372,32 @@ fun ConsoleBottomNavDock(
                     fontSize = 12.5.sp,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                     color = if (selected) tab.accentColor else palette.textSecondary
+                )
+            }
+        }
+        if (showFilterButton) {
+            Box(
+                modifier = Modifier
+                    .width(1.dp)
+                    .height(22.dp)
+                    .background(palette.divider)
+            )
+            Box(
+                modifier = Modifier
+                    .consoleFocusable(
+                        cornerRadius = 12.dp,
+                        scaleOnFocus = 1.05f,
+                        isSelected = hasActiveFilter,
+                        onClick = onFilterClick
+                    )
+                    .padding(horizontal = 8.dp, vertical = 7.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Tune,
+                    contentDescription = "Filter and Sort",
+                    tint = if (hasActiveFilter) UNativeCyan else palette.textSecondary,
+                    modifier = Modifier.size(19.dp)
                 )
             }
         }

@@ -27,8 +27,6 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.SportsEsports
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -60,7 +58,6 @@ import kotlinx.coroutines.launch
 import org.unative.app.model.WuaGameEntry
 import org.unative.app.ui.components.ConsoleGlassCard
 import org.unative.app.ui.components.ConsolePrimaryButton
-import org.unative.app.ui.components.ConsoleRailIconButton
 import org.unative.app.ui.components.ConsoleSecondaryButton
 import org.unative.app.ui.components.ConsoleStatusPill
 import org.unative.app.ui.components.consoleFocusable
@@ -91,8 +88,9 @@ fun LibraryScreen(
     games: List<WuaGameEntry>,
     statusBanner: String?,
     playtimeByTitleId: Map<String, PlaytimeStats> = emptyMap(),
-    folderCount: Int = 0,
-    controllerConnected: Boolean = false,
+    showFilterDialog: Boolean = false,
+    onDismissFilterDialog: () -> Unit = {},
+    onFilterActiveChanged: (Boolean) -> Unit = {},
     onSelectGameFolderClick: () -> Unit = {},
     onImportWuaClick: () -> Unit = {},
     onRescanFoldersClick: () -> Unit = {},
@@ -114,7 +112,6 @@ fun LibraryScreen(
     var activeSort by remember { mutableStateOf(LibrarySortOrder.ALPHABETICAL) }
     var focusedGamePath by remember { mutableStateOf<String?>(null) }
     var detailsGame by remember { mutableStateOf<WuaGameEntry?>(null) }
-    var showFilterSheet by remember { mutableStateOf(false) }
 
     val filteredGames = remember(games, activeFilter, activeSort, playtimeByTitleId) {
         val base = when (activeFilter) {
@@ -143,7 +140,6 @@ fun LibraryScreen(
         }
     }
 
-    // Request initial controller focus cleanly when library populates
     LaunchedEffect(filteredGames.isNotEmpty()) {
         if (filteredGames.isNotEmpty()) {
             try {
@@ -154,26 +150,22 @@ fun LibraryScreen(
     }
 
     val hasActiveFilterOrSort = activeFilter != LibraryViewFilter.ALL || activeSort != LibrarySortOrder.ALPHABETICAL
+    LaunchedEffect(hasActiveFilterOrSort) {
+        onFilterActiveChanged(hasActiveFilterOrSort)
+    }
 
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxSize()
+            .padding(start = if (isLandscape) 12.dp else 16.dp, end = if (isLandscape) 24.dp else 16.dp)
             .onPreviewKeyEvent { ev ->
                 if (ev.type == KeyEventType.KeyDown && ev.key == Key.ButtonX && selectedGame != null && detailsGame == null) {
                     detailsGame = selectedGame
                     true
                 } else false
             },
-        verticalAlignment = Alignment.CenterVertically
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Center Content Column (Grid + Floating Bottom Title Pill)
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxHeight()
-                .padding(horizontal = if (isLandscape) 12.dp else 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
             // Optional transient status toast
             if (!statusBanner.isNullOrBlank()) {
                 Row(
@@ -289,40 +281,6 @@ fun LibraryScreen(
                     }
                 }
             } else {
-                // Portrait compact utility row (in landscape these live in the clean right rail!)
-                if (!isLandscape) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 8.dp),
-                        horizontalArrangement = Arrangement.End,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            ConsoleRailIconButton(
-                                icon = Icons.Rounded.FolderOpen,
-                                contentDescription = "Select Game Folder",
-                                accentColor = Color(0xFFE08B15),
-                                onClick = onSelectGameFolderClick
-                            )
-                            ConsoleRailIconButton(
-                                icon = Icons.Rounded.Tune,
-                                contentDescription = "Filter and Sort",
-                                accentColor = UNativeCyan,
-                                showBadgeDot = hasActiveFilterOrSort,
-                                badgeColor = UNativeCyan,
-                                onClick = { showFilterSheet = true }
-                            )
-                            ConsoleRailIconButton(
-                                icon = Icons.Rounded.Refresh,
-                                contentDescription = "Rescan Folders",
-                                accentColor = palette.textSecondary,
-                                onClick = onRescanFoldersClick
-                            )
-                        }
-                    }
-                }
-
                 // Spacious Console Tile Grid (5 columns landscape, 3 columns portrait — Reference Image 2 & 3 style!)
                 val gridColumns = if (isLandscape) GridCells.Fixed(5) else GridCells.Fixed(3)
 
@@ -437,43 +395,8 @@ fun LibraryScreen(
             }
         }
 
-        // Right Floating Utility Icon Rail (Landscape / Handheld — Reference Image 2 symmetry!)
-        if (isLandscape) {
-            Column(
-                modifier = Modifier.padding(start = 6.dp, end = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                ConsoleRailIconButton(
-                    icon = Icons.Rounded.FolderOpen,
-                    contentDescription = if (folderCount > 0) "Game Folders ($folderCount)" else "Select Game Folder",
-                    accentColor = Color(0xFFE08B15),
-                    showBadgeDot = folderCount > 0,
-                    badgeColor = Color(0xFFE08B15),
-                    onClick = onSelectGameFolderClick
-                )
-                ConsoleRailIconButton(
-                    icon = Icons.Rounded.Tune,
-                    contentDescription = "Filter and Sort Library",
-                    accentColor = UNativeCyan,
-                    showBadgeDot = hasActiveFilterOrSort,
-                    badgeColor = UNativeCyan,
-                    onClick = { showFilterSheet = true }
-                )
-                ConsoleRailIconButton(
-                    icon = if (controllerConnected) Icons.Rounded.SportsEsports else Icons.Rounded.Refresh,
-                    contentDescription = if (controllerConnected) "Controller Active • Rescan" else "Rescan Folders",
-                    accentColor = if (controllerConnected) UNativeAccentGreen else palette.textSecondary,
-                    showBadgeDot = controllerConnected,
-                    badgeColor = UNativeAccentGreen,
-                    onClick = onRescanFoldersClick
-                )
-            }
-        }
-    }
-
-    // Unique U Native Library Filter & Sort Popover Dialog
-    if (showFilterSheet) {
+    // Unique U Native Library Filter & Sort Popover Dialog (opened from left rail Filter button)
+    if (showFilterDialog) {
         LibraryFilterSortDialog(
             activeFilter = activeFilter,
             activeSort = activeSort,
@@ -483,18 +406,18 @@ fun LibraryScreen(
             onFilterSelected = { activeFilter = it },
             onSortSelected = { activeSort = it },
             onSelectFolderClick = {
-                showFilterSheet = false
+                onDismissFilterDialog()
                 onSelectGameFolderClick()
             },
             onImportSingleWuaClick = {
-                showFilterSheet = false
+                onDismissFilterDialog()
                 onImportWuaClick()
             },
             onRescanClick = {
-                showFilterSheet = false
+                onDismissFilterDialog()
                 onRescanFoldersClick()
             },
-            onDismiss = { showFilterSheet = false }
+            onDismiss = onDismissFilterDialog
         )
     }
 

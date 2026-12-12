@@ -13,6 +13,7 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.mutableIntStateOf
@@ -23,6 +24,8 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -48,6 +51,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
 
     private var gamesState = mutableStateOf<List<WuaGameEntry>>(emptyList())
     private var selectedGameState = mutableStateOf<WuaGameEntry?>(null)
+    private var activeBuildGameState = mutableStateOf<WuaGameEntry?>(null)
     private var currentTabState = mutableIntStateOf(0)
     private var isBuildingState = mutableStateOf(false)
     private var lastBuildResultState = mutableStateOf<BuildResultInfo?>(null)
@@ -61,12 +65,16 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private var gameFoldersState = mutableStateOf<List<String>>(emptyList())
     private var cacheBytesState = mutableLongStateOf(0L)
     private var showBuildLocationDialogState = mutableStateOf(false)
+    private var showLibraryFilterDialogState = mutableStateOf(false)
+    private var showExitPromptState = mutableStateOf(false)
+    private var exitPromptTickState = mutableIntStateOf(0)
     private var pendingBuildGameState = mutableStateOf<WuaGameEntry?>(null)
     private var setupCompletedState = mutableStateOf(false)
     private var showControllerHintsState = mutableStateOf(false)
     private var controllerConnectedState = mutableStateOf(false)
     private var controllerNameState = mutableStateOf<String?>(null)
     private var activeCompiledPath: String? = null
+    private var exitPromptHideJob: Job? = null
 
     private val prefs by lazy { getSharedPreferences("unative_prefs", Context.MODE_PRIVATE) }
     private var inputManager: InputManager? = null
@@ -111,6 +119,13 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         refreshStorageAndDrivers()
         reloadSavedWuaLibrary()
 
+        // Smart Back / B handling: non-Home tabs return to Home first; Home requires double-press to exit
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                handleBackOrBNavigation()
+            }
+        })
+
         setContent {
             val settings = settingsState.value
             UNativeAppShell(
@@ -119,7 +134,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 showControllerHints = showControllerHintsState.value,
                 currentTab = currentTabState.intValue,
                 games = gamesState.value,
-                selectedGame = selectedGameState.value,
+                activeBuildGame = activeBuildGameState.value,
                 isBuilding = isBuildingState.value,
                 lastBuildResult = lastBuildResultState.value,
                 buildHistory = buildHistoryState.value,
@@ -138,7 +153,11 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 controllerName = controllerNameState.value,
                 showBuildLocationDialog = showBuildLocationDialogState.value,
                 hasPendingBuildGame = pendingBuildGameState.value != null,
+                showLibraryFilterDialog = showLibraryFilterDialogState.value,
+                showExitPrompt = showExitPromptState.value,
+                exitPromptTick = exitPromptTickState.intValue,
                 onSelectTab = { newTab ->
+                    dismissExitPrompt()
                     currentTabState.intValue = newTab
                     if (newTab == 2) refreshStorageAndDrivers()
                 },
@@ -167,7 +186,9 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     reloadSavedWuaLibrary()
                 },
                 onRemoveGameFolderClick = { folderUri -> removeGameFolder(folderUri) },
-                onShareLogsClick = { shareCurrentLogs() },
+                onOpenLibraryFilter = { showLibraryFilterDialogState.value = true },
+                onDismissLibraryFilter = { showLibraryFilterDialogState.value = false },
+                onShareLogsClick = { gameName -> shareCurrentLogs(gameName) },
                 onDismissBanner = { statusBannerState.value = null },
                 onBuildClick = { game -> requestBuildWithLocationCheck(game) },
                 onPlayClick = { game -> launchOrPrepareGame(game) },
@@ -193,6 +214,13 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 },
                 onInstallDriverZipClick = {
                     pickDriverZipLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+                },
+                onDriverDownloadedAndInstalled = { drv ->
+                    val updated = settingsState.value.copy(selectedDriverFolder = drv.folderName)
+                    settingsState.value = updated
+                    saveSettings(updated)
+                    refreshStorageAndDrivers()
+                    statusBannerState.value = "Installed & activated GPU driver: ${drv.label}"
                 },
                 onDeleteDriverClick = { drv ->
                     GpuDriverManager.deleteDriver(this@MainActivity, drv.folderName)
@@ -259,8 +287,64 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         inputManager?.unregisterInputDeviceListener(this)
     }
 
-    // Calm, console-grade D-Pad repeat pacing so holding a direction glides steadily without overshooting
+    private fun dismissExitPrompt() {
+        exitPromptHideJob?.cancel()
+        exitPromptHideJob = null
+        showExitPromptState.value = false
+    }
+
+    private fun handleBackOrBNavigation() {
+        if (showBuildLocationDialogState.value) {
+            showBuildLocationDialogState.value = false
+            pendingBuildGameState.value = null
+            return
+        }
+        if (showLibraryFilterDialogState.value) {
+            showLibraryFilterDialogState.value = false
+            return
+        }
+        if (!setupCompletedState.value) {
+            // In Setup Wizard, let Back/B be gentle and never abruptly kill the app on accidental press
+            if (showExitPromptState.value) {
+                finish()
+            } else {
+                triggerExitPrompt()
+            }
+            return
+        }
+        // If on Builds or Settings, return to Home (Library) first!
+        if (currentTabState.intValue != 0) {
+            dismissExitPrompt()
+            currentTabState.intValue = 0
+            return
+        }
+        // On Home (Library): require a clean second press within 2.4s to exit
+        if (showExitPromptState.value) {
+            dismissExitPrompt()
+            finish()
+        } else {
+            triggerExitPrompt()
+        }
+    }
+
+    private fun triggerExitPrompt() {
+        exitPromptHideJob?.cancel()
+        exitPromptTickState.intValue += 1
+        showExitPromptState.value = true
+        exitPromptHideJob = lifecycleScope.launch {
+            delay(2400L)
+            showExitPromptState.value = false
+        }
+    }
+
+    // Calm, console-grade D-Pad repeat pacing + Controller B back routing
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_BUTTON_B) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                handleBackOrBNavigation()
+            }
+            return true
+        }
         val isDpad = event.keyCode == KeyEvent.KEYCODE_DPAD_UP ||
             event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
             event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
@@ -542,6 +626,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
 
     private fun triggerBuild(game: WuaGameEntry) {
         if (isBuildingState.value) return
+        activeBuildGameState.value = game
         isBuildingState.value = true
         lifecycleScope.launch(Dispatchers.IO) {
             val uri = Uri.parse(game.filePath)
@@ -578,6 +663,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             )
             withContext(Dispatchers.Main) {
                 isBuildingState.value = false
+                activeBuildGameState.value = null
                 lastBuildResultState.value = result
                 buildHistoryState.value = updatedHistory
                 diagnosticsState.value = diag
@@ -596,8 +682,9 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         }
     }
 
-    private fun shareCurrentLogs() {
-        val name = selectedGameState.value?.titleName?.takeIf { it.isNotBlank() }
+    private fun shareCurrentLogs(overrideGameName: String? = null) {
+        val name = overrideGameName?.takeIf { it.isNotBlank() }
+            ?: selectedGameState.value?.titleName?.takeIf { it.isNotBlank() }
             ?: selectedGameState.value?.titleId
             ?: "U_Native"
         LogShareHelper.shareDiagnosticsLog(this, titleTag = name)

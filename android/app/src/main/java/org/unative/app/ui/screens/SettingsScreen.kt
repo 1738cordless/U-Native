@@ -11,6 +11,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -22,8 +24,10 @@ import androidx.compose.material.icons.rounded.SdStorage
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
@@ -41,10 +45,13 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import kotlinx.coroutines.launch
 import org.unative.app.BuildConfig
 import org.unative.app.gpu.InstalledGpuDriver
 import org.unative.app.model.AppThemeMode
@@ -59,6 +66,8 @@ import org.unative.app.ui.components.ConsoleSecondaryButton
 import org.unative.app.ui.components.ConsoleStatusPill
 import org.unative.app.ui.components.ThemePreviewCard
 import org.unative.app.ui.components.consoleFocusable
+import org.unative.app.ui.state.GpuDriverDownloader
+import org.unative.app.ui.state.RemoteDriverRelease
 import org.unative.app.ui.theme.LocalUNativeColors
 import org.unative.app.ui.theme.UNativeAccentGreen
 import org.unative.app.ui.theme.UNativeCyan
@@ -89,6 +98,7 @@ fun SettingsScreen(
     onShowControllerHintsChanged: (Boolean) -> Unit = {},
     onSettingsChanged: (UNativeSettings) -> Unit,
     onInstallDriverZipClick: () -> Unit,
+    onDriverDownloadedAndInstalled: (InstalledGpuDriver) -> Unit = {},
     onDeleteDriverClick: (InstalledGpuDriver) -> Unit,
     onAddGameFolderClick: () -> Unit,
     onRemoveGameFolderClick: (String) -> Unit,
@@ -101,6 +111,7 @@ fun SettingsScreen(
     val config = LocalConfiguration.current
     val isWide = config.screenWidthDp >= 680
     var activeCategory by remember { mutableStateOf(SettingsCategory.STORAGE) }
+    var showDriverDownloader by remember { mutableStateOf(false) }
 
     if (isWide) {
         // Landscape Handheld / Tablet Wii U-style 2-pane Settings layout
@@ -201,6 +212,7 @@ fun SettingsScreen(
                     onShowControllerHintsChanged = onShowControllerHintsChanged,
                     onSettingsChanged = onSettingsChanged,
                     onInstallDriverZipClick = onInstallDriverZipClick,
+                    onOpenDriverDownloaderClick = { showDriverDownloader = true },
                     onDeleteDriverClick = onDeleteDriverClick,
                     onAddGameFolderClick = onAddGameFolderClick,
                     onRemoveGameFolderClick = onRemoveGameFolderClick,
@@ -258,6 +270,7 @@ fun SettingsScreen(
                     onShowControllerHintsChanged = onShowControllerHintsChanged,
                     onSettingsChanged = onSettingsChanged,
                     onInstallDriverZipClick = onInstallDriverZipClick,
+                    onOpenDriverDownloaderClick = { showDriverDownloader = true },
                     onDeleteDriverClick = onDeleteDriverClick,
                     onAddGameFolderClick = onAddGameFolderClick,
                     onRemoveGameFolderClick = onRemoveGameFolderClick,
@@ -267,6 +280,245 @@ fun SettingsScreen(
                     onShareLogsClick = onShareLogsClick
                 )
                 Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+
+    if (showDriverDownloader) {
+        DriverDownloaderDialog(
+            onDriverInstalled = { drv ->
+                onDriverDownloadedAndInstalled(drv)
+                showDriverDownloader = false
+            },
+            onDismiss = { showDriverDownloader = false }
+        )
+    }
+}
+
+@Composable
+private fun DriverDownloaderDialog(
+    onDriverInstalled: (InstalledGpuDriver) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalUNativeColors.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val sources = remember { GpuDriverDownloader.defaultSources }
+    var selectedSourceIdx by remember { mutableIntStateOf(0) }
+    var releases by remember { mutableStateOf<List<RemoteDriverRelease>>(emptyList()) }
+    var isLoading by remember { mutableStateOf(true) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var downloadingAsset by remember { mutableStateOf<String?>(null) }
+    var downloadProgress by remember { mutableFloatStateOf(0f) }
+
+    fun loadSource(idx: Int) {
+        selectedSourceIdx = idx
+        isLoading = true
+        errorMessage = null
+        scope.launch {
+            val res = GpuDriverDownloader.fetchReleases(sources[idx])
+            isLoading = false
+            res.onSuccess { list ->
+                releases = list
+                if (list.isEmpty()) errorMessage = "No .zip driver packages found in this repository."
+            }.onFailure { err ->
+                releases = emptyList()
+                errorMessage = err.message ?: "Unable to fetch releases. Check internet connection."
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        loadSource(0)
+    }
+
+    Dialog(onDismissRequest = { if (downloadingAsset == null) onDismiss() }) {
+        ConsoleGlassCard(
+            modifier = Modifier
+                .widthIn(min = 340.dp, max = 580.dp)
+                .heightIn(max = 520.dp),
+            cornerRadius = 22.dp,
+            elevated = true,
+            contentPadding = PaddingValues(20.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Download GPU Drivers", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                    Text("Open-source Adreno Mesa Turnip releases", fontSize = 11.5.sp, color = palette.textSecondary)
+                }
+                Box(
+                    modifier = Modifier
+                        .consoleFocusable(
+                            cornerRadius = 8.dp,
+                            enabled = downloadingAsset == null,
+                            onClick = onDismiss
+                        )
+                        .padding(4.dp)
+                ) {
+                    Icon(Icons.Rounded.Close, "Close", tint = palette.textSecondary, modifier = Modifier.size(18.dp))
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            // Source repository tabs
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                sources.forEachIndexed { idx, src ->
+                    ConsoleSecondaryButton(
+                        text = src.label,
+                        selected = selectedSourceIdx == idx,
+                        enabled = downloadingAsset == null,
+                        onClick = { loadSource(idx) }
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+            HorizontalDivider(color = palette.divider)
+            Spacer(Modifier.height(10.dp))
+
+            if (downloadingAsset != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Downloading ${downloadingAsset.orEmpty()}",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    LinearProgressIndicator(
+                        progress = { downloadProgress },
+                        color = palette.accentPrimary,
+                        trackColor = palette.glassCardSubtle,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                    )
+                    Text(
+                        text = "${(downloadProgress * 100).toInt()}%",
+                        fontSize = 12.sp,
+                        color = palette.textSecondary
+                    )
+                }
+            } else if (isLoading) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(180.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            color = palette.accentPrimary,
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier.size(28.dp)
+                        )
+                        Text("Loading releases from GitHub...", fontSize = 12.5.sp, color = palette.textSecondary)
+                    }
+                }
+            } else if (errorMessage != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = errorMessage.orEmpty(),
+                        fontSize = 12.5.sp,
+                        color = palette.accentDanger
+                    )
+                    ConsoleSecondaryButton(
+                        text = "Retry",
+                        onClick = { loadSource(selectedSourceIdx) },
+                        leadingIcon = { Icon(Icons.Rounded.Refresh, null, Modifier.size(15.dp)) }
+                    )
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    releases.forEach { rel ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(palette.glassCardSubtle)
+                                .border(1.dp, palette.glassBorder, RoundedCornerShape(14.dp))
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                Text(
+                                    text = rel.releaseName,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = listOf(
+                                        rel.assetName,
+                                        rel.publishedDate,
+                                        if (rel.sizeBytes > 0L) StorageManager.formatBytes(rel.sizeBytes) else ""
+                                    ).filter { it.isNotBlank() }.joinToString(" • "),
+                                    fontSize = 11.sp,
+                                    color = palette.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            ConsolePrimaryButton(
+                                text = "Get",
+                                onClick = {
+                                    downloadingAsset = rel.assetName
+                                    downloadProgress = 0.02f
+                                    errorMessage = null
+                                    scope.launch {
+                                        val res = GpuDriverDownloader.downloadAndInstall(
+                                            context = context,
+                                            release = rel,
+                                            onProgress = { p -> downloadProgress = p }
+                                        )
+                                        downloadingAsset = null
+                                        res.onSuccess { installed ->
+                                            onDriverInstalled(installed)
+                                        }.onFailure { err ->
+                                            errorMessage = err.message ?: "Failed to install downloaded driver."
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -286,6 +538,7 @@ private fun SettingsCategoryBody(
     onShowControllerHintsChanged: (Boolean) -> Unit,
     onSettingsChanged: (UNativeSettings) -> Unit,
     onInstallDriverZipClick: () -> Unit,
+    onOpenDriverDownloaderClick: () -> Unit,
     onDeleteDriverClick: (InstalledGpuDriver) -> Unit,
     onAddGameFolderClick: () -> Unit,
     onRemoveGameFolderClick: (String) -> Unit,
@@ -481,16 +734,23 @@ private fun SettingsCategoryBody(
                     Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                         Text("Custom GPU Driver (Mesa Turnip)", fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                         Text(
-                            "Install Turnip .zip driver packages via libadrenotools.",
+                            "Download Turnip drivers directly or install a local .zip package.",
                             fontSize = 12.sp,
                             color = palette.textSecondary
                         )
                     }
-                    ConsolePrimaryButton(
-                        text = "Install .zip",
-                        onClick = onInstallDriverZipClick,
-                        leadingIcon = { Icon(Icons.Rounded.Add, null, Modifier.size(16.dp)) }
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ConsoleSecondaryButton(
+                            text = "Install .zip",
+                            onClick = onInstallDriverZipClick,
+                            leadingIcon = { Icon(Icons.Rounded.Add, null, Modifier.size(15.dp)) }
+                        )
+                        ConsolePrimaryButton(
+                            text = "Download",
+                            onClick = onOpenDriverDownloaderClick,
+                            leadingIcon = { Icon(Icons.Rounded.CloudDownload, null, Modifier.size(16.dp)) }
+                        )
+                    }
                 }
 
                 Spacer(Modifier.height(12.dp))
