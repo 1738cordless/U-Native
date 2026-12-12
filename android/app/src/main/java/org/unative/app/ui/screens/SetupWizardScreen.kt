@@ -64,6 +64,7 @@ fun SetupWizardScreen(
     storageVolumes: List<StorageVolumeOption>,
     selectedStorageVolumeId: String,
     controllerConnected: Boolean,
+    showControllerHints: Boolean = false,
     onSelectTheme: (AppThemeMode) -> Unit,
     onSelectGameFolder: () -> Unit,
     onRemoveGameFolder: (String) -> Unit,
@@ -208,9 +209,9 @@ fun SetupWizardScreen(
                     .height(44.dp)
             )
 
-            if (controllerConnected) {
+            if (showControllerHints && controllerConnected) {
                 Text(
-                    text = "D-Pad to select  •  A Confirm  •  B Back",
+                    text = "D-Pad Navigate  •  A Confirm  •  B Back",
                     fontSize = 11.sp,
                     color = palette.textMuted
                 )

@@ -1,32 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Pure geometric architectural U Native emblem — razor-sharp vector, zero raster artifacts -->
+<!-- Pure geometric U emblem centered inside Android's 66dp circular adaptive safe zone -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-
-    <!-- Main geometric U body with clean rounded terminals -->
     <path
-        android:pathData="M36,31 C36,29.34 37.34,28 39,28 L44.5,28 C46.16,28 47.5,29.34 47.5,31 L47.5,56.5 C47.5,61.6 50.4,65 54,65 C57.6,65 60.5,61.6 60.5,56.5 L60.5,31 C60.5,29.34 61.84,28 63.5,28 L69,28 C70.66,28 72,29.34 72,31 L72,56.8 C72,68.4 64.4,76.8 54,76.8 C43.6,76.8 36,68.4 36,56.8 Z">
+        android:pathData="M36.5,33.5 C36.5,31.57 38.07,30 40,30 L44,30 C45.93,30 47.5,31.57 47.5,33.5 L47.5,56.5 C47.5,61.2 50.3,64.5 54,64.5 C57.7,64.5 60.5,61.2 60.5,56.5 L60.5,33.5 C60.5,31.57 62.07,30 64,30 L68,30 C69.93,30 71.5,31.57 71.5,33.5 L71.5,56.8 C71.5,67.8 64.1,75.8 54,75.8 C43.9,75.8 36.5,67.8 36.5,56.8 Z">
         <aapt:attr name="android:fillColor">
             <gradient
-                android:startX="36"
-                android:startY="28"
-                android:endX="72"
-                android:endY="76.8"
+                android:startX="54"
+                android:startY="30"
+                android:endX="54"
+                android:endY="75.8"
                 android:type="linear">
-                <item android:color="#FF00A6E6" android:offset="0.0" />
-                <item android:color="#FF0084CC" android:offset="0.55" />
-                <item android:color="#FF0067A8" android:offset="1.0" />
+                <item android:color="#FF00B4F0" android:offset="0.0" />
+                <item android:color="#FF008ED6" android:offset="0.55" />
+                <item android:color="#FF006FB3" android:offset="1.0" />
             </gradient>
         </aapt:attr>
     </path>
-
-    <!-- Subtle crisp architectural accent bar on the inner-right stem for clean depth -->
-    <path
-        android:fillColor="#FF38C4FA"
-        android:fillAlpha="0.32"
-        android:pathData="M60.5,31 C60.5,29.34 61.84,28 63.5,28 L66.2,28 L66.2,56.8 C66.2,63.8 61.1,69.6 54,69.6 C54,69.6 60.5,67.2 60.5,56.5 Z" />
 </vector>

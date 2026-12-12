@@ -60,6 +60,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private var showBuildLocationDialogState = mutableStateOf(false)
     private var pendingBuildGameState = mutableStateOf<WuaGameEntry?>(null)
     private var setupCompletedState = mutableStateOf(false)
+    private var showControllerHintsState = mutableStateOf(false)
     private var controllerConnectedState = mutableStateOf(false)
     private var controllerNameState = mutableStateOf<String?>(null)
     private var activeCompiledPath: String? = null
@@ -92,6 +93,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
 
         loadSavedSettings()
         setupCompletedState.value = prefs.getBoolean("setup_completed", false)
+        showControllerHintsState.value = prefs.getBoolean("show_controller_hints", false)
         buildHistoryState.value = BuildHistoryStore.getHistory(this)
         playtimeState.value = PlaytimeStore.getAll(this)
 
@@ -107,6 +109,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             UNativeAppShell(
                 settings = settings,
                 setupCompleted = setupCompletedState.value,
+                showControllerHints = showControllerHintsState.value,
                 currentTab = currentTabState.intValue,
                 games = gamesState.value,
                 selectedGame = selectedGameState.value,
@@ -137,6 +140,10 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     val updated = settingsState.value.copy(themeMode = mode)
                     settingsState.value = updated
                     saveSettings(updated)
+                },
+                onShowControllerHintsChanged = { enabled ->
+                    showControllerHintsState.value = enabled
+                    prefs.edit().putBoolean("show_controller_hints", enabled).apply()
                 },
                 onCompleteSetup = {
                     prefs.edit().putBoolean("setup_completed", true).apply()
@@ -568,6 +575,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             putExtra("title_name", game.titleName)
             putExtra("title_id", game.titleId)
             putExtra("theme_mode", s.themeMode.id)
+            putExtra("show_controller_hints", showControllerHintsState.value)
             putExtra("res_scale", s.resolutionScale)
             putExtra("vsync", s.vsyncEnabled)
             putExtra("screen_mode", s.screenMode.nativeValue)

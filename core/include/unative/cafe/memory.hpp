@@ -17,8 +17,8 @@ public:
     static constexpr uint32_t CODE_BASE   = 0x02000000u;
     static constexpr uint32_t DATA_BASE   = 0x10000000u;
     static constexpr uint32_t HEAP_BASE   = 0x18000000u;
-    static constexpr uint32_t STACK_TOP   = 0x28000000u;
-    static constexpr uint32_t STACK_SIZE  = 2u * 1024u * 1024u; // 2 MiB default main stack
+    static constexpr uint32_t STACK_TOP   = 0x50000000u;
+    static constexpr uint32_t STACK_SIZE  = 4u * 1024u * 1024u; // 4 MiB main stack (disjoint from MEM2 heap)
 
     struct Region {
         uint32_t vaddr = 0;

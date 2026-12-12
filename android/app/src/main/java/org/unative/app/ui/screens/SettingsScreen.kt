@@ -85,6 +85,8 @@ fun SettingsScreen(
     cacheSizeBytes: Long,
     controllerConnected: Boolean = false,
     controllerName: String? = null,
+    showControllerHints: Boolean = false,
+    onShowControllerHintsChanged: (Boolean) -> Unit = {},
     onSettingsChanged: (UNativeSettings) -> Unit,
     onInstallDriverZipClick: () -> Unit,
     onDeleteDriverClick: (InstalledGpuDriver) -> Unit,
@@ -195,6 +197,8 @@ fun SettingsScreen(
                     cacheSizeBytes = cacheSizeBytes,
                     controllerConnected = controllerConnected,
                     controllerName = controllerName,
+                    showControllerHints = showControllerHints,
+                    onShowControllerHintsChanged = onShowControllerHintsChanged,
                     onSettingsChanged = onSettingsChanged,
                     onInstallDriverZipClick = onInstallDriverZipClick,
                     onDeleteDriverClick = onDeleteDriverClick,
@@ -250,6 +254,8 @@ fun SettingsScreen(
                     cacheSizeBytes = cacheSizeBytes,
                     controllerConnected = controllerConnected,
                     controllerName = controllerName,
+                    showControllerHints = showControllerHints,
+                    onShowControllerHintsChanged = onShowControllerHintsChanged,
                     onSettingsChanged = onSettingsChanged,
                     onInstallDriverZipClick = onInstallDriverZipClick,
                     onDeleteDriverClick = onDeleteDriverClick,
@@ -276,6 +282,8 @@ private fun SettingsCategoryBody(
     cacheSizeBytes: Long,
     controllerConnected: Boolean,
     controllerName: String?,
+    showControllerHints: Boolean,
+    onShowControllerHintsChanged: (Boolean) -> Unit,
     onSettingsChanged: (UNativeSettings) -> Unit,
     onInstallDriverZipClick: () -> Unit,
     onDeleteDriverClick: (InstalledGpuDriver) -> Unit,
@@ -696,6 +704,17 @@ private fun SettingsCategoryBody(
                     text = "Match System Theme",
                     selected = settings.themeMode == AppThemeMode.SYSTEM,
                     onClick = { onSettingsChanged(settings.copy(themeMode = AppThemeMode.SYSTEM)) }
+                )
+
+                Spacer(Modifier.height(10.dp))
+                HorizontalDivider(color = palette.divider)
+                Spacer(Modifier.height(8.dp))
+
+                ConsoleToggleRow(
+                    title = "Show Controller Hints",
+                    subtitle = "Display on-screen button prompt strips when a gamepad is connected",
+                    checked = showControllerHints,
+                    onCheckedChange = onShowControllerHintsChanged
                 )
             }
 

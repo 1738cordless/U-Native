@@ -15,10 +15,9 @@ import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.BatteryFull
 import androidx.compose.material.icons.rounded.BatteryStd
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.SportsEsports
-import androidx.compose.material.icons.rounded.ViewModule
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -95,24 +94,23 @@ private fun readSystemStatus(context: Context): SystemStatusSnapshot {
     )
 }
 
-enum class MainNavTab(val index: Int, val label: String, val icon: ImageVector) {
-    LIBRARY(0, "Library", Icons.Rounded.ViewModule),
-    BUILDS(1, "Builds", Icons.Rounded.Memory),
-    SETTINGS(2, "Settings", Icons.Rounded.Settings)
+enum class MainNavTab(
+    val index: Int,
+    val label: String,
+    val icon: ImageVector,
+    val accentColor: Color
+) {
+    LIBRARY(0, "Library", Icons.Rounded.GridView, Color(0xFF0091D5)),
+    BUILDS(1, "Builds", Icons.Rounded.Memory, Color(0xFF16A874)),
+    SETTINGS(2, "Settings", Icons.Rounded.Settings, Color(0xFF5D6D82))
 }
 
 /**
- * Clean, minimal console status & navigation header modeled after the user's handheld reference:
- * Left floating clock/date pill, center segmented tab bar, right battery/controller pill.
+ * Airy, uncluttered top status bar matching Reference Image 2:
+ * Left floating Clock & Date pill, right floating Battery pill. Zero center crowding.
  */
 @Composable
-fun ConsoleTopBar(
-    currentTab: Int,
-    isBuilding: Boolean,
-    controllerConnected: Boolean,
-    controllerName: String?,
-    showCenterTabs: Boolean,
-    onSelectTab: (Int) -> Unit,
+fun ConsoleTopStatusRow(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalUNativeColors.current
@@ -121,26 +119,27 @@ fun ConsoleTopBar(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(horizontal = 18.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Left: Clean Clock & Date Pill
+        // Left: Clean Floating Clock & Date Pill
         Column(
             modifier = Modifier
-                .shadow(4.dp, RoundedCornerShape(16.dp), ambientColor = Color.Black.copy(alpha = 0.08f))
-                .clip(RoundedCornerShape(16.dp))
+                .widthIn(min = 96.dp)
+                .shadow(4.dp, RoundedCornerShape(18.dp), ambientColor = Color.Black.copy(alpha = 0.08f))
+                .clip(RoundedCornerShape(18.dp))
                 .background(palette.pillBackground)
-                .border(1.dp, palette.glassBorder, RoundedCornerShape(16.dp))
-                .padding(horizontal = 14.dp, vertical = 6.dp),
+                .border(1.dp, palette.glassBorder, RoundedCornerShape(18.dp))
+                .padding(horizontal = 16.dp, vertical = 7.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
                 text = status.timeText,
-                fontSize = 14.sp,
+                fontSize = 15.sp,
                 fontWeight = FontWeight.Bold,
                 color = palette.textPrimary,
-                lineHeight = 16.sp
+                lineHeight = 17.sp
             )
             Text(
                 text = status.dateText,
@@ -150,124 +149,185 @@ fun ConsoleTopBar(
             )
         }
 
-        // Center: Clean Segmented Navigation Capsule (landscape / tablet)
-        if (showCenterTabs) {
-            ConsoleTabCapsule(
-                currentTab = currentTab,
-                isBuilding = isBuilding,
-                showBumperHints = controllerConnected,
-                onSelectTab = onSelectTab
-            )
-        }
-
-        // Right: Battery & Controller Status Pill
-        Row(
+        // Right: Clean Floating Battery Pill
+        Column(
             modifier = Modifier
-                .shadow(4.dp, RoundedCornerShape(16.dp), ambientColor = Color.Black.copy(alpha = 0.08f))
-                .clip(RoundedCornerShape(16.dp))
+                .widthIn(min = 96.dp)
+                .shadow(4.dp, RoundedCornerShape(18.dp), ambientColor = Color.Black.copy(alpha = 0.08f))
+                .clip(RoundedCornerShape(18.dp))
                 .background(palette.pillBackground)
-                .border(1.dp, palette.glassBorder, RoundedCornerShape(16.dp))
-                .padding(horizontal = 14.dp, vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                .border(1.dp, palette.glassBorder, RoundedCornerShape(18.dp))
+                .padding(horizontal = 16.dp, vertical = 7.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            if (controllerConnected) {
-                Icon(
-                    imageVector = Icons.Rounded.SportsEsports,
-                    contentDescription = controllerName ?: "Controller Connected",
-                    tint = palette.accentSuccess,
-                    modifier = Modifier.size(18.dp)
-                )
-                Box(
-                    modifier = Modifier
-                        .width(1.dp)
-                        .height(14.dp)
-                        .background(palette.divider)
-                )
+            val batteryTint = when {
+                status.isCharging -> palette.accentSuccess
+                status.batteryPercent <= 18 -> palette.accentDanger
+                status.batteryPercent <= 35 -> UNativeAmber
+                else -> palette.accentSuccess
             }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                val batteryTint = when {
-                    status.isCharging -> palette.accentSuccess
-                    status.batteryPercent <= 18 -> palette.accentDanger
-                    status.batteryPercent <= 35 -> UNativeAmber
-                    else -> palette.accentSuccess
-                }
-                Icon(
-                    imageVector = when {
-                        status.isCharging -> Icons.Rounded.BatteryChargingFull
-                        status.batteryPercent >= 85 -> Icons.Rounded.BatteryFull
-                        else -> Icons.Rounded.BatteryStd
-                    },
-                    contentDescription = "Battery",
-                    tint = batteryTint,
-                    modifier = Modifier.size(17.dp)
-                )
-                Text(
-                    text = "${status.batteryPercent}%",
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.textPrimary
-                )
-            }
+            Icon(
+                imageVector = when {
+                    status.isCharging -> Icons.Rounded.BatteryChargingFull
+                    status.batteryPercent >= 85 -> Icons.Rounded.BatteryFull
+                    else -> Icons.Rounded.BatteryStd
+                },
+                contentDescription = "Battery",
+                tint = batteryTint,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = "${status.batteryPercent}%",
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary,
+                lineHeight = 12.sp
+            )
         }
     }
 }
 
+/**
+ * Tactile 48dp rounded-square floating icon button for the left/right console rails
+ * (modeled directly on the clean side-rail utility tiles in Reference Image 2).
+ */
 @Composable
-fun ConsoleTabCapsule(
+fun ConsoleRailIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    accentColor: Color,
+    selected: Boolean = false,
+    showBadgeDot: Boolean = false,
+    badgeColor: Color = UNativeAccentGreen,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalUNativeColors.current
+    val shape = RoundedCornerShape(16.dp)
+    val bg = if (selected) {
+        if (palette.isDark) accentColor.copy(alpha = 0.24f) else Color.White
+    } else {
+        palette.pillBackground
+    }
+
+    Box(
+        modifier = modifier
+            .size(48.dp)
+            .shadow(
+                elevation = if (selected) 7.dp else 4.dp,
+                shape = shape,
+                ambientColor = Color.Black.copy(alpha = if (palette.isDark) 0.35f else 0.10f)
+            )
+            .consoleFocusable(
+                cornerRadius = 16.dp,
+                scaleOnFocus = 1.07f,
+                isSelected = selected,
+                onClick = onClick
+            )
+            .background(bg, shape)
+            .border(
+                width = if (selected) 1.8.dp else 1.dp,
+                color = if (selected) accentColor else palette.glassBorder,
+                shape = shape
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = if (selected) accentColor else accentColor.copy(alpha = if (palette.isDark) 0.88f else 0.82f),
+            modifier = Modifier.size(23.dp)
+        )
+        if (showBadgeDot) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(badgeColor)
+                    .border(1.dp, palette.pillBackground, CircleShape)
+            )
+        }
+    }
+}
+
+/**
+ * Floating left-side vertical navigation rail for landscape / handheld displays.
+ */
+@Composable
+fun ConsoleSideNavRail(
     currentTab: Int,
     isBuilding: Boolean,
-    showBumperHints: Boolean,
+    onSelectTab: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier.padding(start = 16.dp, end = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        MainNavTab.entries.forEach { tab ->
+            ConsoleRailIconButton(
+                icon = tab.icon,
+                contentDescription = tab.label,
+                accentColor = tab.accentColor,
+                selected = currentTab == tab.index,
+                showBadgeDot = tab == MainNavTab.BUILDS && isBuilding,
+                badgeColor = UNativeAccentGreen,
+                onClick = { onSelectTab(tab.index) }
+            )
+        }
+    }
+}
+
+/**
+ * Clean, roomy bottom navigation dock for portrait phones.
+ */
+@Composable
+fun ConsoleBottomNavDock(
+    currentTab: Int,
+    isBuilding: Boolean,
     onSelectTab: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalUNativeColors.current
-
     Row(
         modifier = modifier
-            .shadow(4.dp, RoundedCornerShape(18.dp), ambientColor = Color.Black.copy(alpha = 0.08f))
-            .clip(RoundedCornerShape(18.dp))
+            .shadow(6.dp, RoundedCornerShape(22.dp), ambientColor = Color.Black.copy(alpha = 0.10f))
+            .clip(RoundedCornerShape(22.dp))
             .background(palette.glassNavBar)
-            .border(1.dp, palette.glassBorder, RoundedCornerShape(18.dp))
-            .padding(horizontal = 6.dp, vertical = 5.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+            .border(1.dp, palette.glassBorder, RoundedCornerShape(22.dp))
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        if (showBumperHints) {
-            BumperHintTag("L1")
-        }
-
         MainNavTab.entries.forEach { tab ->
             val selected = currentTab == tab.index
-            val pillShape = RoundedCornerShape(13.dp)
+            val pillShape = RoundedCornerShape(14.dp)
             Row(
                 modifier = Modifier
                     .consoleFocusable(
-                        cornerRadius = 13.dp,
-                        scaleOnFocus = 1.03f,
+                        cornerRadius = 14.dp,
+                        scaleOnFocus = 1.04f,
                         isSelected = selected,
                         onClick = { onSelectTab(tab.index) }
                     )
                     .background(
-                        color = if (selected) {
-                            palette.accentPrimary.copy(alpha = if (palette.isDark) 0.22f else 0.12f)
-                        } else Color.Transparent,
+                        color = if (selected) tab.accentColor.copy(alpha = if (palette.isDark) 0.22f else 0.12f)
+                        else Color.Transparent,
                         shape = pillShape
                     )
-                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
             ) {
                 Box {
                     Icon(
                         imageVector = tab.icon,
                         contentDescription = tab.label,
-                        tint = if (selected) palette.accentPrimary else palette.textSecondary,
-                        modifier = Modifier.size(17.dp)
+                        tint = if (selected) tab.accentColor else palette.textSecondary,
+                        modifier = Modifier.size(19.dp)
                     )
                     if (tab == MainNavTab.BUILDS && isBuilding) {
                         Box(
@@ -282,40 +342,19 @@ fun ConsoleTabCapsule(
                 }
                 Text(
                     text = tab.label,
-                    fontSize = 13.sp,
+                    fontSize = 12.5.sp,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                    color = if (selected) palette.accentPrimary else palette.textSecondary,
-                    maxLines = 1
+                    color = if (selected) tab.accentColor else palette.textSecondary
                 )
             }
         }
-
-        if (showBumperHints) {
-            BumperHintTag("R1")
-        }
     }
 }
 
-@Composable
-private fun BumperHintTag(label: String) {
-    val palette = LocalUNativeColors.current
-    Box(
-        modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(palette.glassCardSubtle)
-            .border(1.dp, palette.glassBorder, RoundedCornerShape(6.dp))
-            .padding(horizontal = 6.dp, vertical = 2.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = label,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Bold,
-            color = palette.textSecondary
-        )
-    }
-}
-
+/**
+ * Optional controller hint strip — only displayed when the user enables "Show Controller Hints"
+ * in Settings -> Appearance.
+ */
 @Composable
 fun ControllerHintStrip(
     hints: List<Pair<String, String>>,
@@ -366,7 +405,6 @@ fun ControllerHintStrip(
 
 /**
  * Compact, refined miniature Light / Dark console UI preview card.
- * Tasteful proportions that fit comfortably on both landscape handhelds and phones.
  */
 @Composable
 fun ThemePreviewCard(
@@ -398,7 +436,6 @@ fun ThemePreviewCard(
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Compact 16:9 miniature screen preview
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -415,28 +452,45 @@ fun ThemePreviewCard(
                 drawRect(bg)
 
                 val pill = if (previewDark) Color(0xFF1F2735) else Color.White
-                // Mini clock & battery pills
+                // Top-left clock & top-right battery pills
                 drawRoundRect(
                     color = pill,
-                    topLeft = Offset(size.width * 0.05f, size.height * 0.08f),
-                    size = Size(size.width * 0.20f, size.height * 0.15f),
+                    topLeft = Offset(size.width * 0.04f, size.height * 0.08f),
+                    size = Size(size.width * 0.18f, size.height * 0.14f),
                     cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
                 )
                 drawRoundRect(
                     color = pill,
-                    topLeft = Offset(size.width * 0.75f, size.height * 0.08f),
-                    size = Size(size.width * 0.20f, size.height * 0.15f),
+                    topLeft = Offset(size.width * 0.78f, size.height * 0.08f),
+                    size = Size(size.width * 0.18f, size.height * 0.14f),
                     cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
                 )
 
-                // Clean 4x2 neutral tile grid with 1st tile highlighted in sky blue
-                val cols = 4
+                // Mini side rail dots
+                for (i in 0 until 3) {
+                    val ry = size.height * (0.31f + i * 0.16f)
+                    drawRoundRect(
+                        color = pill,
+                        topLeft = Offset(size.width * 0.04f, ry),
+                        size = Size(size.width * 0.07f, size.height * 0.12f),
+                        cornerRadius = CornerRadius(2.5.dp.toPx(), 2.5.dp.toPx())
+                    )
+                    drawRoundRect(
+                        color = pill,
+                        topLeft = Offset(size.width * 0.89f, ry),
+                        size = Size(size.width * 0.07f, size.height * 0.12f),
+                        cornerRadius = CornerRadius(2.5.dp.toPx(), 2.5.dp.toPx())
+                    )
+                }
+
+                // Clean 5x2 center tile grid with 1st tile highlighted
+                val cols = 5
                 val rows = 2
-                val padX = size.width * 0.10f
-                val gapX = size.width * 0.04f
+                val padX = size.width * 0.15f
+                val gapX = size.width * 0.025f
                 val tileW = (size.width - padX * 2f - gapX * (cols - 1)) / cols
                 val tileH = size.height * 0.22f
-                val startY = size.height * 0.30f
+                val startY = size.height * 0.29f
                 val gapY = size.height * 0.08f
                 val tileColor = if (previewDark) Color(0xFF232C3C) else Color.White
                 val innerColor = if (previewDark) Color(0xFF2E3A4F) else Color(0xFFE3EBF4)
@@ -450,31 +504,31 @@ fun ThemePreviewCard(
                             color = tileColor,
                             topLeft = Offset(left, top),
                             size = Size(tileW, tileH),
-                            cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                            cornerRadius = CornerRadius(3.5.dp.toPx(), 3.5.dp.toPx())
                         )
                         drawRoundRect(
                             color = if (isFirst) UNativeCyan.copy(alpha = 0.28f) else innerColor,
-                            topLeft = Offset(left + 2.dp.toPx(), top + 2.dp.toPx()),
-                            size = Size(tileW - 4.dp.toPx(), tileH - 4.dp.toPx()),
-                            cornerRadius = CornerRadius(2.5.dp.toPx(), 2.5.dp.toPx())
+                            topLeft = Offset(left + 1.5.dp.toPx(), top + 1.5.dp.toPx()),
+                            size = Size(tileW - 3.dp.toPx(), tileH - 3.dp.toPx()),
+                            cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx())
                         )
                         if (isFirst) {
                             drawRoundRect(
                                 color = UNativeCyan,
                                 topLeft = Offset(left - 1.dp.toPx(), top - 1.dp.toPx()),
                                 size = Size(tileW + 2.dp.toPx(), tileH + 2.dp.toPx()),
-                                cornerRadius = CornerRadius(4.5.dp.toPx(), 4.5.dp.toPx()),
-                                style = Stroke(width = 1.5.dp.toPx())
+                                cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
+                                style = Stroke(width = 1.4.dp.toPx())
                             )
                         }
                     }
                 }
 
-                // Mini bottom title bar
+                // Bottom centered title pill
                 drawRoundRect(
                     color = pill,
-                    topLeft = Offset(size.width * 0.30f, size.height * 0.85f),
-                    size = Size(size.width * 0.40f, size.height * 0.09f),
+                    topLeft = Offset(size.width * 0.30f, size.height * 0.84f),
+                    size = Size(size.width * 0.40f, size.height * 0.10f),
                     cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
                 )
             }

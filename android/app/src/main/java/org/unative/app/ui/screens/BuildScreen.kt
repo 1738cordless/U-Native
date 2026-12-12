@@ -120,10 +120,19 @@ fun BuildScreen(
         }
     }
 
-    val activeStageIndex = remember(isBuilding, elapsedDeciSeconds, lastResult) {
+    val resultForSelected = remember(lastResult, selectedGame) {
+        if (lastResult != null && selectedGame != null && lastResult.titleId == selectedGame.titleId) {
+            lastResult
+        } else {
+            null
+        }
+    }
+
+    val activeStageIndex = remember(isBuilding, elapsedDeciSeconds, selectedGame, resultForSelected) {
         when {
             isBuilding -> ((elapsedDeciSeconds / 8) % PipelineStages.size)
-            lastResult?.success == true -> PipelineStages.size // all done
+            selectedGame?.isBuilt == true -> PipelineStages.size // all done for THIS game
+            resultForSelected?.success == true -> PipelineStages.size
             else -> -1
         }
     }
@@ -354,7 +363,7 @@ fun BuildScreen(
                     PipelineStepperBar(
                         isBuilding = isBuilding,
                         activeStageIndex = activeStageIndex,
-                        failed = !isBuilding && lastResult != null && !lastResult.success
+                        failed = !isBuilding && resultForSelected != null && !resultForSelected.success
                     )
 
                     Spacer(Modifier.height(14.dp))
@@ -387,7 +396,7 @@ fun BuildScreen(
                                     Icon(Icons.Rounded.Build, contentDescription = null, modifier = Modifier.size(16.dp))
                                 }
                             )
-                            if (selectedGame.isBuilt || lastResult?.success == true) {
+                            if (selectedGame.isBuilt) {
                                 ConsolePrimaryButton(
                                     text = "Launch Now",
                                     accentStart = UNativeAccentGreen,
@@ -404,8 +413,9 @@ fun BuildScreen(
                 }
             }
 
-            // Build Telemetry Result Dashboard
-            if (lastResult != null) {
+            // Build Telemetry Result Dashboard (scoped strictly to the selected game)
+            if (resultForSelected != null) {
+                val res = resultForSelected
                 ConsoleGlassCard(
                     cornerRadius = 22.dp,
                     contentPadding = PaddingValues(18.dp)
@@ -420,21 +430,21 @@ fun BuildScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Icon(
-                                imageVector = if (lastResult.success) Icons.Rounded.CheckCircle else Icons.Rounded.Error,
+                                imageVector = if (res.success) Icons.Rounded.CheckCircle else Icons.Rounded.Error,
                                 contentDescription = null,
-                                tint = if (lastResult.success) UNativeAccentGreen else UNativeCoral,
+                                tint = if (res.success) UNativeAccentGreen else UNativeCoral,
                                 modifier = Modifier.size(20.dp)
                             )
                             Text(
-                                text = if (lastResult.success) "Last Build Succeeded" else "Last Build Failed",
+                                text = if (res.success) "Build Succeeded" else "Build Failed",
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (lastResult.success) UNativeAccentGreen else UNativeCoral
+                                color = if (res.success) UNativeAccentGreen else UNativeCoral
                             )
                         }
-                        if (lastResult.titleName.isNotBlank()) {
+                        if (res.titleName.isNotBlank()) {
                             Text(
-                                text = lastResult.titleName,
+                                text = res.titleName,
                                 fontSize = 11.5.sp,
                                 color = palette.textSecondary,
                                 maxLines = 1,
@@ -445,9 +455,9 @@ fun BuildScreen(
 
                     Spacer(Modifier.height(12.dp))
 
-                    if (lastResult.success) {
-                        val cov = if (lastResult.instructions > 0) {
-                            100.0 * lastResult.decodedInstructions / lastResult.instructions
+                    if (res.success) {
+                        val cov = if (res.instructions > 0) {
+                            100.0 * res.decodedInstructions / res.instructions
                         } else 100.0
 
                         // Decode Coverage visual bar
@@ -457,7 +467,7 @@ fun BuildScreen(
                         ) {
                             Text("PowerPC Decode Coverage", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
                             Text(
-                                "${"%.2f".format(cov)}% (${lastResult.decodedInstructions}/${lastResult.instructions})",
+                                "${"%.2f".format(cov)}% (${res.decodedInstructions}/${res.instructions})",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = UNativeAccentGreen
@@ -486,19 +496,19 @@ fun BuildScreen(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            TelemetryTile("Functions", "${lastResult.functions}", UNativeCyan, Modifier.weight(1f))
-                            TelemetryTile("ARM64 Blocks", "${lastResult.nativeArm64Blocks}", UNativeAccentGreen, Modifier.weight(1f))
-                            TelemetryTile("Cafe Imports", "${lastResult.imports}", UNativeViolet, Modifier.weight(1f))
+                            TelemetryTile("Functions", "${res.functions}", UNativeCyan, Modifier.weight(1f))
+                            TelemetryTile("ARM64 Blocks", "${res.nativeArm64Blocks}", UNativeAccentGreen, Modifier.weight(1f))
+                            TelemetryTile("Cafe Imports", "${res.imports}", UNativeViolet, Modifier.weight(1f))
                             TelemetryTile(
                                 "Compile Time",
-                                formatCompileDuration(lastResult.compileTimeMs),
+                                formatCompileDuration(res.compileTimeMs),
                                 UNativeAmber,
                                 Modifier.weight(1f)
                             )
                         }
                     } else {
                         Text(
-                            text = lastResult.errorMessage ?: "Unknown compilation error.",
+                            text = res.errorMessage ?: "Unknown compilation error.",
                             fontSize = 12.5.sp,
                             color = palette.textPrimary
                         )

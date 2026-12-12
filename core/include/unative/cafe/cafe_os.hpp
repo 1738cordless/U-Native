@@ -74,6 +74,7 @@ public:
 
     void attach_wua(const WuaArchive* archive) { wua_ = archive; }
     void attach_gx2(Gx2State* gx2) { gx2_ = gx2; }
+    void set_trace_hle(bool enable) { trace_hle_ = enable; }
     using DynLoadRegistrar = std::function<uint32_t(const std::string& module_name, const std::string& symbol_name)>;
     void set_dynload_registrar(DynLoadRegistrar reg) { dynload_registrar_ = std::move(reg); }
     void set_save_directory(std::string dir) { save_dir_ = std::move(dir); }
@@ -156,6 +157,7 @@ private:
     uint32_t dynload_tls_alloc_fn_ = 0;
     uint32_t dynload_tls_free_fn_ = 0;
     bool proc_ui_running_ = true;
+    bool trace_hle_ = false;
 
     void register_coreinit();
     void register_vpad();

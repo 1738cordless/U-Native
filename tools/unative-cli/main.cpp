@@ -11,7 +11,7 @@ namespace {
 
 void print_usage() {
     std::cout
-        << "U Native CLI v0.4-alpha - Wii U (.wua) Static Recompiler & Diagnostic Tool\n"
+        << "U Native CLI v0.5-alpha - Wii U (.wua) Static Recompiler & Diagnostic Tool\n"
         << "Usage:\n"
         << "  unative-cli inspect <game.wua>                 Inspect .wua metadata, RPX imports & PPC coverage\n"
         << "  unative-cli audit   <game.wua>                 Print full unknown (op,xo) & missing Cafe OS imports\n"
@@ -142,9 +142,10 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (cmd == "run") {
+    if (cmd == "run" || cmd == "trace") {
         uint64_t max_steps = 1'000'000;
         if (argc >= 4) max_steps = std::stoull(argv[3]);
+        if (cmd == "trace") session.cafe_os_mut().set_trace_hle(true);
         unative::VulkanConfig vk_cfg{};
         session.attach_graphics(nullptr, vk_cfg);
         auto run_res = session.run(max_steps);

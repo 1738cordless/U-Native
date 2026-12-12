@@ -32,4 +32,5 @@ Use this file to coordinate changes cleanly between **Agent 1 (Core Engine & Bac
 
 - **[v0.2 Ready]** `GameEntry`, `BuildProgress`, `BuildResult`, `AppSettings`, `GpuDriverInfo`, `StorageLocation`, `ScreenMode`, and `TouchControlMode` are stable in `model/GameModels.kt`.
 - **[v0.2 Ready]** `UNativeBridge.kt` provides full diagnostic report export (`generateDiagnosticReport()`), GPU name/driver info, and build/compile progress.
-- **[v0.2 Ready]** Official branding assets live in `assets/branding/` and `android/app/src/main/res/drawable-nodpi/` (`u_native_logo.png`, `u_native_bg_dark.png`, `u_native_bg_light.png`, `ic_launcher_art.png`).
+- **[v0.5 Ready]** `UNativeBridge.getRuntimeStatus()` now exposes live `RuntimeStatus(running, halted, status, instructions, hleCalls, gx2Frames, gx2Draws, shaders, fsReads, gpu, lastReport)` via `nativeGetRuntimeStatusJson()` — ready for styling the live boot console overlay and wiring live performance counters into `InGameRightDrawerHost`.
+- **[v0.5 Fixed]** Fixed `BuildScreen.kt` bug where building one title caused `"Launch Now"` and completed pipeline status to appear for all other unbuilt titles (`lastResult` is now scoped strictly to `selectedGame.titleId`).

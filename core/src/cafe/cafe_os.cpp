@@ -240,9 +240,17 @@ void CafeOsRuntime::call_hle(const std::string& module_name, const std::string& 
                              PpcCpuState& ctx, GuestMemory& mem) {
     diag_.total_hle_calls++;
     const std::string key = module_name + "::" + symbol_name;
+    const uint32_t a3 = ctx.gpr[3], a4 = ctx.gpr[4], a5 = ctx.gpr[5];
     auto it = handlers_.find(key);
     if (it != handlers_.end()) {
         it->second(ctx, mem);
+        if (trace_hle_ && diag_.total_hle_calls <= 120) {
+            char b[160];
+            std::snprintf(b, sizeof(b), "#%llu %s(0x%X, 0x%X, 0x%X) -> 0x%X",
+                          static_cast<unsigned long long>(diag_.total_hle_calls),
+                          key.c_str(), a3, a4, a5, ctx.gpr[3]);
+            Logger::info("HLE", b);
+        }
         return;
     }
 
@@ -392,6 +400,10 @@ void CafeOsRuntime::register_coreinit() {
     // Threads, Cores, GHS C++ runtime & Synchronization
     handlers_["coreinit::OSGetCurrentThread"] = [this](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = active_thread_va_; };
     handlers_["coreinit::OSGetDefaultThread"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = MAIN_THREAD_VA; };
+    handlers_["coreinit::OSGetSystemMessageQueue"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 0xE0003800u; };
+    handlers_["coreinit::OSBlockThreadsOnExit"] = noop_void;
+    handlers_["coreinit::OSIsHomeButtonMenuEnabled"] = noop_one;
+    handlers_["coreinit::OSEnableHomeButtonMenu"] = noop_one;
     handlers_["coreinit::OSGetCoreId"]        = noop_one; // Core 1 = Wii U main app core
     handlers_["coreinit::OSGetCoreCount"]     = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 3; };
     handlers_["coreinit::OSIsMainCore"]       = noop_one;
@@ -1023,6 +1035,7 @@ void CafeOsRuntime::register_vpad() {
     };
     handlers_["vpad::VPADSetLcdMode"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 0; };
     handlers_["vpad::VPADSetButtonProcMode"] = [](PpcCpuState&, GuestMemory&) {};
+    handlers_["vpad::VPADSetBtnRepeat"] = [](PpcCpuState&, GuestMemory&) {};
     handlers_["vpad::VPADSetCrossStickEmulationParamsL"] = [](PpcCpuState&, GuestMemory&) {};
     handlers_["vpad::VPADSetCrossStickEmulationParamsR"] = [](PpcCpuState&, GuestMemory&) {};
 
@@ -1062,6 +1075,10 @@ void CafeOsRuntime::register_vpad() {
     handlers_["padscore::WPADShutdown"] = [](PpcCpuState&, GuestMemory&) {};
     handlers_["padscore::WPADGetStatus"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 3; /* WPAD_STATUS_ENABLED */ };
     handlers_["padscore::WPADProbe"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = static_cast<uint32_t>(-2); /* NO_CONTROLLER */ };
+    handlers_["padscore::WPADEnableWBC"] = [](PpcCpuState&, GuestMemory&) {};
+    handlers_["padscore::WPADDisconnect"] = [](PpcCpuState&, GuestMemory&) {};
+    handlers_["padscore::KPADReset"] = [](PpcCpuState&, GuestMemory&) {};
+    handlers_["padscore::KPADSetConnectCallback"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 0; };
     handlers_["padscore::KPADInit"] = [](PpcCpuState&, GuestMemory&) {};
     handlers_["padscore::KPADInitEx"] = [](PpcCpuState&, GuestMemory&) {};
     handlers_["padscore::WPADEnableURCC"] = [](PpcCpuState&, GuestMemory&) {};
@@ -1121,6 +1138,12 @@ void CafeOsRuntime::register_gx2() {
     };
     handlers_["gx2::GX2InitColorBufferRegs"] = noop;
     handlers_["gx2::GX2InitDepthBufferRegs"] = noop;
+    handlers_["gx2::GX2SetSurfaceSwizzle"]   = noop;
+    handlers_["gx2::GX2SetDRCConnectCallback"] = noop;
+    handlers_["gx2::GX2CalcDepthBufferHiZInfo"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+        if (ctx.gpr[4]) mem.write32(ctx.gpr[4], 0x10000u);
+        if (ctx.gpr[5]) mem.write32(ctx.gpr[5], 0x1000u);
+    };
     handlers_["gx2::GX2InitTextureRegs"]     = noop;
     handlers_["gx2::GX2InitSampler"]         = noop;
     handlers_["gx2::GX2SetColorBuffer"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
@@ -1389,6 +1412,10 @@ void CafeOsRuntime::register_nn_save() {
     handlers_["nn_ac::Connect__Q2_2nn2acFv"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = static_cast<uint32_t>(-1); /* offline */ };
     handlers_["nn_ac::ConnectAsync__Q2_2nn2acFv"] = handlers_["nn_ac::Connect__Q2_2nn2acFv"];
     handlers_["nn_ac::Close__Q2_2nn2acFv"] = zero;
+    handlers_["nn_ac::GetStatus__Q2_2nn2acFPQ3_2nn2ac6Status"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+        if (ctx.gpr[3]) mem.write32(ctx.gpr[3], 0); // Offline
+        ctx.gpr[3] = 0;
+    };
     handlers_["nn_ac::GetLastErrorCode__Q2_2nn2acFPUi"] = [](PpcCpuState& ctx, GuestMemory& mem) {
         if (ctx.gpr[3]) mem.write32(ctx.gpr[3], 0);
         ctx.gpr[3] = 0;

@@ -51,6 +51,42 @@ object UNativeBridge {
     )
 
     external fun nativeGetDiagnosticsReport(): String
+    external fun nativeGetRuntimeStatusJson(): String
+
+    data class RuntimeStatus(
+        val running: Boolean = false,
+        val halted: Boolean = false,
+        val status: String = "Initializing...",
+        val instructions: Long = 0L,
+        val hleCalls: Long = 0L,
+        val gx2Frames: Long = 0L,
+        val gx2Draws: Long = 0L,
+        val shaders: Long = 0L,
+        val fsReads: Long = 0L,
+        val gpu: String = "",
+        val lastReport: String = ""
+    )
+
+    fun getRuntimeStatus(): RuntimeStatus {
+        return try {
+            val js = JSONObject(nativeGetRuntimeStatusJson())
+            RuntimeStatus(
+                running = js.optBoolean("running", false),
+                halted = js.optBoolean("halted", false),
+                status = js.optString("status", ""),
+                instructions = js.optLong("instructions", 0L),
+                hleCalls = js.optLong("hleCalls", 0L),
+                gx2Frames = js.optLong("gx2Frames", 0L),
+                gx2Draws = js.optLong("gx2Draws", 0L),
+                shaders = js.optLong("shaders", 0L),
+                fsReads = js.optLong("fsReads", 0L),
+                gpu = js.optString("gpu", ""),
+                lastReport = js.optString("lastReport", "")
+            )
+        } catch (_: Exception) {
+            RuntimeStatus()
+        }
+    }
 
     // Zero-copy inspection directly from an Android SAF content:// URI (even on microSD!)
     fun inspectWuaUri(resolver: ContentResolver, uri: Uri, displayName: String): WuaGameEntry? {

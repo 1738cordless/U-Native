@@ -33,11 +33,12 @@ import org.unative.app.model.UNativeSettings
 import org.unative.app.model.WuaGameEntry
 import org.unative.app.storage.StorageManager
 import org.unative.app.storage.StorageVolumeOption
+import org.unative.app.ui.components.ConsoleBottomNavDock
 import org.unative.app.ui.components.ConsoleGlassCard
 import org.unative.app.ui.components.ConsolePrimaryButton
 import org.unative.app.ui.components.ConsoleSecondaryButton
-import org.unative.app.ui.components.ConsoleTabCapsule
-import org.unative.app.ui.components.ConsoleTopBar
+import org.unative.app.ui.components.ConsoleSideNavRail
+import org.unative.app.ui.components.ConsoleTopStatusRow
 import org.unative.app.ui.components.ControllerHintStrip
 import org.unative.app.ui.components.HorizonBackdrop
 import org.unative.app.ui.components.consoleFocusable
@@ -54,6 +55,7 @@ import org.unative.app.ui.theme.UNativeTheme
 fun UNativeAppShell(
     settings: UNativeSettings,
     setupCompleted: Boolean,
+    showControllerHints: Boolean,
     currentTab: Int,
     games: List<WuaGameEntry>,
     selectedGame: WuaGameEntry?,
@@ -75,6 +77,7 @@ fun UNativeAppShell(
     onSelectTab: (Int) -> Unit,
     onSelectGame: (WuaGameEntry) -> Unit,
     onSelectThemeMode: (AppThemeMode) -> Unit,
+    onShowControllerHintsChanged: (Boolean) -> Unit,
     onCompleteSetup: () -> Unit,
     onRerunSetup: () -> Unit,
     onSelectGameFolderClick: () -> Unit,
@@ -98,7 +101,7 @@ fun UNativeAppShell(
     onDismissBuildLocationDialog: () -> Unit
 ) {
     val config = LocalConfiguration.current
-    val showCenterTabsInTopBar = config.screenWidthDp >= 680
+    val isLandscape = config.screenWidthDp >= 640
 
     UNativeTheme(themeMode = settings.themeMode) {
         Box(
@@ -131,6 +134,7 @@ fun UNativeAppShell(
                     storageVolumes = storageVolumes,
                     selectedStorageVolumeId = settings.dataStorageVolumeId,
                     controllerConnected = controllerConnected,
+                    showControllerHints = showControllerHints,
                     onSelectTheme = onSelectThemeMode,
                     onSelectGameFolder = onSelectGameFolderClick,
                     onRemoveGameFolder = onRemoveGameFolderClick,
@@ -145,92 +149,109 @@ fun UNativeAppShell(
                         .fillMaxSize()
                         .displayCutoutPadding()
                 ) {
-                    // Console Top Status & Navigation Chrome
-                    ConsoleTopBar(
-                        currentTab = currentTab,
-                        isBuilding = isBuilding,
-                        controllerConnected = controllerConnected,
-                        controllerName = controllerName,
-                        showCenterTabs = showCenterTabsInTopBar,
-                        onSelectTab = onSelectTab
-                    )
+                    // Airy top row: ONLY floating Clock/Date pill (left) + Battery pill (right)
+                    ConsoleTopStatusRow()
 
-                    // Main Tab Content
-                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        Crossfade(
-                            targetState = currentTab,
-                            animationSpec = tween(220),
-                            label = "mainTabCrossfade"
-                        ) { tab ->
-                            when (tab) {
-                                0 -> LibraryScreen(
-                                    games = games,
-                                    statusBanner = statusBanner,
-                                    playtimeByTitleId = playtimeByTitleId,
-                                    folderCount = gameFolderUris.size,
-                                    onSelectGameFolderClick = onSelectGameFolderClick,
-                                    onImportWuaClick = onImportWuaClick,
-                                    onRescanFoldersClick = onRescanFoldersClick,
-                                    onShareLogsClick = onShareLogsClick,
-                                    onBuildClick = onBuildClick,
-                                    onPlayClick = onPlayClick,
-                                    onOpenBuildTabForGame = onOpenBuildTabForGame,
-                                    onDismissBanner = onDismissBanner
-                                )
-                                1 -> BuildScreen(
-                                    selectedGame = selectedGame,
-                                    buildLocationPath = buildLocationPath,
-                                    isBuilding = isBuilding,
-                                    lastResult = lastBuildResult,
-                                    diagnosticsText = diagnosticsText,
-                                    allGames = games,
-                                    buildHistory = buildHistory,
-                                    onSelectGame = onSelectGame,
-                                    onChangeBuildLocationClick = onChangeBuildLocationClick,
-                                    onRunBuild = onBuildClick,
-                                    onLaunchGame = onPlayClick,
-                                    onRefreshDiagnostics = onRefreshDiagnostics,
-                                    onShareLogsClick = onShareLogsClick,
-                                    onClearHistoryClick = onClearBuildHistory
-                                )
-                                else -> SettingsScreen(
-                                    settings = settings,
-                                    installedDrivers = installedDrivers,
-                                    storageVolumes = storageVolumes,
-                                    gameFolderUris = gameFolderUris,
-                                    cacheSizeBytes = cacheSizeBytes,
-                                    controllerConnected = controllerConnected,
-                                    controllerName = controllerName,
-                                    onSettingsChanged = onSettingsChanged,
-                                    onInstallDriverZipClick = onInstallDriverZipClick,
-                                    onDeleteDriverClick = onDeleteDriverClick,
-                                    onAddGameFolderClick = onSelectGameFolderClick,
-                                    onRemoveGameFolderClick = onRemoveGameFolderClick,
-                                    onClearCacheClick = onClearCacheClick,
-                                    onRescanFoldersClick = onRescanFoldersClick,
-                                    onRerunSetupClick = onRerunSetup,
-                                    onShareLogsClick = onShareLogsClick
-                                )
+                    // Main Content Area: Left Floating Icon Rail (landscape) + Tab Screen
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (isLandscape) {
+                            ConsoleSideNavRail(
+                                currentTab = currentTab,
+                                isBuilding = isBuilding,
+                                onSelectTab = onSelectTab
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                        ) {
+                            Crossfade(
+                                targetState = currentTab,
+                                animationSpec = tween(200),
+                                label = "mainTabCrossfade"
+                            ) { tab ->
+                                when (tab) {
+                                    0 -> LibraryScreen(
+                                        games = games,
+                                        statusBanner = statusBanner,
+                                        playtimeByTitleId = playtimeByTitleId,
+                                        folderCount = gameFolderUris.size,
+                                        controllerConnected = controllerConnected,
+                                        onSelectGameFolderClick = onSelectGameFolderClick,
+                                        onImportWuaClick = onImportWuaClick,
+                                        onRescanFoldersClick = onRescanFoldersClick,
+                                        onShareLogsClick = onShareLogsClick,
+                                        onBuildClick = onBuildClick,
+                                        onPlayClick = onPlayClick,
+                                        onOpenBuildTabForGame = onOpenBuildTabForGame,
+                                        onDismissBanner = onDismissBanner
+                                    )
+                                    1 -> BuildScreen(
+                                        selectedGame = selectedGame,
+                                        buildLocationPath = buildLocationPath,
+                                        isBuilding = isBuilding,
+                                        lastResult = lastBuildResult,
+                                        diagnosticsText = diagnosticsText,
+                                        allGames = games,
+                                        buildHistory = buildHistory,
+                                        onSelectGame = onSelectGame,
+                                        onChangeBuildLocationClick = onChangeBuildLocationClick,
+                                        onRunBuild = onBuildClick,
+                                        onLaunchGame = onPlayClick,
+                                        onRefreshDiagnostics = onRefreshDiagnostics,
+                                        onShareLogsClick = onShareLogsClick,
+                                        onClearHistoryClick = onClearBuildHistory
+                                    )
+                                    else -> SettingsScreen(
+                                        settings = settings,
+                                        installedDrivers = installedDrivers,
+                                        storageVolumes = storageVolumes,
+                                        gameFolderUris = gameFolderUris,
+                                        cacheSizeBytes = cacheSizeBytes,
+                                        controllerConnected = controllerConnected,
+                                        controllerName = controllerName,
+                                        showControllerHints = showControllerHints,
+                                        onShowControllerHintsChanged = onShowControllerHintsChanged,
+                                        onSettingsChanged = onSettingsChanged,
+                                        onInstallDriverZipClick = onInstallDriverZipClick,
+                                        onDeleteDriverClick = onDeleteDriverClick,
+                                        onAddGameFolderClick = onSelectGameFolderClick,
+                                        onRemoveGameFolderClick = onRemoveGameFolderClick,
+                                        onClearCacheClick = onClearCacheClick,
+                                        onRescanFoldersClick = onRescanFoldersClick,
+                                        onRerunSetupClick = onRerunSetup,
+                                        onShareLogsClick = onShareLogsClick
+                                    )
+                                }
                             }
                         }
                     }
 
-                    // Bottom Dock: Portrait floating tab capsule OR Landscape controller shortcut strip
-                    if (!showCenterTabsInTopBar) {
+                    // Portrait bottom navigation dock
+                    if (!isLandscape) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(bottom = 10.dp, top = 4.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            ConsoleTabCapsule(
+                            ConsoleBottomNavDock(
                                 currentTab = currentTab,
                                 isBuilding = isBuilding,
-                                showBumperHints = controllerConnected,
                                 onSelectTab = onSelectTab
                             )
                         }
-                    } else if (controllerConnected) {
+                    }
+
+                    // Opt-in Controller Hints Strip (OFF by default; toggleable in Settings -> Appearance)
+                    if (showControllerHints && controllerConnected) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -239,9 +260,9 @@ fun UNativeAppShell(
                         ) {
                             ControllerHintStrip(
                                 hints = when (currentTab) {
-                                    0 -> listOf("D-Pad" to "Browse", "A" to "Play / Build", "L1/R1" to "Switch Tab")
-                                    1 -> listOf("D-Pad" to "Navigate", "A" to "Select", "L1/R1" to "Switch Tab")
-                                    else -> listOf("D-Pad" to "Adjust", "A" to "Toggle", "L1/R1" to "Switch Tab")
+                                    0 -> listOf("D-Pad" to "Browse", "A" to "Play / Build", "X" to "Details", "L1/R1" to "Tabs")
+                                    1 -> listOf("D-Pad" to "Navigate", "A" to "Select", "L1/R1" to "Tabs")
+                                    else -> listOf("D-Pad" to "Adjust", "A" to "Toggle", "L1/R1" to "Tabs")
                                 }
                             )
                         }
@@ -249,7 +270,6 @@ fun UNativeAppShell(
                 }
             }
 
-            // Polished Ceramic-Glass Build Location Dialog
             if (showBuildLocationDialog) {
                 BuildLocationDialog(
                     volumes = storageVolumes,
@@ -277,9 +297,9 @@ private fun BuildLocationDialog(
     Dialog(onDismissRequest = onDismiss) {
         ConsoleGlassCard(
             modifier = Modifier.widthIn(min = 310.dp, max = 480.dp),
-            cornerRadius = 24.dp,
+            cornerRadius = 22.dp,
             elevated = true,
-            contentPadding = PaddingValues(22.dp)
+            contentPadding = PaddingValues(20.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -288,7 +308,7 @@ private fun BuildLocationDialog(
                 Icon(Icons.Rounded.SdStorage, null, tint = palette.accentPrimary, modifier = Modifier.size(22.dp))
                 Text(
                     text = "Choose Build Storage",
-                    fontSize = 18.sp,
+                    fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
                     color = palette.textPrimary
                 )
@@ -306,18 +326,18 @@ private fun BuildLocationDialog(
                     val isSelected = selectedVolumeId == vol.id ||
                         (selectedVolumeId.isBlank() && vol.isRemovableSdCard) ||
                         (selectedVolumeId.isBlank() && volumes.size == 1)
-                    val shape = RoundedCornerShape(15.dp)
+                    val shape = RoundedCornerShape(14.dp)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .consoleFocusable(
-                                cornerRadius = 15.dp,
+                                cornerRadius = 14.dp,
                                 scaleOnFocus = 1.02f,
                                 isSelected = isSelected,
                                 onClick = { onSelectVolume(vol.id) }
                             )
                             .background(
-                                if (isSelected) palette.accentPrimary.copy(alpha = if (palette.isDark) 0.18f else 0.12f)
+                                if (isSelected) palette.accentPrimary.copy(alpha = if (palette.isDark) 0.18f else 0.10f)
                                 else palette.glassCardSubtle,
                                 shape
                             )

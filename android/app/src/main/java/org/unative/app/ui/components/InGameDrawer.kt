@@ -64,6 +64,7 @@ fun BoxScope.InGameRightDrawerHost(
     priorTotalPlaytimeSeconds: Long,
     controllerConnected: Boolean,
     controllerName: String?,
+    showControllerHints: Boolean = false,
     screenMode: ScreenMode,
     overlayMode: OverlayVisibilityMode,
     gyroEnabled: Boolean,
@@ -377,7 +378,7 @@ fun BoxScope.InGameRightDrawerHost(
                 leadingIcon = { Icon(Icons.AutoMirrored.Rounded.ExitToApp, null, Modifier.size(16.dp)) }
             )
 
-            if (controllerConnected) {
+            if (showControllerHints && controllerConnected) {
                 ControllerHintStrip(
                     hints = listOf("A" to "Select", "B" to "Resume"),
                     modifier = Modifier.align(Alignment.CenterHorizontally)

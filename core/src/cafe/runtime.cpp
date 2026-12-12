@@ -143,7 +143,7 @@ std::string UNativeSession::generate_full_diagnostic_report() const {
 
     std::ostringstream out;
     out << "============================================================\n";
-    out << " U NATIVE DIAGNOSTIC REPORT (v0.4-alpha)\n";
+    out << " U NATIVE DIAGNOSTIC REPORT (v0.5-alpha)\n";
     out << "============================================================\n\n";
 
     out << "[1] TITLE METADATA (.wua)\n";
@@ -252,6 +252,35 @@ VoidResult UNativeSession::run(uint64_t max_steps) {
         return VoidResult::err("No RPX entry point loaded");
     }
     stop_requested_.store(false);
+
+    // Cafe OS loader calls exported __preinit_user(&mem1Heap, &fgHeap, &mem2Heap) before _start.
+    // Unity and custom-allocator Wii U titles rely on this to initialize their MEM1/MEM2 pools!
+    for (const auto& exp : rpx_.exports) {
+        if (exp.symbol_name == "__preinit_user" && !exp.is_data && exp.vaddr != 0) {
+            constexpr uint32_t PREINIT_ARGS_VA = 0xE0003000u;
+            memory_.write32(PREINIT_ARGS_VA + 0x0, 0xF4000000u); // MEM1 base heap handle
+            memory_.write32(PREINIT_ARGS_VA + 0x4, 0xE0004000u); // FG base heap handle
+            memory_.write32(PREINIT_ARGS_VA + 0x8, 0x18000000u); // MEM2 base heap handle
+            cpu_.gpr[3] = PREINIT_ARGS_VA + 0x0;
+            cpu_.gpr[4] = PREINIT_ARGS_VA + 0x4;
+            cpu_.gpr[5] = PREINIT_ARGS_VA + 0x8;
+            Logger::info("Runtime", "Executing RPX __preinit_user at 0x" + [&] {
+                char b[16]; std::snprintf(b, sizeof(b), "%08X", exp.vaddr); return std::string(b);
+            }());
+            auto pre_res = aot_.execute(exp.vaddr, cpu_, memory_, cafe_os_, 2'000'000);
+            if (!pre_res) {
+                Logger::warn("Runtime", "__preinit_user ended with: " + pre_res.error_message);
+            }
+            // Reset stack & entry args for main _start
+            cpu_.gpr[1] = GuestMemory::STACK_TOP - 64;
+            cpu_.gpr[3] = 0;
+            cpu_.gpr[4] = 0;
+            cpu_.gpr[5] = 0;
+            cpu_.halted = false;
+            break;
+        }
+    }
+
     return aot_.execute(rpx_.entry_point, cpu_, memory_, cafe_os_, max_steps);
 }
 

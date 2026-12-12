@@ -16,11 +16,33 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -78,6 +100,7 @@ class GameActivity : ComponentActivity(), SensorEventListener {
         val themeMode = AppThemeMode.entries.firstOrNull {
             it.id == intent.getIntExtra("theme_mode", AppThemeMode.DARK.id)
         } ?: AppThemeMode.DARK
+        val showControllerHints = intent.getBooleanExtra("show_controller_hints", false)
         val resScale = intent.getFloatExtra("res_scale", 1.0f)
         val vsync = intent.getBooleanExtra("vsync", true)
         val initialScreenMode = ScreenMode.entries.firstOrNull {
@@ -136,6 +159,7 @@ class GameActivity : ComponentActivity(), SensorEventListener {
             val controllerConnected by controllerConnectedState
             val controllerName by controllerNameState
             val sessionSeconds by sessionSecondsState
+            var runtimeStatus by remember { mutableStateOf(UNativeBridge.RuntimeStatus()) }
 
             // Live 1-second session playtime clock while playing
             LaunchedEffect(Unit) {
@@ -145,6 +169,14 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                         val activeRunSec = (SystemClock.elapsedRealtime() - resumeElapsedMs) / 1000L
                         sessionSecondsState.longValue = persistedSecondsThisLaunch + activeRunSec
                     }
+                }
+            }
+
+            // Poll native C++20 AOT runtime telemetry every 250ms so the user never stares at a silent black screen
+            LaunchedEffect(Unit) {
+                while (true) {
+                    runtimeStatus = UNativeBridge.getRuntimeStatus()
+                    delay(250L)
                 }
             }
 
@@ -189,7 +221,122 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                         }
                     )
 
-                    if (shouldShowTouchOverlay && !isDrawerOpen) {
+                    // Live Boot Console Overlay: stays visible only until the game swaps its first real GX2 frame.
+                    // Prevents a silent black screen while booting or if a title halts early in Alpha!
+                    if (runtimeStatus.gx2Frames == 0L && !isDrawerOpen) {
+                        val stoppedEarly = !runtimeStatus.running && (runtimeStatus.halted || runtimeStatus.instructions > 0L)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0xD9070D19))
+                                .padding(24.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .widthIn(max = 520.dp)
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(22.dp))
+                                    .background(Color(0xEE0F192E))
+                                    .border(1.dp, Color(0x5538BDF8), RoundedCornerShape(22.dp))
+                                    .padding(20.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    if (!stoppedEarly) {
+                                        CircularProgressIndicator(
+                                            color = Color(0xFF38BDF8),
+                                            strokeWidth = 3.dp,
+                                            modifier = Modifier.height(22.dp).widthIn(max = 22.dp)
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = titleName,
+                                            color = Color.White,
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = if (stoppedEarly) "Alpha Boot Stopped Before First Frame" else "Executing Native AOT Boot Pipeline...",
+                                            color = if (stoppedEarly) Color(0xFFFBBF24) else Color(0xFF38BDF8),
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+
+                                if (runtimeStatus.gpu.isNotBlank()) {
+                                    Text(
+                                        text = "GPU: ${runtimeStatus.gpu}",
+                                        color = Color(0xFF94A3B8),
+                                        fontSize = 11.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("PPC Insns: ${runtimeStatus.instructions}", color = Color(0xFFE2E8F0), fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
+                                    Text("Cafe OS: ${runtimeStatus.hleCalls}", color = Color(0xFFE2E8F0), fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
+                                    Text("WUA Files: ${runtimeStatus.fsReads}", color = Color(0xFFE2E8F0), fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
+                                }
+
+                                val detailLine = when {
+                                    stoppedEarly && runtimeStatus.status.isNotBlank() -> runtimeStatus.status
+                                    runtimeStatus.lastReport.isNotBlank() -> "> ${runtimeStatus.lastReport}"
+                                    else -> runtimeStatus.status.ifBlank { "Waiting for GX2SwapScanBuffers..." }
+                                }
+                                Text(
+                                    text = detailLine,
+                                    color = if (stoppedEarly) Color(0xFFFCA5A5) else Color(0xFFCBD5E1),
+                                    fontSize = 11.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(Color(0x88050A14))
+                                        .padding(10.dp)
+                                )
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            LogShareHelper.shareDiagnosticsLog(this@GameActivity, titleTag = titleId)
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0EA5E9)),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Share Logs", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            flushPlaytime()
+                                            finish()
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Back to Library", color = Color.White, fontSize = 12.5.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (shouldShowTouchOverlay && !isDrawerOpen && runtimeStatus.gx2Frames > 0L) {
                         GamePadOverlay(
                             opacity = overlayOpacity,
                             scale = overlayScale,
@@ -219,6 +366,7 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                         priorTotalPlaytimeSeconds = priorPlaytimeSeconds,
                         controllerConnected = controllerConnected,
                         controllerName = controllerName,
+                        showControllerHints = showControllerHints,
                         screenMode = screenMode,
                         overlayMode = overlayMode,
                         gyroEnabled = gyroOn,

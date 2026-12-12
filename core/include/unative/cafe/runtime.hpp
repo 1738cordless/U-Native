@@ -48,6 +48,11 @@ public:
     // Initializes graphics (ANativeWindow* on Android, nullptr for headless test mode).
     VoidResult attach_graphics(void* native_window, const VulkanConfig& config);
 
+    // Presents an initial clear frame immediately on startup so the swapchain is never uninitialized.
+    void present_initial_frame() {
+        if (vulkan_.is_ready()) vulkan_.present_frame(gx2_);
+    }
+
     // Executes the recompiled game entry point.
     VoidResult run(uint64_t max_steps = 10'000'000);
 
@@ -63,6 +68,7 @@ public:
     [[nodiscard]] const GuestMemory& memory() const noexcept { return memory_; }
     [[nodiscard]] const PpcCpuState& cpu() const noexcept { return cpu_; }
     [[nodiscard]] const CafeOsRuntime& cafe_os() const noexcept { return cafe_os_; }
+    [[nodiscard]] CafeOsRuntime& cafe_os_mut() noexcept { return cafe_os_; }
     [[nodiscard]] const Gx2State& gx2() const noexcept { return gx2_; }
     [[nodiscard]] const VulkanBackend& vulkan() const noexcept { return vulkan_; }
 

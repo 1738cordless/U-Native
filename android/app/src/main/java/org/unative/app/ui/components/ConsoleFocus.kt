@@ -1,8 +1,15 @@
 package org.unative.app.ui.components
 
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -20,7 +27,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
@@ -30,6 +36,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -42,28 +50,55 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.unative.app.ui.theme.LocalUNativeColors
 import org.unative.app.ui.theme.UNativeCyan
+import org.unative.app.ui.theme.UNativeCyanGlow
 
 /**
- * Clean, understated console focus modifier with crisp sky-blue selection ring
- * and subtle tactile scale. Works identically with touch, D-Pad, Stick, and A/Enter.
+ * Single shared breathing phase (0f..1f) driven once at the root and read ONLY in the GPU draw phase.
+ * Gives a silky 60/120fps breathing cyan cursor outline with zero per-tile recomposition cost on handhelds.
+ */
+val LocalCursorBreath = staticCompositionLocalOf<State<Float>> {
+    mutableFloatStateOf(0.5f)
+}
+
+@Composable
+fun ProvideCursorBreath(content: @Composable () -> Unit) {
+    val infinite = rememberInfiniteTransition(label = "sharedCursorBreath")
+    val breath = infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1550, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "cursorBreathPhase"
+    )
+    CompositionLocalProvider(LocalCursorBreath provides breath, content = content)
+}
+
+/**
+ * Handheld-optimized console focus modifier with a clean breathing cyan outline
+ * and GPU-accelerated spring lift (`graphicsLayer`). Zero layout thrashing on focus changes.
  */
 fun Modifier.consoleFocusable(
     cornerRadius: Dp = 14.dp,
-    scaleOnFocus: Float = 1.025f,
+    scaleOnFocus: Float = 1.03f,
     enabled: Boolean = true,
     isSelected: Boolean = false,
+    breatheWhenSelected: Boolean = false,
     onFocused: (() -> Unit)? = null,
     onClick: (() -> Unit)? = null
 ): Modifier = composed {
     val palette = LocalUNativeColors.current
+    val breathState = LocalCursorBreath.current
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
+    val showBreathingCursor = isFocused || (breatheWhenSelected && isSelected)
 
     val scale by animateFloatAsState(
-        targetValue = if (isFocused) scaleOnFocus else 1f,
+        targetValue = if (isFocused) scaleOnFocus else if (breatheWhenSelected && isSelected) 1.018f else 1f,
         animationSpec = spring(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessMediumLow
+            dampingRatio = Spring.DampingRatioLowBouncy,
+            stiffness = Spring.StiffnessMedium
         ),
         label = "consoleFocusScale"
     )
@@ -71,7 +106,10 @@ fun Modifier.consoleFocusable(
     val shape = RoundedCornerShape(cornerRadius)
 
     this
-        .scale(scale)
+        .graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+        }
         .onFocusChanged { state ->
             if (state.isFocused) onFocused?.invoke()
         }
@@ -93,28 +131,44 @@ fun Modifier.consoleFocusable(
         }
         .drawBehind {
             val cr = CornerRadius(cornerRadius.toPx(), cornerRadius.toPx())
-            if (isFocused) {
-                val glowPad = 4.dp.toPx()
+            if (showBreathingCursor) {
+                // Read shared breath phase strictly inside drawBehind (zero recomposition!)
+                val b = breathState.value
+                val outerSpread = (3.5f + b * 2.8f).dp.toPx()
+                val midSpread = (1.6f + b * 1.1f).dp.toPx()
+                val strokeColor = lerp(palette.focusRingPrimary, UNativeCyanGlow, b * 0.65f)
+                val outerAlpha = if (isFocused) 0.20f + b * 0.18f else 0.14f + b * 0.12f
+
+                // Soft outer breathing cyan aura (Reference Image 2 style)
                 drawRoundRect(
-                    color = palette.focusRingOuterGlow,
-                    topLeft = Offset(-glowPad, -glowPad),
-                    size = Size(size.width + glowPad * 2f, size.height + glowPad * 2f),
-                    cornerRadius = CornerRadius(cr.x + glowPad, cr.y + glowPad)
+                    color = palette.focusRingPrimary.copy(alpha = outerAlpha),
+                    topLeft = Offset(-outerSpread, -outerSpread),
+                    size = Size(size.width + outerSpread * 2f, size.height + outerSpread * 2f),
+                    cornerRadius = CornerRadius(cr.x + outerSpread, cr.y + outerSpread)
                 )
+                // Secondary tight soft bloom
                 drawRoundRect(
-                    color = palette.focusRingPrimary,
-                    topLeft = Offset(-1.5.dp.toPx(), -1.5.dp.toPx()),
-                    size = Size(size.width + 3.dp.toPx(), size.height + 3.dp.toPx()),
-                    cornerRadius = CornerRadius(cr.x + 1.5.dp.toPx(), cr.y + 1.5.dp.toPx()),
-                    style = Stroke(width = 2.5.dp.toPx())
+                    color = strokeColor.copy(alpha = 0.34f + b * 0.18f),
+                    topLeft = Offset(-midSpread, -midSpread),
+                    size = Size(size.width + midSpread * 2f, size.height + midSpread * 2f),
+                    cornerRadius = CornerRadius(cr.x + midSpread, cr.y + midSpread),
+                    style = Stroke(width = 2.dp.toPx())
+                )
+                // Crisp breathing cyan inner ring
+                drawRoundRect(
+                    color = strokeColor.copy(alpha = 0.85f + b * 0.15f),
+                    topLeft = Offset(-1.2.dp.toPx(), -1.2.dp.toPx()),
+                    size = Size(size.width + 2.4.dp.toPx(), size.height + 2.4.dp.toPx()),
+                    cornerRadius = CornerRadius(cr.x + 1.2.dp.toPx(), cr.y + 1.2.dp.toPx()),
+                    style = Stroke(width = 2.6.dp.toPx())
                 )
             } else if (isSelected) {
                 drawRoundRect(
-                    color = palette.focusRingPrimary.copy(alpha = 0.85f),
+                    color = palette.focusRingPrimary.copy(alpha = 0.78f),
                     topLeft = Offset(-1.dp.toPx(), -1.dp.toPx()),
                     size = Size(size.width + 2.dp.toPx(), size.height + 2.dp.toPx()),
                     cornerRadius = CornerRadius(cr.x + 1.dp.toPx(), cr.y + 1.dp.toPx()),
-                    style = Stroke(width = 2.2.dp.toPx())
+                    style = Stroke(width = 2.dp.toPx())
                 )
             }
         }
@@ -134,12 +188,23 @@ fun Modifier.consoleFocusable(
 }
 
 /**
- * Clean, quiet architectural dot-grid backdrop (inspired by Wii / Wii U home menus).
- * No loud neon glows or artificial orbs — just calm surface depth.
+ * Calm, handheld-optimized slow-drifting dot backdrop.
+ * Single GPU canvas pass with zero blur shaders or heavy allocations.
  */
 @Composable
 fun HorizonBackdrop(modifier: Modifier = Modifier) {
     val palette = LocalUNativeColors.current
+    val infinite = rememberInfiniteTransition(label = "chillDots")
+    val drift = infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 24_000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "dotDrift"
+    )
+
     Canvas(modifier = modifier.fillMaxSize()) {
         drawRect(
             brush = Brush.verticalGradient(
@@ -147,12 +212,16 @@ fun HorizonBackdrop(modifier: Modifier = Modifier) {
             )
         )
 
-        val step = 26.dp.toPx()
-        val dotRadius = 1.15.dp.toPx()
-        var y = step * 0.5f
-        while (y < size.height) {
-            var x = step * 0.5f
-            while (x < size.width) {
+        val step = 28.dp.toPx()
+        val dotRadius = 1.25.dp.toPx()
+        val d = drift.value
+        val offsetX = d * step
+        val offsetY = d * step * 0.5f
+
+        var y = -step + offsetY
+        while (y < size.height + step) {
+            var x = -step + offsetX
+            while (x < size.width + step) {
                 drawCircle(
                     color = palette.backdropDotColor,
                     radius = dotRadius,
@@ -166,7 +235,7 @@ fun HorizonBackdrop(modifier: Modifier = Modifier) {
 }
 
 /**
- * Clean matte ceramic surface card with subtle shadow and crisp 1dp hairline border.
+ * Clean matte ceramic surface card with subtle elevation and 1dp hairline border.
  */
 @Composable
 fun ConsoleGlassCard(
@@ -197,7 +266,7 @@ fun ConsoleGlassCard(
 }
 
 /**
- * Solid, crisp primary action button with guaranteed minimum touch/controller height.
+ * Crisp solid primary action button with guaranteed minimum height.
  */
 @Composable
 fun ConsolePrimaryButton(
@@ -217,7 +286,7 @@ fun ConsolePrimaryButton(
             .defaultMinSize(minHeight = 42.dp)
             .consoleFocusable(
                 cornerRadius = 12.dp,
-                scaleOnFocus = 1.025f,
+                scaleOnFocus = 1.03f,
                 enabled = enabled,
                 onClick = onClick
             )
@@ -271,7 +340,7 @@ fun ConsoleSecondaryButton(
             .defaultMinSize(minHeight = 40.dp)
             .consoleFocusable(
                 cornerRadius = 12.dp,
-                scaleOnFocus = 1.025f,
+                scaleOnFocus = 1.03f,
                 enabled = enabled,
                 isSelected = selected,
                 onClick = onClick

@@ -7,13 +7,13 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Build
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.History
@@ -21,9 +21,9 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
-import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SportsEsports
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -32,10 +32,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
@@ -44,9 +51,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import kotlinx.coroutines.launch
 import org.unative.app.model.WuaGameEntry
 import org.unative.app.ui.components.ConsoleGlassCard
 import org.unative.app.ui.components.ConsolePrimaryButton
+import org.unative.app.ui.components.ConsoleRailIconButton
 import org.unative.app.ui.components.ConsoleSecondaryButton
 import org.unative.app.ui.components.ConsoleStatusPill
 import org.unative.app.ui.components.consoleFocusable
@@ -55,22 +64,21 @@ import org.unative.app.ui.state.PlaytimeStore
 import org.unative.app.ui.theme.LocalUNativeColors
 import org.unative.app.ui.theme.UNativeAccentGreen
 import org.unative.app.ui.theme.UNativeAmber
-import org.unative.app.ui.theme.UNativeAzure
 import org.unative.app.ui.theme.UNativeCyan
 import org.unative.app.ui.theme.UNativeCyanGlow
 import org.unative.app.ui.theme.UNativeViolet
 import kotlin.math.abs
 
-private enum class LibraryFilter(val label: String) {
-    ALL("All"),
-    READY("Ready"),
-    UNBUILT("Needs Build")
+private enum class LibraryViewFilter(val label: String) {
+    ALL("All Titles"),
+    COMPILED("Compiled"),
+    PENDING("Not Compiled")
 }
 
-private enum class LibrarySort(val label: String) {
-    NAME("A–Z"),
-    RECENT("Recent"),
-    PLAYTIME("Most Played")
+private enum class LibrarySortOrder(val label: String) {
+    ALPHABETICAL("Alphabetical"),
+    RECENTLY_PLAYED("Recently Played"),
+    MOST_PLAYED("Most Played")
 }
 
 @Composable
@@ -79,6 +87,7 @@ fun LibraryScreen(
     statusBanner: String?,
     playtimeByTitleId: Map<String, PlaytimeStats> = emptyMap(),
     folderCount: Int = 0,
+    controllerConnected: Boolean = false,
     onSelectGameFolderClick: () -> Unit = {},
     onImportWuaClick: () -> Unit = {},
     onRescanFoldersClick: () -> Unit = {},
@@ -91,24 +100,28 @@ fun LibraryScreen(
     val palette = LocalUNativeColors.current
     val config = LocalConfiguration.current
     val isLandscape = config.screenWidthDp >= 640
+    val scope = rememberCoroutineScope()
+    val gridState = rememberLazyGridState()
+    val firstTileFocus = remember { FocusRequester() }
 
-    var activeFilter by remember { mutableStateOf(LibraryFilter.ALL) }
-    var activeSort by remember { mutableStateOf(LibrarySort.NAME) }
+    var activeFilter by remember { mutableStateOf(LibraryViewFilter.ALL) }
+    var activeSort by remember { mutableStateOf(LibrarySortOrder.ALPHABETICAL) }
     var focusedGamePath by remember { mutableStateOf<String?>(null) }
     var detailsGame by remember { mutableStateOf<WuaGameEntry?>(null) }
+    var showFilterSheet by remember { mutableStateOf(false) }
 
     val filteredGames = remember(games, activeFilter, activeSort, playtimeByTitleId) {
         val base = when (activeFilter) {
-            LibraryFilter.ALL -> games
-            LibraryFilter.READY -> games.filter { it.isBuilt }
-            LibraryFilter.UNBUILT -> games.filter { !it.isBuilt }
+            LibraryViewFilter.ALL -> games
+            LibraryViewFilter.COMPILED -> games.filter { it.isBuilt }
+            LibraryViewFilter.PENDING -> games.filter { !it.isBuilt }
         }
         when (activeSort) {
-            LibrarySort.NAME -> base.sortedBy { it.titleName.lowercase() }
-            LibrarySort.RECENT -> base.sortedByDescending {
+            LibrarySortOrder.ALPHABETICAL -> base.sortedBy { it.titleName.lowercase() }
+            LibrarySortOrder.RECENTLY_PLAYED -> base.sortedByDescending {
                 playtimeByTitleId[it.titleId]?.lastPlayedEpochMs ?: 0L
             }
-            LibrarySort.PLAYTIME -> base.sortedByDescending {
+            LibrarySortOrder.MOST_PLAYED -> base.sortedByDescending {
                 playtimeByTitleId[it.titleId]?.totalSeconds ?: 0L
             }
         }
@@ -124,266 +137,322 @@ fun LibraryScreen(
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 16.dp)
-    ) {
-        // Optional transient status toast pill
-        if (!statusBanner.isNullOrBlank()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 8.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(palette.glassCardElevated)
-                    .border(1.dp, palette.accentPrimary.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
-                    .padding(horizontal = 14.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = statusBanner,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = palette.accentPrimary,
-                    modifier = Modifier.weight(1f)
-                )
-                Box(
-                    modifier = Modifier
-                        .consoleFocusable(cornerRadius = 10.dp, onClick = onDismissBanner)
-                        .padding(4.dp)
-                ) {
-                    Icon(
-                        Icons.Rounded.Close,
-                        contentDescription = "Dismiss",
-                        tint = palette.textSecondary,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
+    // Request initial controller focus cleanly when library populates
+    LaunchedEffect(filteredGames.isNotEmpty()) {
+        if (filteredGames.isNotEmpty()) {
+            try {
+                firstTileFocus.requestFocus()
+            } catch (_: Exception) {
             }
         }
+    }
 
-        if (games.isEmpty()) {
-            // Polished Wii/Wii U-inspired Empty State — primary CTA is "Select Game Folder"!
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(bottom = 16.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                ConsoleGlassCard(
-                    modifier = Modifier.widthIn(max = 500.dp),
-                    cornerRadius = 28.dp,
-                    elevated = true,
-                    contentPadding = PaddingValues(28.dp)
+    val hasActiveFilterOrSort = activeFilter != LibraryViewFilter.ALL || activeSort != LibrarySortOrder.ALPHABETICAL
+
+    Row(
+        modifier = Modifier
+            .fillMaxSize()
+            .onPreviewKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyDown && ev.key == Key.ButtonX && selectedGame != null && detailsGame == null) {
+                    detailsGame = selectedGame
+                    true
+                } else false
+            },
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        // Center Content Column (Grid + Floating Bottom Title Pill)
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .padding(horizontal = if (isLandscape) 12.dp else 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            // Optional transient status toast
+            if (!statusBanner.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier
+                        .widthIn(max = 560.dp)
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(palette.pillBackground)
+                        .border(1.dp, palette.glassBorder, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.fillMaxWidth()
+                    Text(
+                        text = statusBanner,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.accentPrimary,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Box(
+                        modifier = Modifier
+                            .consoleFocusable(cornerRadius = 8.dp, onClick = onDismissBanner)
+                            .padding(3.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(68.dp)
-                                .clip(RoundedCornerShape(22.dp))
-                                .background(
-                                    Brush.linearGradient(
-                                        listOf(
-                                            UNativeCyanGlow.copy(alpha = 0.22f),
-                                            UNativeAzure.copy(alpha = 0.14f)
-                                        )
-                                    )
-                                )
-                                .border(1.2.dp, palette.glassBorder, RoundedCornerShape(22.dp)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.FolderOpen,
-                                contentDescription = null,
-                                tint = palette.accentPrimary,
-                                modifier = Modifier.size(36.dp)
-                            )
-                        }
-
-                        Spacer(Modifier.height(16.dp))
-
-                        Text(
-                            text = "Point U Native to Your Games",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 20.sp,
-                            color = palette.textPrimary,
-                            textAlign = TextAlign.Center
-                        )
-
-                        Spacer(Modifier.height(8.dp))
-
-                        Text(
-                            text = "Select the folder where you store your legally dumped .wua game files on internal storage or microSD. U Native discovers and streams them directly with zero file copying.",
-                            color = palette.textSecondary,
-                            fontSize = 13.sp,
-                            textAlign = TextAlign.Center,
-                            lineHeight = 19.sp
-                        )
-
-                        Spacer(Modifier.height(22.dp))
-
-                        ConsolePrimaryButton(
-                            text = "Select Game Folder",
-                            onClick = onSelectGameFolderClick,
-                            leadingIcon = {
-                                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                            }
-                        )
-
-                        Spacer(Modifier.height(10.dp))
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            ConsoleSecondaryButton(
-                                text = "Import Single .wua",
-                                onClick = onImportWuaClick,
-                                leadingIcon = {
-                                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(15.dp))
-                                }
-                            )
-                            ConsoleSecondaryButton(
-                                text = "Logs",
-                                onClick = onShareLogsClick,
-                                leadingIcon = {
-                                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(15.dp))
-                                }
-                            )
-                        }
+                        Icon(Icons.Rounded.Close, "Dismiss", tint = palette.textSecondary, modifier = Modifier.size(15.dp))
                     }
                 }
             }
-        } else {
-            // Compact Library Controls Strip (Filters + Sort + Select Game Folder)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    LibraryFilter.entries.forEach { filter ->
-                        val count = when (filter) {
-                            LibraryFilter.ALL -> games.size
-                            LibraryFilter.READY -> games.count { it.isBuilt }
-                            LibraryFilter.UNBUILT -> games.count { !it.isBuilt }
-                        }
-                        ConsoleSecondaryButton(
-                            text = "${filter.label} ($count)",
-                            selected = activeFilter == filter,
-                            onClick = { activeFilter = filter }
-                        )
-                    }
-                }
 
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    ConsoleSecondaryButton(
-                        text = activeSort.label,
-                        onClick = {
-                            val next = (activeSort.ordinal + 1) % LibrarySort.entries.size
-                            activeSort = LibrarySort.entries[next]
-                        },
-                        leadingIcon = {
-                            Icon(Icons.AutoMirrored.Rounded.Sort, contentDescription = "Sort", modifier = Modifier.size(15.dp))
-                        }
-                    )
-                    if (isLandscape) {
-                        ConsoleSecondaryButton(
-                            text = if (folderCount > 0) "Folders ($folderCount)" else "Select Game Folder",
-                            onClick = onSelectGameFolderClick,
-                            leadingIcon = {
-                                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(15.dp))
-                            }
-                        )
-                    } else {
-                        ConsoleSecondaryButton(
-                            text = "Folder",
-                            onClick = onSelectGameFolderClick,
-                            leadingIcon = {
-                                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(15.dp))
-                            }
-                        )
-                    }
-                    ConsoleSecondaryButton(
-                        text = "",
-                        onClick = onRescanFoldersClick,
-                        leadingIcon = {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "Rescan", modifier = Modifier.size(16.dp))
-                        }
-                    )
-                }
-            }
-
-            // Wii / Wii U-Inspired Beveled Glossy Square Tile Grid!
-            val gridColumns = if (isLandscape) GridCells.Fixed(5) else GridCells.Fixed(3)
-
-            if (filteredGames.isEmpty()) {
+            if (games.isEmpty()) {
+                // Clean, calm empty state centered on screen
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = "No games match the \"${activeFilter.label}\" filter.",
-                        color = palette.textSecondary,
-                        fontSize = 14.sp
-                    )
-                }
-            } else {
-                LazyVerticalGrid(
-                    columns = gridColumns,
-                    horizontalArrangement = Arrangement.spacedBy(if (isLandscape) 14.dp else 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(if (isLandscape) 14.dp else 12.dp),
-                    contentPadding = PaddingValues(top = 6.dp, bottom = 12.dp, start = 4.dp, end = 4.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                ) {
-                    items(filteredGames, key = { it.filePath }) { game ->
-                        val isSelected = selectedGame?.filePath == game.filePath
-                        val stats = playtimeByTitleId[game.titleId]
-                        GlossyChannelTile(
-                            game = game,
-                            playtimeStats = stats,
-                            isSelected = isSelected,
-                            onFocused = { focusedGamePath = game.filePath },
-                            onClick = {
-                                if (isSelected) {
-                                    // Second tap or controller A on selected tile triggers Play/Build!
-                                    if (game.isBuilt) onPlayClick(game) else onBuildClick(game)
-                                } else {
-                                    focusedGamePath = game.filePath
-                                }
+                    ConsoleGlassCard(
+                        modifier = Modifier.widthIn(max = 460.dp),
+                        cornerRadius = 22.dp,
+                        elevated = true,
+                        contentPadding = PaddingValues(26.dp)
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(56.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(palette.accentPrimary.copy(alpha = 0.12f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.FolderOpen,
+                                    contentDescription = null,
+                                    tint = palette.accentPrimary,
+                                    modifier = Modifier.size(30.dp)
+                                )
                             }
-                        )
+
+                            Spacer(Modifier.height(14.dp))
+
+                            Text(
+                                text = "Select Your Game Folder",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 19.sp,
+                                color = palette.textPrimary,
+                                textAlign = TextAlign.Center
+                            )
+
+                            Spacer(Modifier.height(6.dp))
+
+                            Text(
+                                text = "Point U Native to the folder holding your .wua files on internal storage or microSD.",
+                                color = palette.textSecondary,
+                                fontSize = 13.sp,
+                                textAlign = TextAlign.Center,
+                                lineHeight = 19.sp
+                            )
+
+                            Spacer(Modifier.height(20.dp))
+
+                            ConsolePrimaryButton(
+                                text = "Select Game Folder",
+                                onClick = onSelectGameFolderClick,
+                                modifier = Modifier.focusRequester(firstTileFocus),
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
+                                }
+                            )
+
+                            Spacer(Modifier.height(10.dp))
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                ConsoleSecondaryButton(
+                                    text = "Import Single .wua",
+                                    onClick = onImportWuaClick,
+                                    leadingIcon = { Icon(Icons.Rounded.Add, null, Modifier.size(15.dp)) }
+                                )
+                                ConsoleSecondaryButton(
+                                    text = "Logs",
+                                    onClick = onShareLogsClick,
+                                    leadingIcon = { Icon(Icons.Rounded.Share, null, Modifier.size(15.dp)) }
+                                )
+                            }
+                        }
                     }
                 }
-            }
+            } else {
+                // Portrait compact utility row (in landscape these live in the clean right rail!)
+                if (!isLandscape) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 8.dp),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ConsoleRailIconButton(
+                                icon = Icons.Rounded.FolderOpen,
+                                contentDescription = "Select Game Folder",
+                                accentColor = Color(0xFFE08B15),
+                                onClick = onSelectGameFolderClick
+                            )
+                            ConsoleRailIconButton(
+                                icon = Icons.Rounded.Tune,
+                                contentDescription = "Filter and Sort",
+                                accentColor = UNativeCyan,
+                                showBadgeDot = hasActiveFilterOrSort,
+                                badgeColor = UNativeCyan,
+                                onClick = { showFilterSheet = true }
+                            )
+                            ConsoleRailIconButton(
+                                icon = Icons.Rounded.Refresh,
+                                contentDescription = "Rescan Folders",
+                                accentColor = palette.textSecondary,
+                                onClick = onRescanFoldersClick
+                            )
+                        }
+                    }
+                }
 
-            // Bottom Floating Selected-Game Hero Pill (inspired directly by Reference Image 2!)
-            if (selectedGame != null) {
-                val stats = playtimeByTitleId[selectedGame.titleId]
-                SelectedGameHeroDock(
-                    game = selectedGame,
-                    playtimeStats = stats,
-                    onPlayClick = { onPlayClick(selectedGame) },
-                    onBuildClick = { onBuildClick(selectedGame) },
-                    onDetailsClick = { detailsGame = selectedGame },
-                    modifier = Modifier.padding(top = 4.dp, bottom = 10.dp)
+                // Spacious Console Tile Grid (5 columns landscape, 3 columns portrait — Reference Image 2 & 3 style!)
+                val gridColumns = if (isLandscape) GridCells.Fixed(5) else GridCells.Fixed(3)
+
+                if (filteredGames.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "No games in \"${activeFilter.label}\"",
+                                color = palette.textSecondary,
+                                fontSize = 14.sp
+                            )
+                            ConsoleSecondaryButton(
+                                text = "Show All Titles",
+                                onClick = { activeFilter = LibraryViewFilter.ALL }
+                            )
+                        }
+                    }
+                } else {
+                    LazyVerticalGrid(
+                        state = gridState,
+                        columns = gridColumns,
+                        horizontalArrangement = Arrangement.spacedBy(if (isLandscape) 14.dp else 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(if (isLandscape) 14.dp else 12.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                    ) {
+                        itemsIndexed(filteredGames, key = { _, g -> g.filePath }) { idx, game ->
+                            val isSelected = selectedGame?.filePath == game.filePath
+                            val stats = playtimeByTitleId[game.titleId]
+                            ConsoleGameTile(
+                                game = game,
+                                playtimeStats = stats,
+                                isSelected = isSelected,
+                                modifier = if (idx == 0) Modifier.focusRequester(firstTileFocus) else Modifier,
+                                onFocused = {
+                                    focusedGamePath = game.filePath
+                                    scope.launch {
+                                        gridState.animateScrollToItem(idx)
+                                    }
+                                },
+                                onClick = {
+                                    if (isSelected) {
+                                        if (game.isBuilt) onPlayClick(game) else onBuildClick(game)
+                                    } else {
+                                        focusedGamePath = game.filePath
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+
+                // Clean Centered Floating Title & Action Pill (Reference Image 2 signature element!)
+                if (selectedGame != null) {
+                    val stats = playtimeByTitleId[selectedGame.titleId]
+                    FloatingSelectedTitlePill(
+                        game = selectedGame,
+                        playtimeStats = stats,
+                        onPlayClick = { onPlayClick(selectedGame) },
+                        onBuildClick = { onBuildClick(selectedGame) },
+                        onDetailsClick = { detailsGame = selectedGame },
+                        modifier = Modifier.padding(top = 6.dp, bottom = 10.dp)
+                    )
+                }
+            }
+        }
+
+        // Right Floating Utility Icon Rail (Landscape / Handheld — Reference Image 2 symmetry!)
+        if (isLandscape) {
+            Column(
+                modifier = Modifier.padding(start = 6.dp, end = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                ConsoleRailIconButton(
+                    icon = Icons.Rounded.FolderOpen,
+                    contentDescription = if (folderCount > 0) "Game Folders ($folderCount)" else "Select Game Folder",
+                    accentColor = Color(0xFFE08B15),
+                    showBadgeDot = folderCount > 0,
+                    badgeColor = Color(0xFFE08B15),
+                    onClick = onSelectGameFolderClick
+                )
+                ConsoleRailIconButton(
+                    icon = Icons.Rounded.Tune,
+                    contentDescription = "Filter and Sort Library",
+                    accentColor = UNativeCyan,
+                    showBadgeDot = hasActiveFilterOrSort,
+                    badgeColor = UNativeCyan,
+                    onClick = { showFilterSheet = true }
+                )
+                ConsoleRailIconButton(
+                    icon = if (controllerConnected) Icons.Rounded.SportsEsports else Icons.Rounded.Refresh,
+                    contentDescription = if (controllerConnected) "Controller Active • Rescan" else "Rescan Folders",
+                    accentColor = if (controllerConnected) UNativeAccentGreen else palette.textSecondary,
+                    showBadgeDot = controllerConnected,
+                    badgeColor = UNativeAccentGreen,
+                    onClick = onRescanFoldersClick
                 )
             }
         }
+    }
+
+    // Unique U Native Library Filter & Sort Popover Dialog
+    if (showFilterSheet) {
+        LibraryFilterSortDialog(
+            activeFilter = activeFilter,
+            activeSort = activeSort,
+            totalGames = games.size,
+            compiledCount = games.count { it.isBuilt },
+            pendingCount = games.count { !it.isBuilt },
+            onFilterSelected = { activeFilter = it },
+            onSortSelected = { activeSort = it },
+            onSelectFolderClick = {
+                showFilterSheet = false
+                onSelectGameFolderClick()
+            },
+            onImportSingleWuaClick = {
+                showFilterSheet = false
+                onImportWuaClick()
+            },
+            onRescanClick = {
+                showFilterSheet = false
+                onRescanFoldersClick()
+            },
+            onDismiss = { showFilterSheet = false }
+        )
     }
 
     // Rich Game Details & Playtime Modal
@@ -404,62 +473,51 @@ fun LibraryScreen(
                 detailsGame = null
                 onOpenBuildTabForGame(game)
             },
-            onShareLogsClick = {
-                onShareLogsClick()
-            }
+            onShareLogsClick = onShareLogsClick
         )
     }
 }
 
 /**
- * Wii / Wii U-inspired glossy beveled 1:1 square channel tile.
- * Displays crisp game art inside a ceramic frame, built status badge, playtime chip,
- * and glowing cyan focus halo when highlighted via touch or controller.
+ * Clean, beveled Wii U / Reference Image 2 square game tile.
+ * Crisp ceramic frame, full-bleed artwork, subtle compiled dot, optional playtime chip,
+ * and smooth sky-blue focus ring.
  */
 @Composable
-private fun GlossyChannelTile(
+private fun ConsoleGameTile(
     game: WuaGameEntry,
     playtimeStats: PlaytimeStats?,
     isSelected: Boolean,
     onFocused: () -> Unit,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val palette = LocalUNativeColors.current
-    val outerShape = RoundedCornerShape(20.dp)
-    val innerShape = RoundedCornerShape(15.dp)
+    val outerShape = RoundedCornerShape(18.dp)
+    val innerShape = RoundedCornerShape(13.dp)
     val playtimeLabel = PlaytimeStore.formatCompactPlaytime(playtimeStats?.totalSeconds ?: 0L)
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .aspectRatio(1f)
             .shadow(
-                elevation = if (isSelected) 12.dp else 6.dp,
+                elevation = if (isSelected) 9.dp else 4.dp,
                 shape = outerShape,
-                ambientColor = Color.Black.copy(alpha = if (palette.isDark) 0.45f else 0.14f),
-                spotColor = if (isSelected) UNativeCyanGlow.copy(alpha = 0.4f) else Color.Black.copy(alpha = 0.1f)
+                ambientColor = Color.Black.copy(alpha = if (palette.isDark) 0.40f else 0.12f),
+                spotColor = Color.Black.copy(alpha = if (palette.isDark) 0.40f else 0.12f)
             )
             .consoleFocusable(
-                cornerRadius = 20.dp,
-                scaleOnFocus = 1.05f,
+                cornerRadius = 18.dp,
+                scaleOnFocus = 1.045f,
                 isSelected = isSelected,
                 onFocused = onFocused,
                 onClick = onClick
             )
             .background(palette.tileFrame, outerShape)
-            .border(
-                width = 1.2.dp,
-                brush = Brush.verticalGradient(
-                    listOf(
-                        palette.glassHighlightTop.copy(alpha = if (palette.isDark) 0.22f else 0.95f),
-                        palette.glassBorder
-                    )
-                ),
-                shape = outerShape
-            )
+            .border(1.dp, palette.glassBorder, outerShape)
             .padding(5.dp)
     ) {
-        // Inner Game Artwork Surface
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -477,36 +535,27 @@ private fun GlossyChannelTile(
                 GeneratedTileArtwork(titleName = game.titleName)
             }
 
-            // Top-right Native Built Status Badge
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(6.dp)
-                    .clip(CircleShape)
-                    .background(
-                        if (game.isBuilt) UNativeAccentGreen.copy(alpha = 0.92f)
-                        else Color.Black.copy(alpha = 0.52f)
-                    )
-                    .border(1.dp, Color.White.copy(alpha = 0.7f), CircleShape)
-                    .padding(4.dp)
-            ) {
-                Icon(
-                    imageVector = if (game.isBuilt) Icons.Rounded.CheckCircle else Icons.Rounded.Build,
-                    contentDescription = if (game.isBuilt) "Native Build Ready" else "Needs Build",
-                    tint = Color.White,
-                    modifier = Modifier.size(12.dp)
+            // Minimal emerald compiled dot (clean, never obscures artwork!)
+            if (game.isBuilt) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(UNativeAccentGreen)
+                        .border(1.5.dp, Color.White, CircleShape)
                 )
             }
 
-            // Bottom subtle frosted playtime pill (shown when the game has recorded playtime)
+            // Compact playtime badge (only shown once played)
             if (playtimeLabel.isNotEmpty()) {
                 Row(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
-                        .padding(6.dp)
-                        .clip(RoundedCornerShape(999.dp))
+                        .padding(5.dp)
+                        .clip(RoundedCornerShape(8.dp))
                         .background(Color.Black.copy(alpha = 0.62f))
-                        .border(0.8.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.dp)
@@ -521,7 +570,7 @@ private fun GlossyChannelTile(
                         text = playtimeLabel,
                         color = Color.White,
                         fontSize = 9.5.sp,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
             }
@@ -532,11 +581,11 @@ private fun GlossyChannelTile(
 @Composable
 private fun GeneratedTileArtwork(titleName: String) {
     val palettes = listOf(
-        listOf(Color(0xFF0096D6), Color(0xFF004E89)),
-        listOf(Color(0xFF1EC98B), Color(0xFF0B6E4F)),
-        listOf(Color(0xFF7B74FF), Color(0xFF3E3699)),
-        listOf(Color(0xFFF5A524), Color(0xFFC2590A)),
-        listOf(Color(0xFFEF5A6F), Color(0xFF8F1D3A))
+        listOf(Color(0xFF0091D5), Color(0xFF005B99)),
+        listOf(Color(0xFF18A974), Color(0xFF0C6E4B)),
+        listOf(Color(0xFF5D66E8), Color(0xFF393E9F)),
+        listOf(Color(0xFFE08B15), Color(0xFFA85408)),
+        listOf(Color(0xFFD94B5C), Color(0xFF8C2133))
     )
     val pair = palettes[abs(titleName.hashCode()) % palettes.size]
     val initials = titleName
@@ -554,7 +603,7 @@ private fun GeneratedTileArtwork(titleName: String) {
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             drawCircle(
-                color = Color.White.copy(alpha = 0.12f),
+                color = Color.White.copy(alpha = 0.10f),
                 radius = size.minDimension * 0.55f,
                 center = Offset(size.width * 0.85f, size.height * 0.15f)
             )
@@ -566,15 +615,15 @@ private fun GeneratedTileArtwork(titleName: String) {
             Text(
                 text = initials,
                 color = Color.White,
-                fontSize = 24.sp,
-                fontWeight = FontWeight.ExtraBold
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold
             )
             Spacer(Modifier.height(2.dp))
             Text(
                 text = titleName,
                 color = Color.White.copy(alpha = 0.9f),
-                fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Medium,
                 maxLines = 2,
                 textAlign = TextAlign.Center,
                 overflow = TextOverflow.Ellipsis,
@@ -585,11 +634,11 @@ private fun GeneratedTileArtwork(titleName: String) {
 }
 
 /**
- * Floating frosted bottom hero bar showing the currently highlighted game's full title,
- * build status, playtime, and instant Play / Build / Details controls.
+ * Clean centered floating title & action pill at the bottom of the Library
+ * (echoes Reference Image 2's clean centered title capsule).
  */
 @Composable
-private fun SelectedGameHeroDock(
+private fun FloatingSelectedTitlePill(
     game: WuaGameEntry,
     playtimeStats: PlaytimeStats?,
     onPlayClick: () -> Unit,
@@ -598,64 +647,47 @@ private fun SelectedGameHeroDock(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalUNativeColors.current
-    val shape = RoundedCornerShape(22.dp)
+    val shape = RoundedCornerShape(20.dp)
     val playtimeText = PlaytimeStore.formatPlaytime(playtimeStats?.totalSeconds ?: 0L)
 
     Row(
         modifier = modifier
+            .widthIn(max = 620.dp)
             .fillMaxWidth()
-            .shadow(10.dp, shape, ambientColor = Color.Black.copy(alpha = 0.16f))
+            .shadow(6.dp, shape, ambientColor = Color.Black.copy(alpha = 0.10f))
             .clip(shape)
-            .background(palette.glassCardElevated)
-            .border(
-                width = 1.2.dp,
-                brush = Brush.verticalGradient(
-                    listOf(
-                        palette.glassHighlightTop.copy(alpha = if (palette.isDark) 0.18f else 0.95f),
-                        palette.glassBorder
-                    )
-                ),
-                shape = shape
-            )
-            .padding(horizontal = 16.dp, vertical = 11.dp),
+            .background(palette.pillBackground)
+            .border(1.dp, palette.glassBorder, shape)
+            .padding(horizontal = 16.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
             Text(
                 text = game.titleName,
-                fontSize = 15.5.sp,
-                fontWeight = FontWeight.Bold,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
                 color = palette.textPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Spacer(Modifier.height(3.dp))
+            Spacer(Modifier.height(2.dp))
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                ConsoleStatusPill(
-                    text = if (game.isBuilt) "Native Ready" else "Not Built",
-                    accentColor = if (game.isBuilt) UNativeAccentGreen else UNativeAmber
+                Text(
+                    text = if (game.isBuilt) "Compiled" else "Not Compiled",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (game.isBuilt) UNativeAccentGreen else UNativeAmber
                 )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
-                ) {
-                    Icon(
-                        Icons.Rounded.Schedule,
-                        contentDescription = null,
-                        tint = palette.textSecondary,
-                        modifier = Modifier.size(13.dp)
-                    )
-                    Text(
-                        text = playtimeText,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = palette.textSecondary
-                    )
-                }
+                Text("•", fontSize = 11.sp, color = palette.textMuted)
+                Text(
+                    text = playtimeText,
+                    fontSize = 11.sp,
+                    color = palette.textSecondary
+                )
                 if (game.hasUpdate) ConsoleStatusPill("Update", UNativeCyan)
                 if (game.hasDlc) ConsoleStatusPill("DLC", UNativeViolet)
             }
@@ -666,29 +698,120 @@ private fun SelectedGameHeroDock(
             verticalAlignment = Alignment.CenterVertically
         ) {
             ConsoleSecondaryButton(
-                text = "Details",
+                text = "",
                 onClick = onDetailsClick,
-                leadingIcon = {
-                    Icon(Icons.Rounded.Info, contentDescription = null, modifier = Modifier.size(16.dp))
-                }
+                leadingIcon = { Icon(Icons.Rounded.Info, contentDescription = "Game Details", modifier = Modifier.size(18.dp)) }
             )
             if (game.isBuilt) {
                 ConsolePrimaryButton(
                     text = "Play",
                     accentStart = UNativeAccentGreen,
-                    accentEnd = Color(0xFF0E9F6E),
+                    accentEnd = UNativeAccentGreen,
                     onClick = onPlayClick,
-                    leadingIcon = {
-                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                    }
+                    leadingIcon = { Icon(Icons.Rounded.PlayArrow, null, Modifier.size(18.dp)) }
                 )
             } else {
                 ConsolePrimaryButton(
-                    text = "Build Native",
+                    text = "Build",
                     onClick = onBuildClick,
-                    leadingIcon = {
-                        Icon(Icons.Rounded.Build, contentDescription = null, modifier = Modifier.size(16.dp))
+                    leadingIcon = { Icon(Icons.Rounded.Build, null, Modifier.size(16.dp)) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryFilterSortDialog(
+    activeFilter: LibraryViewFilter,
+    activeSort: LibrarySortOrder,
+    totalGames: Int,
+    compiledCount: Int,
+    pendingCount: Int,
+    onFilterSelected: (LibraryViewFilter) -> Unit,
+    onSortSelected: (LibrarySortOrder) -> Unit,
+    onSelectFolderClick: () -> Unit,
+    onImportSingleWuaClick: () -> Unit,
+    onRescanClick: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalUNativeColors.current
+    Dialog(onDismissRequest = onDismiss) {
+        ConsoleGlassCard(
+            modifier = Modifier.widthIn(min = 310.dp, max = 460.dp),
+            cornerRadius = 22.dp,
+            elevated = true,
+            contentPadding = PaddingValues(20.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Library View", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                Box(
+                    modifier = Modifier
+                        .consoleFocusable(cornerRadius = 8.dp, onClick = onDismiss)
+                        .padding(4.dp)
+                ) {
+                    Icon(Icons.Rounded.Close, "Close", tint = palette.textSecondary, modifier = Modifier.size(18.dp))
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+            Text("Show", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
+            Spacer(Modifier.height(8.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                LibraryViewFilter.entries.forEach { f ->
+                    val count = when (f) {
+                        LibraryViewFilter.ALL -> totalGames
+                        LibraryViewFilter.COMPILED -> compiledCount
+                        LibraryViewFilter.PENDING -> pendingCount
                     }
+                    ConsoleSecondaryButton(
+                        text = "${f.label} ($count)",
+                        selected = activeFilter == f,
+                        onClick = { onFilterSelected(f) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+            Text("Sort By", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
+            Spacer(Modifier.height(8.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                LibrarySortOrder.entries.forEach { s ->
+                    ConsoleSecondaryButton(
+                        text = s.label,
+                        selected = activeSort == s,
+                        onClick = { onSortSelected(s) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+            HorizontalDivider(color = palette.divider)
+            Spacer(Modifier.height(12.dp))
+
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ConsoleSecondaryButton(
+                    text = "Select Folder",
+                    onClick = onSelectFolderClick,
+                    modifier = Modifier.weight(1f),
+                    leadingIcon = { Icon(Icons.Rounded.FolderOpen, null, Modifier.size(15.dp)) }
+                )
+                ConsoleSecondaryButton(
+                    text = "Add .wua",
+                    onClick = onImportSingleWuaClick,
+                    modifier = Modifier.weight(1f),
+                    leadingIcon = { Icon(Icons.Rounded.Add, null, Modifier.size(15.dp)) }
+                )
+                ConsoleSecondaryButton(
+                    text = "Rescan",
+                    onClick = onRescanClick,
+                    leadingIcon = { Icon(Icons.Rounded.Refresh, null, Modifier.size(15.dp)) }
                 )
             }
         }
@@ -712,10 +835,10 @@ private fun GameDetailsDialog(
 
     Dialog(onDismissRequest = onDismiss) {
         ConsoleGlassCard(
-            modifier = Modifier.widthIn(min = 320.dp, max = 520.dp),
-            cornerRadius = 26.dp,
+            modifier = Modifier.widthIn(min = 320.dp, max = 500.dp),
+            cornerRadius = 22.dp,
             elevated = true,
-            contentPadding = PaddingValues(22.dp)
+            contentPadding = PaddingValues(20.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -723,10 +846,10 @@ private fun GameDetailsDialog(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(72.dp)
-                        .clip(RoundedCornerShape(18.dp))
+                        .size(68.dp)
+                        .clip(RoundedCornerShape(16.dp))
                         .background(palette.tileSurface)
-                        .border(1.2.dp, palette.glassBorder, RoundedCornerShape(18.dp))
+                        .border(1.dp, palette.glassBorder, RoundedCornerShape(16.dp))
                 ) {
                     if (game.icon != null) {
                         Image(
@@ -743,23 +866,19 @@ private fun GameDetailsDialog(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = game.titleName,
-                        fontSize = 17.sp,
+                        fontSize = 16.5.sp,
                         fontWeight = FontWeight.Bold,
                         color = palette.textPrimary,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                     if (game.publisher.isNotBlank()) {
-                        Text(
-                            text = game.publisher,
-                            fontSize = 12.sp,
-                            color = palette.textSecondary
-                        )
+                        Text(game.publisher, fontSize = 12.sp, color = palette.textSecondary)
                     }
                     Spacer(Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         ConsoleStatusPill(
-                            text = if (game.isBuilt) "Native Built" else "Needs Build",
+                            text = if (game.isBuilt) "Compiled" else "Not Compiled",
                             accentColor = if (game.isBuilt) UNativeAccentGreen else UNativeAmber
                         )
                         ConsoleStatusPill("v${game.version}", palette.accentPrimary)
@@ -767,59 +886,35 @@ private fun GameDetailsDialog(
                 }
             }
 
-            Spacer(Modifier.height(16.dp))
-            HorizontalDivider(color = palette.divider)
             Spacer(Modifier.height(14.dp))
-
-            // Playtime & Activity Metrics Row
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                MetricMiniBox(
-                    label = "Playtime",
-                    value = totalPlaytime,
-                    accent = UNativeCyanGlow,
-                    modifier = Modifier.weight(1f)
-                )
-                MetricMiniBox(
-                    label = "Sessions",
-                    value = "$sessions",
-                    accent = UNativeAccentGreen,
-                    modifier = Modifier.weight(1f)
-                )
-                MetricMiniBox(
-                    label = "Last Played",
-                    value = lastPlayed,
-                    accent = UNativeViolet,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-
+            HorizontalDivider(color = palette.divider)
             Spacer(Modifier.height(12.dp))
 
-            // Technical archive details
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                MetricMiniBox("Playtime", totalPlaytime, Modifier.weight(1f))
+                MetricMiniBox("Sessions", "$sessions", Modifier.weight(1f))
+                MetricMiniBox("Last Played", lastPlayed, Modifier.weight(1f))
+            }
+
+            Spacer(Modifier.height(10.dp))
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
+                    .clip(RoundedCornerShape(12.dp))
                     .background(palette.glassCardSubtle)
-                    .border(1.dp, palette.glassBorder, RoundedCornerShape(14.dp))
+                    .border(1.dp, palette.glassBorder, RoundedCornerShape(12.dp))
                     .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                verticalArrangement = Arrangement.spacedBy(3.dp)
             ) {
                 Text("Title ID: ${game.titleId}", fontSize = 11.5.sp, color = palette.textSecondary)
                 Text("Executable: ${game.mainRpx.ifBlank { "Auto-detected RPX" }}", fontSize = 11.5.sp, color = palette.textSecondary)
-                val extras = buildList {
-                    if (game.hasUpdate) add("Official Update Included")
-                    if (game.hasDlc) add("DLC Included")
-                }.joinToString(" • ")
-                if (extras.isNotEmpty()) {
-                    Text(extras, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = palette.accentPrimary)
-                }
             }
 
-            Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(16.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -827,9 +922,9 @@ private fun GameDetailsDialog(
             ) {
                 if (game.isBuilt) {
                     ConsolePrimaryButton(
-                        text = "Play Now",
+                        text = "Play",
                         accentStart = UNativeAccentGreen,
-                        accentEnd = Color(0xFF0E9F6E),
+                        accentEnd = UNativeAccentGreen,
                         onClick = onPlayClick,
                         modifier = Modifier.weight(1f),
                         leadingIcon = { Icon(Icons.Rounded.PlayArrow, null, Modifier.size(18.dp)) }
@@ -841,7 +936,7 @@ private fun GameDetailsDialog(
                     )
                 } else {
                     ConsolePrimaryButton(
-                        text = "Build Native AOT",
+                        text = "Build Native",
                         onClick = onBuildClick,
                         modifier = Modifier.weight(1f),
                         leadingIcon = { Icon(Icons.Rounded.Build, null, Modifier.size(16.dp)) }
@@ -856,19 +951,16 @@ private fun GameDetailsDialog(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 ConsoleSecondaryButton(
-                    text = "Build Workbench",
+                    text = "Build Tab",
                     onClick = onOpenBuilderClick,
                     leadingIcon = { Icon(Icons.Rounded.History, null, Modifier.size(15.dp)) }
                 )
                 ConsoleSecondaryButton(
-                    text = "Share Logs",
+                    text = "Logs",
                     onClick = onShareLogsClick,
                     leadingIcon = { Icon(Icons.Rounded.Share, null, Modifier.size(15.dp)) }
                 )
-                ConsoleSecondaryButton(
-                    text = "Close",
-                    onClick = onDismiss
-                )
+                ConsoleSecondaryButton(text = "Close", onClick = onDismiss)
             }
         }
     }
@@ -878,16 +970,15 @@ private fun GameDetailsDialog(
 private fun MetricMiniBox(
     label: String,
     value: String,
-    accent: Color,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalUNativeColors.current
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(12.dp))
             .background(palette.glassCardSubtle)
-            .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
-            .padding(horizontal = 10.dp, vertical = 9.dp),
+            .border(1.dp, palette.glassBorder, RoundedCornerShape(12.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text(label, fontSize = 10.sp, color = palette.textSecondary)
@@ -895,7 +986,7 @@ private fun MetricMiniBox(
         Text(
             text = value,
             fontSize = 12.5.sp,
-            fontWeight = FontWeight.Bold,
+            fontWeight = FontWeight.SemiBold,
             color = palette.textPrimary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
