@@ -131,6 +131,9 @@ struct AndroidVulkanImpl {
     std::vector<VkImage> images;
     std::vector<VkImageView> image_views;
     std::vector<VkFramebuffer> framebuffers;
+    VkImage depth_image = VK_NULL_HANDLE;
+    VkDeviceMemory depth_memory = VK_NULL_HANDLE;
+    VkImageView depth_view = VK_NULL_HANDLE;
     VkRenderPass render_pass = VK_NULL_HANDLE;
     VkDescriptorSetLayout desc_layout = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
@@ -397,26 +400,86 @@ static void build_render_pass_and_pipeline(AndroidVulkanImpl* vk) {
     color_att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     color_att.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 
+    // Create hardware D32_SFLOAT depth buffer for 3D Z-buffering (SM3DW, MK8) while preserving 2D painter's order (z<=z)
+    bool has_depth = false;
+    if (vk->create_image && vk->get_img_mem_reqs && vk->alloc_mem && vk->bind_img_mem && vk->create_image_view) {
+        VkImageCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = VK_FORMAT_D32_SFLOAT;
+        ici.extent = {vk->extent.width, vk->extent.height, 1};
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vk->create_image(vk->device, &ici, nullptr, &vk->depth_image) == VK_SUCCESS) {
+            VkMemoryRequirements dreq{};
+            vk->get_img_mem_reqs(vk->device, vk->depth_image, &dreq);
+            const uint32_t dmem_idx = find_mem_type(vk, dreq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (dmem_idx != UINT32_MAX) {
+                VkMemoryAllocateInfo dmai{};
+                dmai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                dmai.allocationSize = dreq.size;
+                dmai.memoryTypeIndex = dmem_idx;
+                if (vk->alloc_mem(vk->device, &dmai, nullptr, &vk->depth_memory) == VK_SUCCESS) {
+                    vk->bind_img_mem(vk->device, vk->depth_image, vk->depth_memory, 0);
+                    VkImageViewCreateInfo div{};
+                    div.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                    div.image = vk->depth_image;
+                    div.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                    div.format = VK_FORMAT_D32_SFLOAT;
+                    div.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+                    if (vk->create_image_view(vk->device, &div, nullptr, &vk->depth_view) == VK_SUCCESS) {
+                        has_depth = true;
+                    }
+                }
+            }
+        }
+    }
+
+    VkAttachmentDescription depth_att{};
+    depth_att.format = VK_FORMAT_D32_SFLOAT;
+    depth_att.samples = VK_SAMPLE_COUNT_1_BIT;
+    depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    depth_att.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    depth_att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    depth_att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    depth_att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    depth_att.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+    VkAttachmentDescription attachments[2] = {color_att, depth_att};
+
     VkAttachmentReference color_ref{};
     color_ref.attachment = 0;
     color_ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+    VkAttachmentReference depth_ref{};
+    depth_ref.attachment = 1;
+    depth_ref.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
     VkSubpassDescription subpass{};
     subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     subpass.colorAttachmentCount = 1;
     subpass.pColorAttachments = &color_ref;
+    subpass.pDepthStencilAttachment = has_depth ? &depth_ref : nullptr;
 
     VkSubpassDependency dep{};
     dep.srcSubpass = VK_SUBPASS_EXTERNAL;
     dep.dstSubpass = 0;
-    dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                       (has_depth ? VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT : 0u);
+    dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                       (has_depth ? VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT : 0u);
+    dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                        (has_depth ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : 0u);
 
     VkRenderPassCreateInfo rp_ci{};
     rp_ci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-    rp_ci.attachmentCount = 1;
-    rp_ci.pAttachments = &color_att;
+    rp_ci.attachmentCount = has_depth ? 2u : 1u;
+    rp_ci.pAttachments = attachments;
     rp_ci.subpassCount = 1;
     rp_ci.pSubpasses = &subpass;
     rp_ci.dependencyCount = 1;
@@ -438,11 +501,12 @@ static void build_render_pass_and_pipeline(AndroidVulkanImpl* vk) {
         if (vk->create_image_view(vk->device, &iv_ci, nullptr, &vk->image_views[i]) != VK_SUCCESS) {
             return;
         }
+        VkImageView fb_atts[2] = {vk->image_views[i], vk->depth_view};
         VkFramebufferCreateInfo fb_ci{};
         fb_ci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
         fb_ci.renderPass = vk->render_pass;
-        fb_ci.attachmentCount = 1;
-        fb_ci.pAttachments = &vk->image_views[i];
+        fb_ci.attachmentCount = has_depth ? 2u : 1u;
+        fb_ci.pAttachments = fb_atts;
         fb_ci.width = vk->extent.width;
         fb_ci.height = vk->extent.height;
         fb_ci.layers = 1;
@@ -582,6 +646,12 @@ static void build_render_pass_and_pipeline(AndroidVulkanImpl* vk) {
             dyn_ci.dynamicStateCount = 2;
             dyn_ci.pDynamicStates = dyn_states;
 
+            VkPipelineDepthStencilStateCreateInfo ds_ci{};
+            ds_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+            ds_ci.depthTestEnable = has_depth ? VK_TRUE : VK_FALSE;
+            ds_ci.depthWriteEnable = has_depth ? VK_TRUE : VK_FALSE;
+            ds_ci.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+
             VkGraphicsPipelineCreateInfo gp_ci{};
             gp_ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
             gp_ci.stageCount = 2;
@@ -591,6 +661,7 @@ static void build_render_pass_and_pipeline(AndroidVulkanImpl* vk) {
             gp_ci.pViewportState = &vp_ci;
             gp_ci.pRasterizationState = &rs_ci;
             gp_ci.pMultisampleState = &ms_ci;
+            gp_ci.pDepthStencilState = has_depth ? &ds_ci : nullptr;
             gp_ci.pColorBlendState = &cb_ci;
             gp_ci.pDynamicState = &dyn_ci;
             gp_ci.layout = vk->pipeline_layout;
@@ -599,9 +670,12 @@ static void build_render_pass_and_pipeline(AndroidVulkanImpl* vk) {
 
             if (vk->create_graphics_pipelines(vk->device, VK_NULL_HANDLE, 1, &gp_ci, nullptr,
                                               &vk->graphics_pipeline) == VK_SUCCESS) {
-                Logger::info("Vulkan", "Created GX2->Vulkan graphics pipeline & TBDR RenderPass");
+                Logger::info("Vulkan", has_depth
+                    ? "Created GX2->Vulkan graphics pipeline & TBDR RenderPass (with D32_SFLOAT Z-buffer)"
+                    : "Created GX2->Vulkan graphics pipeline & TBDR RenderPass");
             }
-            // Secondary additive-blending pipeline for GX2 lens flares, bloom, and glow sprites
+            // Secondary additive-blending pipeline for GX2 lens flares, bloom, and glow sprites (depth test on, depth write off)
+            ds_ci.depthWriteEnable = VK_FALSE;
             cb_att.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
             cb_att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
             cb_att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
@@ -1166,13 +1240,16 @@ void VulkanBackend::present_frame(const Gx2State& gx2) {
 
         if (vk->render_pass != VK_NULL_HANDLE && img_idx < vk->framebuffers.size() &&
             vk->framebuffers[img_idx] != VK_NULL_HANDLE && vk->cmd_begin_render_pass && vk->cmd_end_render_pass) {
+            VkClearValue clear_vals[2]{};
+            clear_vals[0] = clear_val;
+            clear_vals[1].depthStencil = {1.0f, 0u};
             VkRenderPassBeginInfo rp_bi{};
             rp_bi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
             rp_bi.renderPass = vk->render_pass;
             rp_bi.framebuffer = vk->framebuffers[img_idx];
             rp_bi.renderArea = {{0, 0}, vk->extent};
-            rp_bi.clearValueCount = 1;
-            rp_bi.pClearValues = &clear_val;
+            rp_bi.clearValueCount = (vk->depth_view != VK_NULL_HANDLE) ? 2u : 1u;
+            rp_bi.pClearValues = clear_vals;
 
             vk->cmd_begin_render_pass(vk->cmd_buf, &rp_bi, VK_SUBPASS_CONTENTS_INLINE);
             if (vk->graphics_pipeline != VK_NULL_HANDLE && vk->cmd_bind_pipeline &&
@@ -1350,6 +1427,9 @@ void VulkanBackend::shutdown() {
             for (auto iv : vk->image_views) {
                 if (iv && vk->destroy_image_view) vk->destroy_image_view(vk->device, iv, nullptr);
             }
+            if (vk->depth_view && vk->destroy_image_view) vk->destroy_image_view(vk->device, vk->depth_view, nullptr);
+            if (vk->depth_image && vk->destroy_image) vk->destroy_image(vk->device, vk->depth_image, nullptr);
+            if (vk->depth_memory && vk->free_mem) vk->free_mem(vk->device, vk->depth_memory, nullptr);
             if (vk->render_pass && vk->destroy_render_pass) vk->destroy_render_pass(vk->device, vk->render_pass, nullptr);
             if (vk->in_flight && vk->destroy_fence) vk->destroy_fence(vk->device, vk->in_flight, nullptr);
             if (vk->render_done && vk->destroy_sem) vk->destroy_sem(vk->device, vk->render_done, nullptr);

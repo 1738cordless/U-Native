@@ -61,7 +61,7 @@ public:
         if (fd_ >= 0 && fstat(fd_, &st) == 0) {
             size_ = static_cast<int64_t>(st.st_size);
         }
-        buf_.resize(64 * 1024);
+        buf_.resize(256 * 1024);
         setg(buf_.data(), buf_.data(), buf_.data());
     }
 

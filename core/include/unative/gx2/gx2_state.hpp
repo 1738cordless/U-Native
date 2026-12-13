@@ -156,6 +156,7 @@ public:
     void set_pixel_uniform_reg(uint32_t offset, std::span<const float> values);
     void set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t tex_va);
     void set_additive_blend(bool additive);
+    void set_color_write_enabled(bool enabled) noexcept { color_write_enabled_ = enabled; }
     void invalidate_textures() noexcept { tex_invalidate_epoch_++; }
     void bind_vertex_shader(std::span<const uint8_t> latte_bytecode);
     void bind_pixel_shader(std::span<const uint8_t> latte_bytecode);
@@ -221,6 +222,7 @@ private:
     uint64_t active_tex0_hash_ = 0;
     bool active_tex0_is_rt_ = false;
     bool additive_blend_ = false;
+    bool color_write_enabled_ = true;
     float centered_ortho_hw_ = 0.0f;
     float centered_ortho_hh_ = 0.0f;
     std::unordered_set<uint32_t> render_target_vas_;

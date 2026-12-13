@@ -344,6 +344,17 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeGetBuildProgressJson(JNIEn
     return env->NewStringUTF(js.str().c_str());
 }
 
+JNIEXPORT void JNICALL
+Java_org_unative_app_nativebridge_UNativeBridge_nativeSetSaveDir(JNIEnv* env, jobject, jstring jsaveDir) {
+    ensure_android_logger();
+    const std::string dir = jstring_to_std(env, jsaveDir);
+    std::lock_guard<std::mutex> lock(g_session_mutex);
+    if (g_session && !dir.empty()) {
+        g_session->cafe_os_mut().set_save_directory(dir);
+        unative::Logger::info("SAVE", "Configured per-game persistent save directory: " + dir);
+    }
+}
+
 JNIEXPORT jboolean JNICALL
 Java_org_unative_app_nativebridge_UNativeBridge_nativeStartWithSurface(
     JNIEnv* env, jobject, jobject surface, jint width, jint height,

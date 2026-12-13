@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <zlib.h>
 
 namespace unative {
@@ -451,6 +453,12 @@ bool CafeOsRuntime::open_virtual_handle(const std::string& raw_path, OpenFileHan
 size_t CafeOsRuntime::read_from_handle(OpenFileHandle& f, size_t offset, size_t bytes, uint8_t* dst) {
     if (!dst || bytes == 0 || offset >= f.total_size) return 0;
     const size_t to_read = std::min(bytes, f.total_size - offset);
+    if (f.is_host_save) {
+        if (offset >= f.save_buf.size()) return 0;
+        const size_t n = std::min(to_read, f.save_buf.size() - offset);
+        std::memcpy(dst, f.save_buf.data() + offset, n);
+        return n;
+    }
     if (f.data) {
         std::memcpy(dst, f.data->data() + offset, to_read);
         return to_read;
@@ -459,6 +467,193 @@ size_t CafeOsRuntime::read_from_handle(OpenFileHandle& f, size_t offset, size_t 
         return wua_->read_virtual_slice(f.stream_virt_path, offset, to_read, dst);
     }
     return 0;
+}
+
+std::string CafeOsRuntime::resolve_host_save_path(const std::string& raw_path, int slot_no) const {
+    if (save_dir_.empty()) return {};
+    std::string p = raw_path;
+    for (char& c : p) if (c == '\\') c = '/';
+
+    std::string lower = p;
+    for (char& c : lower) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+
+    bool is_save_path = (slot_no >= 0);
+    if (lower.rfind("/vol/save/", 0) == 0) {
+        p = p.substr(10);
+        is_save_path = true;
+    } else if (lower == "/vol/save") {
+        p.clear();
+        is_save_path = true;
+    } else if (lower.rfind("vol/save/", 0) == 0) {
+        p = p.substr(9);
+        is_save_path = true;
+    } else if (lower.rfind("save:/", 0) == 0) {
+        p = p.substr(6);
+        is_save_path = true;
+    } else if (lower.rfind("/$save/", 0) == 0) {
+        p = p.substr(7);
+        is_save_path = true;
+    }
+    if (!is_save_path) return {};
+
+    namespace fs = std::filesystem;
+    fs::path base(save_dir_);
+    if (slot_no >= 0) {
+        base /= (slot_no == 255) ? "common" : ("user_" + std::to_string(slot_no));
+    }
+    // Strip leading slashes and reject any '..' traversal components
+    fs::path rel;
+    size_t start = 0;
+    while (start < p.size()) {
+        while (start < p.size() && p[start] == '/') ++start;
+        if (start >= p.size()) break;
+        size_t end = p.find('/', start);
+        if (end == std::string::npos) end = p.size();
+        const std::string seg = p.substr(start, end - start);
+        if (!seg.empty() && seg != "." && seg != "..") {
+            rel /= seg;
+        }
+        start = end + 1;
+    }
+    return (base / rel).string();
+}
+
+bool CafeOsRuntime::open_host_save_handle(const std::string& host_path, const std::string& mode,
+                                          OpenFileHandle& out_handle) const {
+    if (host_path.empty()) return false;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const bool wants_write = (mode.find('w') != std::string::npos);
+    const bool wants_append = (mode.find('a') != std::string::npos);
+    const bool wants_plus = (mode.find('+') != std::string::npos);
+    const bool create_if_missing = wants_write || wants_append;
+
+    const bool exists = fs::is_regular_file(host_path, ec);
+    if (!exists && !create_if_missing) {
+        return false;
+    }
+
+    out_handle = OpenFileHandle{};
+    out_handle.is_host_save = true;
+    out_handle.host_save_path = host_path;
+    out_handle.writable = wants_write || wants_append || wants_plus;
+
+    if (exists && !wants_write) {
+        std::ifstream in(host_path, std::ios::binary | std::ios::ate);
+        if (!in.is_open()) return false;
+        const std::streamoff sz = in.tellg();
+        if (sz > 0) {
+            out_handle.save_buf.resize(static_cast<size_t>(sz));
+            in.seekg(0, std::ios::beg);
+            in.read(reinterpret_cast<char*>(out_handle.save_buf.data()), sz);
+        }
+        out_handle.total_size = out_handle.save_buf.size();
+        out_handle.cursor = wants_append ? out_handle.total_size : 0;
+    } else {
+        fs::path hp(host_path);
+        if (hp.has_parent_path()) {
+            fs::create_directories(hp.parent_path(), ec);
+        }
+        out_handle.save_buf.clear();
+        out_handle.total_size = 0;
+        out_handle.cursor = 0;
+        if (!flush_host_save_handle(out_handle)) return false;
+    }
+    return true;
+}
+
+bool CafeOsRuntime::flush_host_save_handle(const OpenFileHandle& f) const {
+    if (!f.is_host_save || f.host_save_path.empty()) return false;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path hp(f.host_save_path);
+    if (hp.has_parent_path()) {
+        fs::create_directories(hp.parent_path(), ec);
+    }
+    std::ofstream out(f.host_save_path, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return false;
+    if (!f.save_buf.empty()) {
+        out.write(reinterpret_cast<const char*>(f.save_buf.data()),
+                  static_cast<std::streamsize>(f.save_buf.size()));
+    }
+    out.flush();
+    return out.good();
+}
+
+size_t CafeOsRuntime::write_to_handle(OpenFileHandle& f, size_t offset, const uint8_t* src, size_t bytes) {
+    if (!f.is_host_save || !src || bytes == 0) return 0;
+    const size_t end = offset + bytes;
+    if (end > f.save_buf.size()) {
+        f.save_buf.resize(end, 0u);
+    }
+    std::memcpy(f.save_buf.data() + offset, src, bytes);
+    f.total_size = f.save_buf.size();
+    flush_host_save_handle(f);
+    return bytes;
+}
+
+void CafeOsRuntime::complete_fs_async(const PpcCpuState& caller_ctx, GuestMemory& mem, uint32_t client_va,
+                                      uint32_t block_va, uint32_t async_va, int32_t status) {
+    if (!async_va) return;
+    const uint32_t user_cb = mem.read32(async_va + 0x00);
+    const uint32_t user_ctx = mem.read32(async_va + 0x04);
+    const uint32_t io_queue = mem.read32(async_va + 0x08);
+    if (user_cb != 0) {
+        GuestThread* slot = nullptr;
+        for (auto& existing : threads_) {
+            if (existing.terminated && existing.name == "FSAsyncCb" && existing.thread_va != 0) {
+                slot = &existing;
+                break;
+            }
+        }
+        const uint32_t cb_stack = slot ? slot->thread_va : heap_alloc(FG_HEAP_HANDLE, 64u * 1024u, 16);
+        if (cb_stack) {
+            GuestThread cb_t;
+            cb_t.thread_va = cb_stack;
+            cb_t.runnable = true;
+            cb_t.terminated = false;
+            cb_t.name = "FSAsyncCb";
+            cb_t.ctx.pc = user_cb;
+            cb_t.ctx.lr = 0xFFFFFFFCu;
+            cb_t.ctx.gpr[1] = (cb_stack + 64u * 1024u - 64u) & ~15u;
+            cb_t.ctx.gpr[2] = caller_ctx.gpr[2];
+            cb_t.ctx.gpr[13] = caller_ctx.gpr[13];
+            cb_t.ctx.gpr[3] = client_va;
+            cb_t.ctx.gpr[4] = block_va;
+            cb_t.ctx.gpr[5] = static_cast<uint32_t>(status);
+            cb_t.ctx.gpr[6] = user_ctx;
+            if (slot) *slot = std::move(cb_t);
+            else threads_.push_back(std::move(cb_t));
+            yield_requested_ = true;
+        }
+        return;
+    }
+    if (io_queue != 0) {
+        const uint32_t res_va = heap_alloc(FG_HEAP_HANDLE, 64, 16);
+        if (res_va) {
+            mem.write32(res_va + 0x00, user_cb);
+            mem.write32(res_va + 0x04, user_ctx);
+            mem.write32(res_va + 0x08, io_queue);
+            mem.write32(res_va + 0x0C, client_va);
+            mem.write32(res_va + 0x10, block_va);
+            mem.write32(res_va + 0x14, static_cast<uint32_t>(status));
+            std::array<uint32_t, 4> msg{res_va, 0, 0, 10u /* FS_MESSAGE */};
+            for (auto& t : threads_) {
+                if (t.wait_kind == GuestThread::WaitKind::MessageQueue && t.wait_obj == io_queue) {
+                    if (t.wait_aux) {
+                        for (uint32_t i = 0; i < 4; ++i) mem.write32(t.wait_aux + i * 4, msg[i]);
+                    }
+                    t.ctx.gpr[3] = 1;
+                    t.wait_kind = GuestThread::WaitKind::None;
+                    t.runnable = true;
+                    yield_requested_ = true;
+                    return;
+                }
+            }
+            msg_queues_[io_queue].push_back(msg);
+            yield_requested_ = true;
+        }
+    }
 }
 
 bool CafeOsRuntime::is_import_implemented(const std::string& module_name,
@@ -1455,7 +1650,7 @@ void CafeOsRuntime::register_coreinit() {
         const uint32_t out_ptr_va = ctx.gpr[5];
         const uint32_t out_sz_va  = ctx.gpr[6];
         constexpr uint32_t SHARED_SZ = 0x40000u; // 256 KiB placeholder buffer
-        const uint32_t buf = heap_alloc(MEM2_HEAP_HANDLE, SHARED_SZ, 64);
+        const uint32_t buf = heap_alloc(FG_HEAP_HANDLE, SHARED_SZ, 64);
         if (buf) {
             if (uint8_t* p = mem.translate(buf, SHARED_SZ)) std::memset(p, 0, SHARED_SZ);
         }
@@ -1596,9 +1791,25 @@ void CafeOsRuntime::register_coreinit() {
 
     handlers_["coreinit::FSOpenFile"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
         const std::string raw_path = mem.read_cstring(ctx.gpr[5]);
+        const std::string mode = ctx.gpr[6] ? mem.read_cstring(ctx.gpr[6]) : "r";
         const uint32_t out_handle_ptr = ctx.gpr[7];
         std::string virt;
         OpenFileHandle h;
+        const std::string host_save = resolve_host_save_path(raw_path, -1);
+        if (!host_save.empty()) {
+            if (!open_host_save_handle(host_save, mode, h)) {
+                ctx.gpr[3] = static_cast<uint32_t>(-6); // FS_STATUS_NOT_FOUND
+                return;
+            }
+            const uint32_t fd = next_fd_++;
+            const size_t fsize = h.total_size;
+            open_files_[fd] = std::move(h);
+            if (out_handle_ptr) mem.write32(out_handle_ptr, fd);
+            Logger::info("SAVE", "FSOpenFile '" + raw_path + "' (mode=" + mode + ", " +
+                                 std::to_string(fsize) + " bytes) -> fd=" + std::to_string(fd));
+            ctx.gpr[3] = 0;
+            return;
+        }
         if (!open_virtual_handle(raw_path, h, &virt)) {
             ctx.gpr[3] = static_cast<uint32_t>(-6); // FS_STATUS_NOT_FOUND
             return;
@@ -1606,7 +1817,7 @@ void CafeOsRuntime::register_coreinit() {
         const uint32_t fd = next_fd_++;
         const size_t fsize = h.total_size;
         open_files_[fd] = std::move(h);
-        mem.write32(out_handle_ptr, fd);
+        if (out_handle_ptr) mem.write32(out_handle_ptr, fd);
         if (fd <= 40 || (fd % 20 == 0)) {
             Logger::info("FS", "Opened '" + virt + "' (" + std::to_string(fsize) + " bytes) -> fd=" + std::to_string(fd));
         }
@@ -1616,6 +1827,30 @@ void CafeOsRuntime::register_coreinit() {
     handlers_["coreinit::FSGetStat"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
         const std::string raw_path = mem.read_cstring(ctx.gpr[5]);
         const uint32_t stat_ptr = ctx.gpr[6];
+        const std::string host_save = resolve_host_save_path(raw_path, -1);
+        if (!host_save.empty()) {
+            namespace fs = std::filesystem;
+            std::error_code ec;
+            if (fs::is_directory(host_save, ec)) {
+                if (stat_ptr) {
+                    mem.write32(stat_ptr + 0x00, 0x80000000u); // FS_STAT_DIRECTORY
+                    mem.write32(stat_ptr + 0x10, 0u);
+                }
+                ctx.gpr[3] = 0;
+                return;
+            }
+            if (fs::is_regular_file(host_save, ec)) {
+                const auto fsz = fs::file_size(host_save, ec);
+                if (stat_ptr) {
+                    mem.write32(stat_ptr + 0x00, 0u);
+                    mem.write32(stat_ptr + 0x10, static_cast<uint32_t>(fsz));
+                }
+                ctx.gpr[3] = 0;
+                return;
+            }
+            ctx.gpr[3] = static_cast<uint32_t>(-6);
+            return;
+        }
         const int64_t fsz = stat_virtual_file_size(raw_path);
         if (fsz < 0) { ctx.gpr[3] = static_cast<uint32_t>(-6); return; }
         if (stat_ptr) {
@@ -1718,97 +1953,171 @@ void CafeOsRuntime::register_coreinit() {
     handlers_["coreinit::OSCancelAlarm"] = noop_void;
 
     handlers_["coreinit::FSCloseFile"] = [this](PpcCpuState& ctx, GuestMemory&) {
-        open_files_.erase(ctx.gpr[5]);
+        auto it = open_files_.find(ctx.gpr[5]);
+        if (it != open_files_.end()) {
+            if (it->second.is_host_save && it->second.writable) {
+                flush_host_save_handle(it->second);
+            }
+            open_files_.erase(it);
+        }
         ctx.gpr[3] = 0;
     };
-    handlers_["coreinit::FSWriteFile"] = [](PpcCpuState& ctx, GuestMemory&) {
-        ctx.gpr[3] = ctx.gpr[7]; // report count written
-    };
-    handlers_["coreinit::FSFlushQuota"] = noop_zero;
-    handlers_["coreinit::FSOpenDir"] = [](PpcCpuState& ctx, GuestMemory&) {
-        ctx.gpr[3] = static_cast<uint32_t>(-6); // FS_STATUS_NOT_FOUND
-    };
-    handlers_["coreinit::FSReadDir"] = [](PpcCpuState& ctx, GuestMemory&) {
-        ctx.gpr[3] = static_cast<uint32_t>(-5); // FS_STATUS_END
-    };
-    handlers_["coreinit::FSCloseDir"] = noop_zero;
-
-    // Async FS helpers (complete immediately via userCallback thread or ioMsgQueue OSMessage)
-    auto complete_fs_async = [this](const PpcCpuState& caller_ctx, GuestMemory& mem, uint32_t client_va,
-                                    uint32_t block_va, uint32_t async_va, int32_t status) {
-        if (!async_va) return;
-        const uint32_t user_cb = mem.read32(async_va + 0x00);
-        const uint32_t user_ctx = mem.read32(async_va + 0x04);
-        const uint32_t io_queue = mem.read32(async_va + 0x08);
-        if (user_cb != 0) {
-            // Reuse a terminated FSAsyncCb fiber slot + stack so repeated async FS calls never leak MEM2 or bloat threads_
-            GuestThread* slot = nullptr;
-            for (auto& existing : threads_) {
-                if (existing.terminated && existing.name == "FSAsyncCb" && existing.thread_va != 0) {
-                    slot = &existing;
-                    break;
-                }
-            }
-            const uint32_t cb_stack = slot ? slot->thread_va : heap_alloc(MEM2_HEAP_HANDLE, 64u * 1024u, 16);
-            if (cb_stack) {
-                GuestThread cb_t;
-                cb_t.thread_va = cb_stack;
-                cb_t.runnable = true;
-                cb_t.terminated = false;
-                cb_t.name = "FSAsyncCb";
-                cb_t.ctx.pc = user_cb;
-                cb_t.ctx.lr = 0xFFFFFFFCu;
-                cb_t.ctx.gpr[1] = (cb_stack + 64u * 1024u - 64u) & ~15u;
-                cb_t.ctx.gpr[2] = caller_ctx.gpr[2];
-                cb_t.ctx.gpr[13] = caller_ctx.gpr[13];
-                cb_t.ctx.gpr[3] = client_va;
-                cb_t.ctx.gpr[4] = block_va;
-                cb_t.ctx.gpr[5] = static_cast<uint32_t>(status);
-                cb_t.ctx.gpr[6] = user_ctx;
-                if (slot) *slot = std::move(cb_t);
-                else threads_.push_back(std::move(cb_t));
-                yield_requested_ = true;
-            }
+    handlers_["coreinit::FSWriteFile"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        // FSWriteFile(client, block, buf, size, count, fd, unk1, flags)
+        const uint32_t src_buf = ctx.gpr[5], elem_size = ctx.gpr[6], count = ctx.gpr[7], fd = ctx.gpr[8];
+        auto it = open_files_.find(fd);
+        if (it == open_files_.end() || !it->second.valid() || elem_size == 0) {
+            ctx.gpr[3] = count;
             return;
         }
-        if (io_queue != 0) {
-            const uint32_t res_va = heap_alloc(MEM2_HEAP_HANDLE, 64, 16);
-            if (res_va) {
-                mem.write32(res_va + 0x00, user_cb);
-                mem.write32(res_va + 0x04, user_ctx);
-                mem.write32(res_va + 0x08, io_queue);
-                mem.write32(res_va + 0x0C, client_va);
-                mem.write32(res_va + 0x10, block_va);
-                mem.write32(res_va + 0x14, static_cast<uint32_t>(status));
-                std::array<uint32_t, 4> msg{res_va, 0, 0, 10u /* FS_MESSAGE */};
-                for (auto& t : threads_) {
-                    if (t.wait_kind == GuestThread::WaitKind::MessageQueue && t.wait_obj == io_queue) {
-                        if (t.wait_aux) {
-                            for (uint32_t i = 0; i < 4; ++i) mem.write32(t.wait_aux + i * 4, msg[i]);
-                        }
-                        t.ctx.gpr[3] = 1;
-                        t.wait_kind = GuestThread::WaitKind::None;
-                        t.runnable = true;
-                        yield_requested_ = true;
-                        return;
-                    }
-                }
-                msg_queues_[io_queue].push_back(msg);
-                yield_requested_ = true;
+        auto& f = it->second;
+        const size_t bytes = static_cast<size_t>(elem_size) * static_cast<size_t>(count);
+        if (f.is_host_save && bytes > 0) {
+            if (const uint8_t* sp = mem.translate(src_buf, bytes)) {
+                const size_t wrote = write_to_handle(f, f.cursor, sp, bytes);
+                f.cursor += wrote;
+                ctx.gpr[3] = static_cast<uint32_t>(wrote / elem_size);
+                return;
             }
         }
+        ctx.gpr[3] = count;
     };
+    handlers_["coreinit::FSWriteFileWithPos"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        // FSWriteFileWithPos(client, block, buf, size, count, pos, fd, unk1, flags)
+        const uint32_t src_buf = ctx.gpr[5], elem_size = ctx.gpr[6], count = ctx.gpr[7];
+        const uint32_t pos = ctx.gpr[8], fd = ctx.gpr[9];
+        auto it = open_files_.find(fd);
+        if (it == open_files_.end() || !it->second.valid() || elem_size == 0) {
+            ctx.gpr[3] = count;
+            return;
+        }
+        auto& f = it->second;
+        const size_t bytes = static_cast<size_t>(elem_size) * static_cast<size_t>(count);
+        if (f.is_host_save && bytes > 0) {
+            if (const uint8_t* sp = mem.translate(src_buf, bytes)) {
+                const size_t wrote = write_to_handle(f, pos, sp, bytes);
+                ctx.gpr[3] = static_cast<uint32_t>(wrote / elem_size);
+                return;
+            }
+        }
+        ctx.gpr[3] = count;
+    };
+    handlers_["coreinit::FSTruncateFile"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        auto it = open_files_.find(ctx.gpr[5]);
+        if (it != open_files_.end() && it->second.is_host_save) {
+            it->second.save_buf.resize(it->second.cursor, 0u);
+            it->second.total_size = it->second.save_buf.size();
+            flush_host_save_handle(it->second);
+        }
+        ctx.gpr[3] = 0;
+    };
+    handlers_["coreinit::FSFlushFile"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        auto it = open_files_.find(ctx.gpr[5]);
+        if (it != open_files_.end() && it->second.is_host_save) {
+            flush_host_save_handle(it->second);
+        }
+        ctx.gpr[3] = 0;
+    };
+    handlers_["coreinit::FSFlushQuota"] = noop_zero;
+    handlers_["coreinit::FSMakeDir"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const std::string raw_path = mem.read_cstring(ctx.gpr[5]);
+        const std::string host_save = resolve_host_save_path(raw_path, -1);
+        if (!host_save.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(host_save, ec);
+        }
+        ctx.gpr[3] = 0;
+    };
+    handlers_["coreinit::FSRemove"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const std::string raw_path = mem.read_cstring(ctx.gpr[5]);
+        const std::string host_save = resolve_host_save_path(raw_path, -1);
+        if (!host_save.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(host_save, ec);
+        }
+        ctx.gpr[3] = 0;
+    };
+    handlers_["coreinit::FSOpenDir"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const std::string raw_path = mem.read_cstring(ctx.gpr[5]);
+        const uint32_t out_handle_ptr = ctx.gpr[6];
+        const std::string host_save = resolve_host_save_path(raw_path, -1);
+        if (!host_save.empty()) {
+            namespace fs = std::filesystem;
+            std::error_code ec;
+            if (!fs::is_directory(host_save, ec)) {
+                ctx.gpr[3] = static_cast<uint32_t>(-6);
+                return;
+            }
+            OpenDirHandle dh;
+            for (const auto& entry : fs::directory_iterator(host_save, ec)) {
+                OpenDirHandle::Entry e;
+                e.name = entry.path().filename().string();
+                e.is_dir = entry.is_directory(ec);
+                e.size = e.is_dir ? 0u : static_cast<uint32_t>(entry.file_size(ec));
+                dh.entries.push_back(std::move(e));
+            }
+            const uint32_t fd = next_fd_++;
+            open_dirs_[fd] = std::move(dh);
+            if (out_handle_ptr) mem.write32(out_handle_ptr, fd);
+            ctx.gpr[3] = 0;
+            return;
+        }
+        ctx.gpr[3] = static_cast<uint32_t>(-6); // FS_STATUS_NOT_FOUND
+    };
+    handlers_["coreinit::FSReadDir"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t fd = ctx.gpr[5];
+        const uint32_t out_entry_ptr = ctx.gpr[6];
+        auto it = open_dirs_.find(fd);
+        if (it == open_dirs_.end() || it->second.index >= it->second.entries.size()) {
+            ctx.gpr[3] = static_cast<uint32_t>(-5); // FS_STATUS_END
+            return;
+        }
+        const auto& e = it->second.entries[it->second.index++];
+        if (out_entry_ptr) {
+            // FSDirectoryEntry: FSStat (0x64 bytes) followed by char name[256]
+            if (uint8_t* p = mem.translate(out_entry_ptr, 0x64u + 256u)) {
+                std::memset(p, 0, 0x64u + 256u);
+            }
+            mem.write32(out_entry_ptr + 0x00, e.is_dir ? 0x80000000u : 0u);
+            mem.write32(out_entry_ptr + 0x10, e.size);
+            const size_t n = std::min<size_t>(e.name.size(), 255u);
+            for (size_t i = 0; i < n; ++i) {
+                mem.write8(out_entry_ptr + 0x64u + static_cast<uint32_t>(i), static_cast<uint8_t>(e.name[i]));
+            }
+            mem.write8(out_entry_ptr + 0x64u + static_cast<uint32_t>(n), 0u);
+        }
+        ctx.gpr[3] = 0;
+    };
+    handlers_["coreinit::FSCloseDir"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        open_dirs_.erase(ctx.gpr[5]);
+        ctx.gpr[3] = 0;
+    };
+
+    // Async FS helpers (complete immediately via member complete_fs_async)
     handlers_["coreinit::FSGetAsyncResult"] = [](PpcCpuState& ctx, GuestMemory& mem) {
         ctx.gpr[3] = ctx.gpr[3] ? mem.read32(ctx.gpr[3]) : 0;
     };
-    handlers_["coreinit::FSOpenFileAsync"] = [this, complete_fs_async](PpcCpuState& ctx, GuestMemory& mem) {
+    handlers_["coreinit::FSOpenFileAsync"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
         const uint32_t client_va = ctx.gpr[3], block_va = ctx.gpr[4];
         const std::string raw_path = mem.read_cstring(ctx.gpr[5]);
+        const std::string mode = ctx.gpr[6] ? mem.read_cstring(ctx.gpr[6]) : "r";
         const uint32_t out_handle_ptr = ctx.gpr[7];
         const uint32_t async_va = ctx.gpr[9];
         std::string virt;
         int32_t status = -6;
         OpenFileHandle h;
+        const std::string host_save = resolve_host_save_path(raw_path, -1);
+        if (!host_save.empty()) {
+            if (open_host_save_handle(host_save, mode, h)) {
+                const uint32_t fd = next_fd_++;
+                open_files_[fd] = std::move(h);
+                if (out_handle_ptr) mem.write32(out_handle_ptr, fd);
+                status = 0;
+            }
+            complete_fs_async(ctx, mem, client_va, block_va, async_va, status);
+            ctx.gpr[3] = 0;
+            return;
+        }
         if (open_virtual_handle(raw_path, h, &virt)) {
             const uint32_t fd = next_fd_++;
             const size_t fsize = h.total_size;
@@ -1822,7 +2131,86 @@ void CafeOsRuntime::register_coreinit() {
         complete_fs_async(ctx, mem, client_va, block_va, async_va, status);
         ctx.gpr[3] = 0;
     };
-    handlers_["coreinit::FSReadFileAsync"] = [this, complete_fs_async](PpcCpuState& ctx, GuestMemory& mem) {
+    handlers_["coreinit::FSWriteFileAsync"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        // FSWriteFileAsync(client, block, buf, size, count, fd, unk1, flags, asyncData[sp+8])
+        const uint32_t client_va = ctx.gpr[3], block_va = ctx.gpr[4];
+        const uint32_t src_buf = ctx.gpr[5], elem_size = ctx.gpr[6], count = ctx.gpr[7], fd = ctx.gpr[8];
+        const uint32_t async_va = mem.read32(ctx.gpr[1] + 8);
+        int32_t status = static_cast<int32_t>(count);
+        auto it = open_files_.find(fd);
+        if (it != open_files_.end() && it->second.is_host_save && elem_size > 0) {
+            const size_t bytes = static_cast<size_t>(elem_size) * static_cast<size_t>(count);
+            if (bytes > 0) {
+                if (const uint8_t* sp = mem.translate(src_buf, bytes)) {
+                    const size_t wrote = write_to_handle(it->second, it->second.cursor, sp, bytes);
+                    it->second.cursor += wrote;
+                    status = static_cast<int32_t>(wrote / elem_size);
+                }
+            }
+        }
+        complete_fs_async(ctx, mem, client_va, block_va, async_va, status);
+        ctx.gpr[3] = 0;
+    };
+    handlers_["coreinit::FSWriteFileWithPosAsync"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t client_va = ctx.gpr[3], block_va = ctx.gpr[4];
+        const uint32_t src_buf = ctx.gpr[5], elem_size = ctx.gpr[6], count = ctx.gpr[7];
+        const uint32_t pos = ctx.gpr[8], fd = ctx.gpr[9];
+        const uint32_t async_va = mem.read32(ctx.gpr[1] + 12);
+        int32_t status = static_cast<int32_t>(count);
+        auto it = open_files_.find(fd);
+        if (it != open_files_.end() && it->second.is_host_save && elem_size > 0) {
+            const size_t bytes = static_cast<size_t>(elem_size) * static_cast<size_t>(count);
+            if (bytes > 0) {
+                if (const uint8_t* sp = mem.translate(src_buf, bytes)) {
+                    const size_t wrote = write_to_handle(it->second, pos, sp, bytes);
+                    status = static_cast<int32_t>(wrote / elem_size);
+                }
+            }
+        }
+        complete_fs_async(ctx, mem, client_va, block_va, async_va, status);
+        ctx.gpr[3] = 0;
+    };
+    handlers_["coreinit::FSFlushFileAsync"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        auto it = open_files_.find(ctx.gpr[5]);
+        if (it != open_files_.end() && it->second.is_host_save) flush_host_save_handle(it->second);
+        complete_fs_async(ctx, mem, ctx.gpr[3], ctx.gpr[4], ctx.gpr[7], 0);
+        ctx.gpr[3] = 0;
+    };
+    handlers_["coreinit::FSTruncateFileAsync"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        auto it = open_files_.find(ctx.gpr[5]);
+        if (it != open_files_.end() && it->second.is_host_save) {
+            it->second.save_buf.resize(it->second.cursor, 0u);
+            it->second.total_size = it->second.save_buf.size();
+            flush_host_save_handle(it->second);
+        }
+        complete_fs_async(ctx, mem, ctx.gpr[3], ctx.gpr[4], ctx.gpr[7], 0);
+        ctx.gpr[3] = 0;
+    };
+    handlers_["coreinit::FSFlushQuotaAsync"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        complete_fs_async(ctx, mem, ctx.gpr[3], ctx.gpr[4], ctx.gpr[7], 0);
+        ctx.gpr[3] = 0;
+    };
+    handlers_["coreinit::FSMakeDirAsync"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const std::string raw_path = mem.read_cstring(ctx.gpr[5]);
+        const std::string host_save = resolve_host_save_path(raw_path, -1);
+        if (!host_save.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(host_save, ec);
+        }
+        complete_fs_async(ctx, mem, ctx.gpr[3], ctx.gpr[4], ctx.gpr[7], 0);
+        ctx.gpr[3] = 0;
+    };
+    handlers_["coreinit::FSRemoveAsync"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const std::string raw_path = mem.read_cstring(ctx.gpr[5]);
+        const std::string host_save = resolve_host_save_path(raw_path, -1);
+        if (!host_save.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(host_save, ec);
+        }
+        complete_fs_async(ctx, mem, ctx.gpr[3], ctx.gpr[4], ctx.gpr[7], 0);
+        ctx.gpr[3] = 0;
+    };
+    handlers_["coreinit::FSReadFileAsync"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
         // FSReadFileAsync(client, block, buf, size, count, fd, unk1, flags, asyncData[sp+8])
         const uint32_t client_va = ctx.gpr[3], block_va = ctx.gpr[4];
         const uint32_t dst_buf = ctx.gpr[5], elem_size = ctx.gpr[6], count = ctx.gpr[7], fd = ctx.gpr[8];
@@ -1850,7 +2238,7 @@ void CafeOsRuntime::register_coreinit() {
         complete_fs_async(ctx, mem, client_va, block_va, async_va, status);
         ctx.gpr[3] = 0;
     };
-    handlers_["coreinit::FSReadFileWithPosAsync"] = [this, complete_fs_async](PpcCpuState& ctx, GuestMemory& mem) {
+    handlers_["coreinit::FSReadFileWithPosAsync"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
         // FSReadFileWithPosAsync(client, block, buf, size, count, pos, fd, unk1, flags[sp+8], asyncData[sp+12])
         const uint32_t client_va = ctx.gpr[3], block_va = ctx.gpr[4];
         const uint32_t dst_buf = ctx.gpr[5], elem_size = ctx.gpr[6], count = ctx.gpr[7];
@@ -1879,27 +2267,44 @@ void CafeOsRuntime::register_coreinit() {
         complete_fs_async(ctx, mem, client_va, block_va, async_va, status);
         ctx.gpr[3] = 0;
     };
-    handlers_["coreinit::FSCloseFileAsync"] = [this, complete_fs_async](PpcCpuState& ctx, GuestMemory& mem) {
-        open_files_.erase(ctx.gpr[5]);
+    handlers_["coreinit::FSCloseFileAsync"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        auto it = open_files_.find(ctx.gpr[5]);
+        if (it != open_files_.end()) {
+            if (it->second.is_host_save && it->second.writable) flush_host_save_handle(it->second);
+            open_files_.erase(it);
+        }
         complete_fs_async(ctx, mem, ctx.gpr[3], ctx.gpr[4], ctx.gpr[7], 0);
         ctx.gpr[3] = 0;
     };
-    handlers_["coreinit::FSGetStatAsync"] = [this, complete_fs_async](PpcCpuState& ctx, GuestMemory& mem) {
+    handlers_["coreinit::FSGetStatAsync"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
         const std::string raw_path = mem.read_cstring(ctx.gpr[5]);
         const uint32_t stat_ptr = ctx.gpr[6];
         int32_t status = -6;
-        const int64_t fsz = stat_virtual_file_size(raw_path);
-        if (fsz >= 0) {
-            if (stat_ptr) {
-                mem.write32(stat_ptr + 0x00, 0);
-                mem.write32(stat_ptr + 0x10, static_cast<uint32_t>(fsz));
+        const std::string host_save = resolve_host_save_path(raw_path, -1);
+        if (!host_save.empty()) {
+            namespace fs = std::filesystem;
+            std::error_code ec;
+            if (fs::is_directory(host_save, ec)) {
+                if (stat_ptr) { mem.write32(stat_ptr + 0x00, 0x80000000u); mem.write32(stat_ptr + 0x10, 0u); }
+                status = 0;
+            } else if (fs::is_regular_file(host_save, ec)) {
+                if (stat_ptr) { mem.write32(stat_ptr + 0x00, 0u); mem.write32(stat_ptr + 0x10, static_cast<uint32_t>(fs::file_size(host_save, ec))); }
+                status = 0;
             }
-            status = 0;
+        } else {
+            const int64_t fsz = stat_virtual_file_size(raw_path);
+            if (fsz >= 0) {
+                if (stat_ptr) {
+                    mem.write32(stat_ptr + 0x00, 0);
+                    mem.write32(stat_ptr + 0x10, static_cast<uint32_t>(fsz));
+                }
+                status = 0;
+            }
         }
         complete_fs_async(ctx, mem, ctx.gpr[3], ctx.gpr[4], ctx.gpr[8], status);
         ctx.gpr[3] = 0;
     };
-    handlers_["coreinit::FSGetStatFileAsync"] = [this, complete_fs_async](PpcCpuState& ctx, GuestMemory& mem) {
+    handlers_["coreinit::FSGetStatFileAsync"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
         // FSGetStatFileAsync(client, block, fd, outStat, flags, asyncData) -> r3..r8
         const uint32_t fd = ctx.gpr[5];
         const uint32_t stat_ptr = ctx.gpr[6];
@@ -1915,7 +2320,7 @@ void CafeOsRuntime::register_coreinit() {
         complete_fs_async(ctx, mem, ctx.gpr[3], ctx.gpr[4], ctx.gpr[8], status);
         ctx.gpr[3] = 0;
     };
-    handlers_["coreinit::FSSetPosFileAsync"] = [this, complete_fs_async](PpcCpuState& ctx, GuestMemory& mem) {
+    handlers_["coreinit::FSSetPosFileAsync"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
         // FSSetPosFileAsync(client, block, fd, pos, flags, asyncData)
         auto it = open_files_.find(ctx.gpr[5]);
         int32_t status = -1;
@@ -1926,7 +2331,7 @@ void CafeOsRuntime::register_coreinit() {
         complete_fs_async(ctx, mem, ctx.gpr[3], ctx.gpr[4], ctx.gpr[8], status);
         ctx.gpr[3] = 0;
     };
-    handlers_["coreinit::FSGetPosFileAsync"] = [this, complete_fs_async](PpcCpuState& ctx, GuestMemory& mem) {
+    handlers_["coreinit::FSGetPosFileAsync"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
         auto it = open_files_.find(ctx.gpr[5]);
         int32_t status = -1;
         if (it != open_files_.end() && it->second.valid()) {
@@ -2291,7 +2696,9 @@ void CafeOsRuntime::register_gx2() {
     handlers_["gx2::GX2SetPointSize"]        = noop;
     handlers_["gx2::GX2SetPointLimits"]      = noop;
     handlers_["gx2::GX2SetAlphaTest"]        = noop;
-    handlers_["gx2::GX2SetTargetChannelMasks"] = noop;
+    handlers_["gx2::GX2SetTargetChannelMasks"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        if (gx2_) gx2_->set_color_write_enabled((ctx.gpr[3] & 0xFu) != 0u);
+    };
     handlers_["gx2::GX2SetShaderModeEx"]     = noop;
     handlers_["gx2::GX2SetVertexShader"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
         if (gx2_ && ctx.gpr[3]) {
@@ -2629,9 +3036,9 @@ void CafeOsRuntime::register_gx2() {
             guest_call_runner_ && audio_ && audio_->is_active() && !in_audio_callback_) {
             in_audio_callback_ = true;
             if (ax_tv_final_mix_cb_ != 0 && !ax_mix_struct_va_) {
-                ax_mix_struct_va_ = heap_alloc(MEM2_HEAP_HANDLE, 32, 16);
-                ax_ch_ptrs_va_    = heap_alloc(MEM2_HEAP_HANDLE, 32, 16);
-                ax_ch_bufs_va_    = heap_alloc(MEM2_HEAP_HANDLE, 6 * 144 * 4, 64);
+                ax_mix_struct_va_ = heap_alloc(FG_HEAP_HANDLE, 32, 16);
+                ax_ch_ptrs_va_    = heap_alloc(FG_HEAP_HANDLE, 32, 16);
+                ax_ch_bufs_va_    = heap_alloc(FG_HEAP_HANDLE, 6 * 144 * 4, 64);
                 if (ax_mix_struct_va_ && ax_ch_ptrs_va_ && ax_ch_bufs_va_) {
                     for (uint32_t ch = 0; ch < 6; ++ch) {
                         mem.write32(ax_ch_ptrs_va_ + ch * 4, ax_ch_bufs_va_ + ch * 144 * 4);
@@ -2743,7 +3150,7 @@ void CafeOsRuntime::register_sndcore2() {
         };
         handlers_[m + "::AXRegisterExceedCallback"] = zero;
         handlers_[m + "::AXAcquireVoice"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
-            const uint32_t voice_va = heap_alloc(MEM2_HEAP_HANDLE, 256, 16);
+            const uint32_t voice_va = heap_alloc(FG_HEAP_HANDLE, 256, 16);
             if (voice_va) {
                 mem.write32(voice_va + 0x00, 0); // index
                 mem.write32(voice_va + 0x04, 0); // state = stopped
@@ -2782,8 +3189,21 @@ void CafeOsRuntime::register_sndcore2() {
         handlers_[m + "::AXSetVoiceLoop"] = [](PpcCpuState&, GuestMemory&) {};
         handlers_[m + "::AXSetVoiceType"] = [](PpcCpuState&, GuestMemory&) {};
         handlers_[m + "::AXIsVoiceRunning"] = zero;
+        handlers_[m + "::AXUserBegin"] = [](PpcCpuState&, GuestMemory&) {};
+        handlers_[m + "::AXUserEnd"] = [](PpcCpuState&, GuestMemory&) {};
+        handlers_[m + "::AXUserIsProtected"] = zero;
     }
     handlers_["snd_user::AXFXSetHooks"] = [](PpcCpuState&, GuestMemory&) {};
+    handlers_["coreinit::OSIsAddressRangeDCValid"] = [](PpcCpuState& ctx, GuestMemory&) {
+        const uint32_t addr = ctx.gpr[3];
+        ctx.gpr[3] = (addr >= 0x02000000u && addr < 0xF8000000u) ? 1u : 0u;
+    };
+    handlers_["mic::MICUninit"] = zero;
+    handlers_["nn_fp::ResultToErrorCode__Q2_2nn2fpFRCQ2_2nn6Result"] = zero;
+    handlers_["nn_fp::ResultToErrorCode__Q2_2nn2fpFQ2_2nn6Result"] = zero;
+    handlers_["nn_boss::Initialize__Q2_2nn4bossFv"] = zero;
+    handlers_["nn_boss::Finalize__Q2_2nn4bossFv"] = zero;
+    handlers_["nn_boss::Set__Q3_2nn4boss17PlayReportSettingFPCcUi"] = zero;
 }
 
 void CafeOsRuntime::register_proc_ui() {
@@ -2810,25 +3230,207 @@ void CafeOsRuntime::register_nn_save() {
     auto one  = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 1; };
     handlers_["nn_save::SAVEInit"] = zero;
     handlers_["nn_save::SAVEShutdown"] = [](PpcCpuState&, GuestMemory&) {};
-    handlers_["nn_save::SAVEInitSaveDir"] = zero;
+    handlers_["nn_save::SAVEInitSaveDir"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        const int slot = static_cast<int>(ctx.gpr[3] & 0xFFu);
+        const std::string dir = resolve_host_save_path("", slot);
+        if (!dir.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(dir, ec);
+            Logger::info("SAVE", "Initialized save directory: " + dir);
+        }
+        ctx.gpr[3] = 0;
+    };
     handlers_["nn_save::SAVEGetSharedDataTitlePath"] = zero;
     handlers_["nn_save::SAVEGetSharedSaveDataPath"] = zero;
-    handlers_["nn_save::SAVEOpenFile"] = [](PpcCpuState& ctx, GuestMemory&) {
-        ctx.gpr[3] = static_cast<uint32_t>(-6); // FS_STATUS_NOT_FOUND (fresh save)
+
+    auto do_save_open = [this](GuestMemory& mem, int slot, const std::string& path,
+                               const std::string& mode, uint32_t out_handle_ptr) -> int32_t {
+        const std::string host_path = resolve_host_save_path(path, slot);
+        if (host_path.empty()) return -6;
+        OpenFileHandle h;
+        if (!open_host_save_handle(host_path, mode, h)) return -6;
+        const uint32_t fd = next_fd_++;
+        const size_t fsize = h.total_size;
+        open_files_[fd] = std::move(h);
+        if (out_handle_ptr) mem.write32(out_handle_ptr, fd);
+        Logger::info("SAVE", "SAVEOpenFile slot=" + std::to_string(slot) + " '" + path +
+                             "' (mode=" + mode + ", " + std::to_string(fsize) + " bytes) -> fd=" + std::to_string(fd));
+        return 0;
     };
-    handlers_["nn_save::SAVEOpenFileAsync"] = handlers_["nn_save::SAVEOpenFile"];
-    handlers_["nn_save::SAVEOpenDir"]       = handlers_["nn_save::SAVEOpenFile"];
-    handlers_["nn_save::SAVECloseDir"]      = zero;
-    handlers_["nn_save::SAVEGetStat"]       = handlers_["nn_save::SAVEOpenFile"];
-    handlers_["nn_save::SAVEGetStatAsync"]  = handlers_["nn_save::SAVEOpenFile"];
+
+    handlers_["nn_save::SAVEOpenFile"] = [do_save_open](PpcCpuState& ctx, GuestMemory& mem) {
+        // SAVEOpenFile(client, block, slotNo, path, mode, outHandle, flags)
+        const int slot = static_cast<int>(ctx.gpr[5] & 0xFFu);
+        const std::string path = mem.read_cstring(ctx.gpr[6]);
+        const std::string mode = ctx.gpr[7] ? mem.read_cstring(ctx.gpr[7]) : "r";
+        const uint32_t out_handle_ptr = ctx.gpr[8];
+        ctx.gpr[3] = static_cast<uint32_t>(do_save_open(mem, slot, path, mode, out_handle_ptr));
+    };
+    handlers_["nn_save::SAVEOpenFileAsync"] = [this, do_save_open](PpcCpuState& ctx, GuestMemory& mem) {
+        // SAVEOpenFileAsync(client, block, slotNo, path, mode, outHandle, flags, asyncData) -> r3..r10
+        const uint32_t client_va = ctx.gpr[3], block_va = ctx.gpr[4];
+        const int slot = static_cast<int>(ctx.gpr[5] & 0xFFu);
+        const std::string path = mem.read_cstring(ctx.gpr[6]);
+        const std::string mode = ctx.gpr[7] ? mem.read_cstring(ctx.gpr[7]) : "r";
+        const uint32_t out_handle_ptr = ctx.gpr[8];
+        const uint32_t async_va = ctx.gpr[10];
+        const int32_t status = do_save_open(mem, slot, path, mode, out_handle_ptr);
+        complete_fs_async(ctx, mem, client_va, block_va, async_va, status);
+        ctx.gpr[3] = 0;
+    };
+
+    auto do_save_stat = [this](GuestMemory& mem, int slot, const std::string& path, uint32_t stat_ptr) -> int32_t {
+        const std::string host_path = resolve_host_save_path(path, slot);
+        if (host_path.empty()) return -6;
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        if (fs::is_directory(host_path, ec)) {
+            if (stat_ptr) { mem.write32(stat_ptr + 0x00, 0x80000000u); mem.write32(stat_ptr + 0x10, 0u); }
+            return 0;
+        }
+        if (fs::is_regular_file(host_path, ec)) {
+            if (stat_ptr) {
+                mem.write32(stat_ptr + 0x00, 0u);
+                mem.write32(stat_ptr + 0x10, static_cast<uint32_t>(fs::file_size(host_path, ec)));
+            }
+            return 0;
+        }
+        return -6;
+    };
+
+    handlers_["nn_save::SAVEGetStat"] = [do_save_stat](PpcCpuState& ctx, GuestMemory& mem) {
+        // SAVEGetStat(client, block, slotNo, path, outStat, flags)
+        const int slot = static_cast<int>(ctx.gpr[5] & 0xFFu);
+        const std::string path = mem.read_cstring(ctx.gpr[6]);
+        ctx.gpr[3] = static_cast<uint32_t>(do_save_stat(mem, slot, path, ctx.gpr[7]));
+    };
+    handlers_["nn_save::SAVEGetStatAsync"] = [this, do_save_stat](PpcCpuState& ctx, GuestMemory& mem) {
+        // SAVEGetStatAsync(client, block, slotNo, path, outStat, flags, asyncData) -> r3..r9
+        const int slot = static_cast<int>(ctx.gpr[5] & 0xFFu);
+        const std::string path = mem.read_cstring(ctx.gpr[6]);
+        const int32_t status = do_save_stat(mem, slot, path, ctx.gpr[7]);
+        complete_fs_async(ctx, mem, ctx.gpr[3], ctx.gpr[4], ctx.gpr[9], status);
+        ctx.gpr[3] = 0;
+    };
+    handlers_["nn_save::SAVEMakeDir"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const int slot = static_cast<int>(ctx.gpr[5] & 0xFFu);
+        const std::string path = mem.read_cstring(ctx.gpr[6]);
+        const std::string host_path = resolve_host_save_path(path, slot);
+        if (!host_path.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(host_path, ec);
+        }
+        ctx.gpr[3] = 0;
+    };
+    handlers_["nn_save::SAVEMakeDirAsync"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const int slot = static_cast<int>(ctx.gpr[5] & 0xFFu);
+        const std::string path = mem.read_cstring(ctx.gpr[6]);
+        const std::string host_path = resolve_host_save_path(path, slot);
+        if (!host_path.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(host_path, ec);
+        }
+        complete_fs_async(ctx, mem, ctx.gpr[3], ctx.gpr[4], ctx.gpr[8], 0);
+        ctx.gpr[3] = 0;
+    };
+    handlers_["nn_save::SAVEOpenDir"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        // SAVEOpenDir(client, block, slotNo, path, outHandle, flags)
+        const int slot = static_cast<int>(ctx.gpr[5] & 0xFFu);
+        const std::string path = mem.read_cstring(ctx.gpr[6]);
+        const uint32_t out_handle_ptr = ctx.gpr[7];
+        const std::string host_path = resolve_host_save_path(path, slot);
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        if (host_path.empty() || !fs::is_directory(host_path, ec)) {
+            ctx.gpr[3] = static_cast<uint32_t>(-6);
+            return;
+        }
+        OpenDirHandle dh;
+        for (const auto& entry : fs::directory_iterator(host_path, ec)) {
+            OpenDirHandle::Entry e;
+            e.name = entry.path().filename().string();
+            e.is_dir = entry.is_directory(ec);
+            e.size = e.is_dir ? 0u : static_cast<uint32_t>(entry.file_size(ec));
+            dh.entries.push_back(std::move(e));
+        }
+        const uint32_t fd = next_fd_++;
+        open_dirs_[fd] = std::move(dh);
+        if (out_handle_ptr) mem.write32(out_handle_ptr, fd);
+        ctx.gpr[3] = 0;
+    };
+    handlers_["nn_save::SAVEOpenDirAsync"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const int slot = static_cast<int>(ctx.gpr[5] & 0xFFu);
+        const std::string path = mem.read_cstring(ctx.gpr[6]);
+        const uint32_t out_handle_ptr = ctx.gpr[7];
+        const std::string host_path = resolve_host_save_path(path, slot);
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        int32_t status = -6;
+        if (!host_path.empty() && fs::is_directory(host_path, ec)) {
+            OpenDirHandle dh;
+            for (const auto& entry : fs::directory_iterator(host_path, ec)) {
+                OpenDirHandle::Entry e;
+                e.name = entry.path().filename().string();
+                e.is_dir = entry.is_directory(ec);
+                e.size = e.is_dir ? 0u : static_cast<uint32_t>(entry.file_size(ec));
+                dh.entries.push_back(std::move(e));
+            }
+            const uint32_t fd = next_fd_++;
+            open_dirs_[fd] = std::move(dh);
+            if (out_handle_ptr) mem.write32(out_handle_ptr, fd);
+            status = 0;
+        }
+        complete_fs_async(ctx, mem, ctx.gpr[3], ctx.gpr[4], ctx.gpr[9], status);
+        ctx.gpr[3] = 0;
+    };
+    handlers_["nn_save::SAVECloseDir"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        open_dirs_.erase(ctx.gpr[5]);
+        ctx.gpr[3] = 0;
+    };
     handlers_["nn_save::SAVEGetFreeSpaceSize"] = [](PpcCpuState& ctx, GuestMemory& mem) {
         // SAVEGetFreeSpaceSize(client, block, slot, outFreeSize64, flags)
         if (ctx.gpr[6]) mem.write64(ctx.gpr[6], 64ull * 1024ull * 1024ull);
         ctx.gpr[3] = 0;
     };
-    handlers_["nn_save::SAVEGetFreeSpaceSizeAsync"] = handlers_["nn_save::SAVEGetFreeSpaceSize"];
-    handlers_["nn_save::SAVEFlushQuota"]    = zero;
-    handlers_["nn_save::SAVERemove"]        = zero;
+    handlers_["nn_save::SAVEGetFreeSpaceSizeAsync"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        if (ctx.gpr[6]) mem.write64(ctx.gpr[6], 64ull * 1024ull * 1024ull);
+        complete_fs_async(ctx, mem, ctx.gpr[3], ctx.gpr[4], ctx.gpr[8], 0);
+        ctx.gpr[3] = 0;
+    };
+    handlers_["nn_save::SAVEFlushQuota"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        for (const auto& [fd, f] : open_files_) {
+            if (f.is_host_save && f.writable) flush_host_save_handle(f);
+        }
+        ctx.gpr[3] = 0;
+    };
+    handlers_["nn_save::SAVEFlushQuotaAsync"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        for (const auto& [fd, f] : open_files_) {
+            if (f.is_host_save && f.writable) flush_host_save_handle(f);
+        }
+        complete_fs_async(ctx, mem, ctx.gpr[3], ctx.gpr[4], ctx.gpr[7], 0);
+        ctx.gpr[3] = 0;
+    };
+    handlers_["nn_save::SAVERemove"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const int slot = static_cast<int>(ctx.gpr[5] & 0xFFu);
+        const std::string path = mem.read_cstring(ctx.gpr[6]);
+        const std::string host_path = resolve_host_save_path(path, slot);
+        if (!host_path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(host_path, ec);
+        }
+        ctx.gpr[3] = 0;
+    };
+    handlers_["nn_save::SAVERemoveAsync"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const int slot = static_cast<int>(ctx.gpr[5] & 0xFFu);
+        const std::string path = mem.read_cstring(ctx.gpr[6]);
+        const std::string host_path = resolve_host_save_path(path, slot);
+        if (!host_path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(host_path, ec);
+        }
+        complete_fs_async(ctx, mem, ctx.gpr[3], ctx.gpr[4], ctx.gpr[8], 0);
+        ctx.gpr[3] = 0;
+    };
     handlers_["nn_act::Initialize__Q2_2nn3actFv"] = zero;
     handlers_["nn_act::Finalize__Q2_2nn3actFv"] = zero;
     handlers_["nn_act::GetErrorCode__Q2_2nn3actFRCQ2_2nn6Result"] = zero;

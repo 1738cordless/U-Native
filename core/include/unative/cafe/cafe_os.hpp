@@ -125,9 +125,23 @@ private:
     struct OpenFileHandle {
         std::shared_ptr<const std::vector<uint8_t>> data; // populated for small files (<= 16 MiB)
         std::string stream_virt_path;                     // populated for large streaming files (> 16 MiB)
+        std::string host_save_path;                       // host filesystem path for persistent save files
+        std::vector<uint8_t> save_buf;                    // live buffer synced to host_save_path on write/flush/close
+        bool is_host_save = false;
+        bool writable = false;
         size_t total_size = 0;
         size_t cursor = 0;
-        [[nodiscard]] bool valid() const noexcept { return data != nullptr || !stream_virt_path.empty(); }
+        [[nodiscard]] bool valid() const noexcept { return is_host_save || data != nullptr || !stream_virt_path.empty(); }
+    };
+
+    struct OpenDirHandle {
+        struct Entry {
+            std::string name;
+            bool is_dir = false;
+            uint32_t size = 0;
+        };
+        std::vector<Entry> entries;
+        size_t index = 0;
     };
 
     struct GuestHeap {
@@ -179,6 +193,7 @@ private:
     std::unordered_map<std::string, HleHandler> handlers_;
     std::unordered_map<std::string, std::shared_ptr<const std::vector<uint8_t>>> file_cache_;
     std::unordered_map<uint32_t, OpenFileHandle> open_files_;
+    std::unordered_map<uint32_t, OpenDirHandle> open_dirs_;
     std::deque<std::string> hle_trace_tail_;
     std::unordered_map<uint32_t, std::string> dynload_handles_;
     std::unordered_map<uint32_t, RplExportMap> dynload_rpl_exports_;
@@ -202,6 +217,12 @@ private:
     bool open_virtual_handle(const std::string& raw_path, OpenFileHandle& out_handle, std::string* out_virt = nullptr);
     int64_t stat_virtual_file_size(const std::string& raw_path) const;
     size_t read_from_handle(OpenFileHandle& f, size_t offset, size_t bytes, uint8_t* dst);
+    std::string resolve_host_save_path(const std::string& raw_path, int slot_no = -1) const;
+    bool open_host_save_handle(const std::string& host_path, const std::string& mode, OpenFileHandle& out_handle) const;
+    bool flush_host_save_handle(const OpenFileHandle& f) const;
+    size_t write_to_handle(OpenFileHandle& f, size_t offset, const uint8_t* src, size_t bytes);
+    void complete_fs_async(const PpcCpuState& caller_ctx, GuestMemory& mem, uint32_t client_va,
+                           uint32_t block_va, uint32_t async_va, int32_t status);
     uint32_t next_fd_ = 1;
     uint32_t next_dynload_handle_ = 0xDEAD0001u;
     uint32_t gx2r_alloc_fn_ = 0;

@@ -61,6 +61,18 @@ inline void emit_str_gpr(std::vector<uint32_t>& buf, uint32_t wt, uint8_t ppc_r)
     emit_str_ctx32(buf, wt, static_cast<size_t>(ppc_r) * 4u);
 }
 
+inline void emit_ldr_fpr(std::vector<uint32_t>& buf, uint32_t dt, uint8_t ppc_f) {
+    // LDR Dt, [X0, #(offsetof(PpcCpuState, fpr) + ppc_f * 16)]
+    const size_t off = offsetof(PpcCpuState, fpr) + static_cast<size_t>(ppc_f) * sizeof(PairedSingle);
+    emit_u32(buf, 0xFD400000u | (static_cast<uint32_t>(off >> 3) << 10) | (0u << 5) | (dt & 31u));
+}
+
+inline void emit_str_fpr(std::vector<uint32_t>& buf, uint32_t dt, uint8_t ppc_f) {
+    // STR Dt, [X0, #(offsetof(PpcCpuState, fpr) + ppc_f * 16)]
+    const size_t off = offsetof(PpcCpuState, fpr) + static_cast<size_t>(ppc_f) * sizeof(PairedSingle);
+    emit_u32(buf, 0xFD000000u | (static_cast<uint32_t>(off >> 3) << 10) | (0u << 5) | (dt & 31u));
+}
+
 inline void emit_mov_imm32(std::vector<uint32_t>& buf, uint32_t wt, uint32_t imm) {
     const uint32_t lo = imm & 0xFFFFu;
     const uint32_t hi = (imm >> 16) & 0xFFFFu;
@@ -112,9 +124,41 @@ inline bool is_arm64_block_supported(const PpcInsn& in) noexcept {
         case PpcOpcode::STBU:
         case PpcOpcode::STBX:
         case PpcOpcode::LHZ:
+        case PpcOpcode::LHZU:
         case PpcOpcode::LHZX:
+        case PpcOpcode::LHA:
+        case PpcOpcode::LHAU:
+        case PpcOpcode::LHAX:
         case PpcOpcode::STH:
+        case PpcOpcode::STHU:
         case PpcOpcode::STHX:
+        case PpcOpcode::LFS:
+        case PpcOpcode::LFSU:
+        case PpcOpcode::LFSX:
+        case PpcOpcode::STFS:
+        case PpcOpcode::STFSU:
+        case PpcOpcode::STFSX:
+        case PpcOpcode::LFD:
+        case PpcOpcode::LFDU:
+        case PpcOpcode::LFDX:
+        case PpcOpcode::STFD:
+        case PpcOpcode::STFDU:
+        case PpcOpcode::STFDX:
+        case PpcOpcode::FMR:
+        case PpcOpcode::FNEG:
+        case PpcOpcode::FABS:
+        case PpcOpcode::FADD:
+        case PpcOpcode::FSUB:
+        case PpcOpcode::FMUL:
+        case PpcOpcode::FDIV:
+        case PpcOpcode::FADDS:
+        case PpcOpcode::FSUBS:
+        case PpcOpcode::FMULS:
+        case PpcOpcode::FDIVS:
+        case PpcOpcode::FMADD:
+        case PpcOpcode::FMSUB:
+        case PpcOpcode::FMADDS:
+        case PpcOpcode::FMSUBS:
             return true;
         default:
             return false;
@@ -178,14 +222,14 @@ void PpcAotEngine::emit_arm64_blocks_for_flat(uint32_t base, uint32_t end,
             ++i;
             continue;
         }
-        // Scan maximal straight-line run of supported instructions (up to 48 insns per block)
+        // Scan maximal straight-line run of supported instructions (up to 96 insns per block)
         size_t len = 0;
-        while (i + len < n_slots && len < 48u &&
+        while (i + len < n_slots && len < 96u &&
                flags[i + len] == 1u &&
                is_arm64_block_supported(insns[i + len])) {
             ++len;
         }
-        if (len < 3u) {
+        if (len < 2u) {
             i += std::max<size_t>(1u, len);
             continue;
         }
@@ -219,7 +263,12 @@ void PpcAotEngine::emit_arm64_blocks_for_flat(uint32_t base, uint32_t end,
             emit_u32(code, 0x530C7D2Au); // LSR W10, W9, #12
             // W11 = W9 & 0xFFF (page offset, upper 32 bits of X11 guaranteed zero)
             emit_u32(code, 0x12002D2Bu); // AND W11, W9, #0xFFF
-            if (access_size == 4u) {
+            if (access_size == 8u) {
+                // CMP W11, #4088 (0xFF8); B.HI bailout
+                emit_u32(code, 0x713FE17Fu);
+                patches.push_back({code.size(), done_count, false});
+                emit_u32(code, 0x54000008u); // placeholder B.HI
+            } else if (access_size == 4u) {
                 // CMP W11, #4092 (0xFFC); B.HI bailout
                 emit_u32(code, 0x713FF17Fu);
                 patches.push_back({code.size(), done_count, false});
@@ -445,19 +494,140 @@ void PpcAotEngine::emit_arm64_blocks_for_flat(uint32_t base, uint32_t end,
                     if (in.op == PpcOpcode::STBU && in.ra != 0) emit_str_gpr(code, 9, in.ra);
                     break;
                 case PpcOpcode::LHZ:
+                case PpcOpcode::LHZU:
                 case PpcOpcode::LHZX:
                     emit_fastmem_ea_and_lookup(in.ra, in.op == PpcOpcode::LHZX, in.rb, in.simm, 2u, done_k);
                     emit_u32(code, 0x786B698Du); // LDRH W13, [X12, X11]
                     emit_u32(code, 0x5AC005ADu); // REV16 W13, W13
-                    emit_u32(code, 0x53003DADu); // UXTH W13, W13 (UBFM W13, W13, #0, #15)
+                    emit_u32(code, 0x53003DADu); // UXTH W13, W13
                     emit_str_gpr(code, 13, in.rd);
+                    if (in.op == PpcOpcode::LHZU && in.ra != 0) emit_str_gpr(code, 9, in.ra);
+                    break;
+                case PpcOpcode::LHA:
+                case PpcOpcode::LHAU:
+                case PpcOpcode::LHAX:
+                    emit_fastmem_ea_and_lookup(in.ra, in.op == PpcOpcode::LHAX, in.rb, in.simm, 2u, done_k);
+                    emit_u32(code, 0x786B698Du); // LDRH W13, [X12, X11]
+                    emit_u32(code, 0x5AC005ADu); // REV16 W13, W13
+                    emit_u32(code, 0x13003DADu); // SXTH W13, W13
+                    emit_str_gpr(code, 13, in.rd);
+                    if (in.op == PpcOpcode::LHAU && in.ra != 0) emit_str_gpr(code, 9, in.ra);
                     break;
                 case PpcOpcode::STH:
+                case PpcOpcode::STHU:
                 case PpcOpcode::STHX:
                     emit_fastmem_ea_and_lookup(in.ra, in.op == PpcOpcode::STHX, in.rb, in.simm, 2u, done_k);
                     emit_ldr_gpr(code, 13, in.rd);
                     emit_u32(code, 0x5AC005ADu); // REV16 W13, W13
                     emit_u32(code, 0x782B698Du); // STRH W13, [X12, X11]
+                    if (in.op == PpcOpcode::STHU && in.ra != 0) emit_str_gpr(code, 9, in.ra);
+                    break;
+                case PpcOpcode::LFS:
+                case PpcOpcode::LFSU:
+                case PpcOpcode::LFSX:
+                    emit_fastmem_ea_and_lookup(in.ra, in.op == PpcOpcode::LFSX, in.rb, in.simm, 4u, done_k);
+                    emit_u32(code, 0xB86B698Du); // LDR W13, [X12, X11]
+                    emit_u32(code, 0x5AC009ADu); // REV W13, W13
+                    emit_u32(code, 0x1E2701A0u); // FMOV S0, W13
+                    emit_u32(code, 0x1E22C000u); // FCVT D0, S0
+                    emit_str_fpr(code, 0, in.rd);
+                    if (in.op == PpcOpcode::LFSU && in.ra != 0) emit_str_gpr(code, 9, in.ra);
+                    break;
+                case PpcOpcode::STFS:
+                case PpcOpcode::STFSU:
+                case PpcOpcode::STFSX:
+                    emit_fastmem_ea_and_lookup(in.ra, in.op == PpcOpcode::STFSX, in.rb, in.simm, 4u, done_k);
+                    emit_ldr_fpr(code, 0, in.rd);
+                    emit_u32(code, 0x1E624000u); // FCVT S0, D0
+                    emit_u32(code, 0x1E26000Du); // FMOV W13, S0
+                    emit_u32(code, 0x5AC009ADu); // REV W13, W13
+                    emit_u32(code, 0xB82B698Du); // STR W13, [X12, X11]
+                    if (in.op == PpcOpcode::STFSU && in.ra != 0) emit_str_gpr(code, 9, in.ra);
+                    break;
+                case PpcOpcode::LFD:
+                case PpcOpcode::LFDU:
+                case PpcOpcode::LFDX:
+                    emit_fastmem_ea_and_lookup(in.ra, in.op == PpcOpcode::LFDX, in.rb, in.simm, 8u, done_k);
+                    emit_u32(code, 0xF86B698Du); // LDR X13, [X12, X11]
+                    emit_u32(code, 0xDAC00DADu); // REV X13, X13
+                    emit_u32(code, 0x9E6701A0u); // FMOV D0, X13
+                    emit_str_fpr(code, 0, in.rd);
+                    if (in.op == PpcOpcode::LFDU && in.ra != 0) emit_str_gpr(code, 9, in.ra);
+                    break;
+                case PpcOpcode::STFD:
+                case PpcOpcode::STFDU:
+                case PpcOpcode::STFDX:
+                    emit_fastmem_ea_and_lookup(in.ra, in.op == PpcOpcode::STFDX, in.rb, in.simm, 8u, done_k);
+                    emit_ldr_fpr(code, 0, in.rd);
+                    emit_u32(code, 0x9E66000Du); // FMOV X13, D0
+                    emit_u32(code, 0xDAC00DADu); // REV X13, X13
+                    emit_u32(code, 0xF82B698Du); // STR X13, [X12, X11]
+                    if (in.op == PpcOpcode::STFDU && in.ra != 0) emit_str_gpr(code, 9, in.ra);
+                    break;
+                case PpcOpcode::FMR:
+                    emit_ldr_fpr(code, 0, in.rb);
+                    emit_str_fpr(code, 0, in.rd);
+                    break;
+                case PpcOpcode::FNEG:
+                    emit_ldr_fpr(code, 0, in.rb);
+                    emit_u32(code, 0x1E614000u); // FNEG D0, D0
+                    emit_str_fpr(code, 0, in.rd);
+                    break;
+                case PpcOpcode::FABS:
+                    emit_ldr_fpr(code, 0, in.rb);
+                    emit_u32(code, 0x1E60C000u); // FABS D0, D0
+                    emit_str_fpr(code, 0, in.rd);
+                    break;
+                case PpcOpcode::FADD:
+                case PpcOpcode::FADDS:
+                    emit_ldr_fpr(code, 0, in.ra);
+                    emit_ldr_fpr(code, 1, in.rb);
+                    emit_u32(code, 0x1E612800u); // FADD D0, D0, D1
+                    if (in.op == PpcOpcode::FADDS) { emit_u32(code, 0x1E624000u); emit_u32(code, 0x1E22C000u); }
+                    emit_str_fpr(code, 0, in.rd);
+                    break;
+                case PpcOpcode::FSUB:
+                case PpcOpcode::FSUBS:
+                    emit_ldr_fpr(code, 0, in.ra);
+                    emit_ldr_fpr(code, 1, in.rb);
+                    emit_u32(code, 0x1E613800u); // FSUB D0, D0, D1
+                    if (in.op == PpcOpcode::FSUBS) { emit_u32(code, 0x1E624000u); emit_u32(code, 0x1E22C000u); }
+                    emit_str_fpr(code, 0, in.rd);
+                    break;
+                case PpcOpcode::FMUL:
+                case PpcOpcode::FMULS:
+                    emit_ldr_fpr(code, 0, in.ra);
+                    emit_ldr_fpr(code, 1, in.rc_reg);
+                    emit_u32(code, 0x1E610800u); // FMUL D0, D0, D1
+                    if (in.op == PpcOpcode::FMULS) { emit_u32(code, 0x1E624000u); emit_u32(code, 0x1E22C000u); }
+                    emit_str_fpr(code, 0, in.rd);
+                    break;
+                case PpcOpcode::FDIV:
+                case PpcOpcode::FDIVS:
+                    emit_ldr_fpr(code, 0, in.ra);
+                    emit_ldr_fpr(code, 1, in.rb);
+                    emit_u32(code, 0x1E611800u); // FDIV D0, D0, D1
+                    if (in.op == PpcOpcode::FDIVS) { emit_u32(code, 0x1E624000u); emit_u32(code, 0x1E22C000u); }
+                    emit_str_fpr(code, 0, in.rd);
+                    break;
+                case PpcOpcode::FMADD:
+                case PpcOpcode::FMADDS:
+                    emit_ldr_fpr(code, 0, in.ra);
+                    emit_ldr_fpr(code, 1, in.rc_reg);
+                    emit_ldr_fpr(code, 2, in.rb);
+                    emit_u32(code, 0x1F410800u); // FMADD D0, D0, D1, D2
+                    if (in.op == PpcOpcode::FMADDS) { emit_u32(code, 0x1E624000u); emit_u32(code, 0x1E22C000u); }
+                    emit_str_fpr(code, 0, in.rd);
+                    break;
+                case PpcOpcode::FMSUB:
+                case PpcOpcode::FMSUBS:
+                    emit_ldr_fpr(code, 0, in.ra);
+                    emit_ldr_fpr(code, 1, in.rc_reg);
+                    emit_ldr_fpr(code, 2, in.rb);
+                    emit_u32(code, 0x1E614042u); // FNEG D2, D2
+                    emit_u32(code, 0x1F410800u); // FMADD D0, D0, D1, D2
+                    if (in.op == PpcOpcode::FMSUBS) { emit_u32(code, 0x1E624000u); emit_u32(code, 0x1E22C000u); }
+                    emit_str_fpr(code, 0, in.rd);
                     break;
                 default:
                     break;
@@ -591,9 +761,9 @@ AotCompilationReport PpcAotEngine::compile_module(const RpxModule& mod, const Pp
                 }
             }
         }
-        // Emit native ARM64 basic blocks with inline fastmem (32 MiB slab on Android ARM64)
+        // Emit native ARM64 basic blocks with inline fastmem + FP (48 MiB slab on Android ARM64)
         emit_arm64_blocks_for_flat(flat_base_, flat_end_, flat_insns_, flat_flags_,
-                                   flat_arm64_entries_, 32u * 1024u * 1024u);
+                                   flat_arm64_entries_, 48u * 1024u * 1024u);
     }
 
     report_.functions_compiled = funcs_.size();
@@ -1461,7 +1631,7 @@ void PpcAotEngine::exec_single(const PpcInsn& in, PpcCpuState& ctx, GuestMemory&
             if (eval_branch_cond(in, ctx)) {
                 if (in.lk) ctx.lr = in.addr + 4;
                 const uint32_t target = ctx.ctr & ~3u;
-                if (target == 0 && in.lk && null_bctrl_recoveries_ < 64u) {
+                if (target == 0 && in.lk && null_bctrl_recoveries_ < 4096u) {
                     null_bctrl_recoveries_++;
                     if (null_bctrl_recoveries_ <= 8u) {
                         char wbuf[128];

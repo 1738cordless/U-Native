@@ -144,6 +144,13 @@ class GameActivity : ComponentActivity(), SensorEventListener {
         val asyncShaders = intent.getBooleanExtra("async_shaders", true)
         val usingCustomProfile = intent.getBooleanExtra("using_custom_profile", false)
         val hookLibDir = applicationInfo.nativeLibraryDir ?: ""
+        val requestedSaveDir = intent.getStringExtra("game_save_dir") ?: ""
+        val safeSaveId = titleId.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "default" }
+        val resolvedSaveDir = if (requestedSaveDir.isNotBlank() && !requestedSaveDir.startsWith("content://")) {
+            java.io.File(requestedSaveDir).apply { mkdirs() }.absolutePath
+        } else {
+            java.io.File(getExternalFilesDir(null) ?: filesDir, "saves/$safeSaveId").apply { mkdirs() }.absolutePath
+        }
         gyroEnabledState.value = intent.getBooleanExtra("gyro", true)
 
         val priorPlaytimeSeconds = PlaytimeStore.getForTitle(this, titleId).totalSeconds
@@ -225,6 +232,7 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                                         val surf = holder.surface
                                         if (surf == null || !surf.isValid) return
                                         sessionStarted = true
+                                        UNativeBridge.nativeSetSaveDir(resolvedSaveDir)
                                         UNativeBridge.nativeStartWithSurface(
                                             surf,
                                             width.coerceAtLeast(1280),

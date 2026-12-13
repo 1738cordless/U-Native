@@ -480,6 +480,91 @@ int main() {
         std::cout << "[PASS] Standalone build, case-insensitive streaming FS, & OE=1 PPC opcodes verified\n";
     }
 
+    // 9. Automatic Persistent Per-Game Save Round-Trip (nn_save + coreinit::FS*)
+    {
+        const auto save_dir = std::filesystem::temp_directory_path() / "unative_test_saves";
+        std::error_code sec;
+        std::filesystem::remove_all(save_dir, sec);
+
+        GuestMemory mem;
+        UNATIVE_CHECK(mem.map_region(0x10100000u, 65536u, true, false, "test_save").is_ok());
+
+        const uint32_t path_va = 0x10100000u;
+        const uint32_t mode_w_va = 0x10100040u;
+        const uint32_t mode_r_va = 0x10100050u;
+        const uint32_t fd_out_va = 0x10100060u;
+        const uint32_t stat_va = 0x10100080u;
+        const uint32_t write_buf_va = 0x10100100u;
+        const uint32_t read_buf_va = 0x10100200u;
+
+        auto write_cstr = [&](uint32_t va, const char* s) {
+            for (size_t i = 0; s[i]; ++i) mem.write8(va + static_cast<uint32_t>(i), static_cast<uint8_t>(s[i]));
+            mem.write8(va + static_cast<uint32_t>(std::strlen(s)), 0);
+        };
+        write_cstr(path_va, "slot0/progress.sav");
+        write_cstr(mode_w_va, "wb");
+        write_cstr(mode_r_va, "rb");
+        const char* payload = "UNATIVE_AUTOSAVE_PERSISTED_OK_1234";
+        const uint32_t payload_len = static_cast<uint32_t>(std::strlen(payload));
+        for (uint32_t i = 0; i < payload_len; ++i) mem.write8(write_buf_va + i, static_cast<uint8_t>(payload[i]));
+
+        // Session 1: verify fresh save returns NOT_FOUND (-6), then create & write save
+        {
+            CafeOsRuntime os1;
+            os1.set_save_directory(save_dir.string());
+            PpcCpuState ctx{};
+
+            ctx.gpr[5] = 1; ctx.gpr[6] = path_va; ctx.gpr[7] = stat_va;
+            os1.call_hle("nn_save", "SAVEGetStat", ctx, mem);
+            UNATIVE_CHECK(static_cast<int32_t>(ctx.gpr[3]) == -6);
+
+            ctx.gpr[5] = 1; ctx.gpr[6] = path_va; ctx.gpr[7] = mode_w_va; ctx.gpr[8] = fd_out_va;
+            os1.call_hle("nn_save", "SAVEOpenFile", ctx, mem);
+            UNATIVE_CHECK(ctx.gpr[3] == 0u);
+            const uint32_t fd = mem.read32(fd_out_va);
+            UNATIVE_CHECK(fd != 0u);
+
+            ctx.gpr[5] = write_buf_va; ctx.gpr[6] = 1; ctx.gpr[7] = payload_len; ctx.gpr[8] = fd;
+            os1.call_hle("coreinit", "FSWriteFile", ctx, mem);
+            UNATIVE_CHECK(ctx.gpr[3] == payload_len);
+
+            ctx.gpr[5] = fd;
+            os1.call_hle("coreinit", "FSCloseFile", ctx, mem);
+            UNATIVE_CHECK(ctx.gpr[3] == 0u);
+        }
+
+        // Session 2 (brand new runtime after closing & reopening game): verify save persists on disk!
+        {
+            CafeOsRuntime os2;
+            os2.set_save_directory(save_dir.string());
+            PpcCpuState ctx{};
+
+            ctx.gpr[5] = 1; ctx.gpr[6] = path_va; ctx.gpr[7] = stat_va;
+            os2.call_hle("nn_save", "SAVEGetStat", ctx, mem);
+            UNATIVE_CHECK(ctx.gpr[3] == 0u);
+            UNATIVE_CHECK(mem.read32(stat_va + 0x10) == payload_len);
+
+            ctx.gpr[5] = 1; ctx.gpr[6] = path_va; ctx.gpr[7] = mode_r_va; ctx.gpr[8] = fd_out_va;
+            os2.call_hle("nn_save", "SAVEOpenFile", ctx, mem);
+            UNATIVE_CHECK(ctx.gpr[3] == 0u);
+            const uint32_t fd = mem.read32(fd_out_va);
+
+            ctx.gpr[5] = read_buf_va; ctx.gpr[6] = 1; ctx.gpr[7] = payload_len; ctx.gpr[8] = fd;
+            os2.call_hle("coreinit", "FSReadFile", ctx, mem);
+            UNATIVE_CHECK(ctx.gpr[3] == payload_len);
+
+            std::string got(payload_len, '\0');
+            for (uint32_t i = 0; i < payload_len; ++i) got[i] = static_cast<char>(mem.read8(read_buf_va + i));
+            UNATIVE_CHECK(got == payload);
+
+            ctx.gpr[5] = fd;
+            os2.call_hle("coreinit", "FSCloseFile", ctx, mem);
+        }
+
+        std::filesystem::remove_all(save_dir, sec);
+        std::cout << "[PASS] Automatic persistent per-game saves verified across sessions\n";
+    }
+
     std::error_code ec;
     std::filesystem::remove(tmp_wua, ec);
     std::cout << "[ALL TESTS PASSED] U Native core pipeline is green!\n";

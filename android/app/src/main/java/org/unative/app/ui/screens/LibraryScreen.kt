@@ -508,12 +508,9 @@ fun LibraryScreen(
                 }
             }
 
-            // Compact Bottom Floating Title & Quick-Launch Bar + Rounded-Square Page Dots (main reference!)
-            if (selectedGame != null) {
-                BottomTitleAndDotsBar(
-                    game = selectedGame,
-                    playtimeStats = playtimeByTitleId[selectedGame.titleId],
-                    hasCustomProfile = perGameProfiles[selectedGame.titleId]?.enabled == true,
+            // Clean console page indicator dots only (hover title + Build/Play banner removed)
+            if (pageCount > 1) {
+                BottomPageDotsBar(
                     pageCount = pageCount,
                     currentPage = pagerState.currentPage,
                     onPageSelected = { targetPage ->
@@ -522,10 +519,7 @@ fun LibraryScreen(
                             val firstOnPage = (targetPage * pageSize).coerceAtMost(filteredGames.lastIndex)
                             selectedIndex = firstOnPage
                         }
-                    },
-                    onPlayClick = { onPlayClick(selectedGame) },
-                    onOpenGamePage = { onOpenGamePage(selectedGame, 0) },
-                    onOpenGameSettings = { onOpenGamePage(selectedGame, 0) }
+                    }
                 )
             }
         }
@@ -682,143 +676,19 @@ private fun EmptyCeramicSlot(size: Dp) {
 }
 
 @Composable
-private fun BottomTitleAndDotsBar(
-    game: WuaGameEntry,
-    playtimeStats: PlaytimeStats?,
-    hasCustomProfile: Boolean,
+private fun BottomPageDotsBar(
     pageCount: Int,
     currentPage: Int,
-    onPageSelected: (Int) -> Unit,
-    onPlayClick: () -> Unit,
-    onOpenGamePage: () -> Unit,
-    onOpenGameSettings: () -> Unit
+    onPageSelected: (Int) -> Unit
 ) {
     val palette = LocalUNativeColors.current
-    val pillShape = RoundedCornerShape(16.dp)
-    val playtimeText = PlaytimeStore.formatPlaytime(playtimeStats?.totalSeconds ?: 0L)
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 24.dp, vertical = 6.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(7.dp)
+            .padding(horizontal = 24.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Clean, calm bottom title bar matching console home screens (zero shadow lag, zero badge spam)
-        Row(
-            modifier = Modifier
-                .widthIn(max = 540.dp)
-                .fillMaxWidth()
-                .clip(pillShape)
-                .background(palette.pillBackground)
-                .border(1.dp, palette.glassBorder, pillShape)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onOpenGamePage
-                )
-                .padding(horizontal = 14.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            AnimatedContent(
-                targetState = game,
-                transitionSpec = { fadeIn(tween(110)) togetherWith fadeOut(tween(80)) },
-                label = "bottomTitleFade",
-                modifier = Modifier.weight(1f).padding(end = 10.dp)
-            ) { target ->
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = target.titleName,
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.textPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    if (playtimeStats != null && playtimeStats.totalSeconds > 0L) {
-                        Text(
-                            text = "•  $playtimeText",
-                            fontSize = 11.5.sp,
-                            color = palette.textSecondary,
-                            maxLines = 1
-                        )
-                    } else if (!target.isBuilt) {
-                        Text(
-                            text = "•  Needs Build",
-                            fontSize = 11.5.sp,
-                            color = palette.textSecondary,
-                            maxLines = 1
-                        )
-                    } else if (hasCustomProfile) {
-                        Text(
-                            text = "•  Custom Profile",
-                            fontSize = 11.5.sp,
-                            color = palette.accentPrimary,
-                            maxLines = 1
-                        )
-                    }
-                }
-            }
-
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(32.dp)
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(palette.glassCardSubtle)
-                        .border(1.dp, palette.glassBorder, RoundedCornerShape(9.dp))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = onOpenGameSettings
-                        ),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Rounded.Tune, contentDescription = "Game Options", tint = palette.textSecondary, modifier = Modifier.size(16.dp))
-                }
-
-                Box(
-                    modifier = Modifier
-                        .height(32.dp)
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(if (game.isBuilt) UNativeAccentGreen else palette.accentPrimary)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = { if (game.isBuilt) onPlayClick() else onOpenGamePage() }
-                        )
-                        .padding(horizontal = 13.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (game.isBuilt) Icons.Rounded.PlayArrow else Icons.Rounded.Build,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Text(
-                            text = if (game.isBuilt) "Play" else "Build",
-                            color = Color.White,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                }
-            }
-        }
-
         // Smooth spring-expanding console page indicator pills
         Row(
             horizontalArrangement = Arrangement.spacedBy(7.dp),

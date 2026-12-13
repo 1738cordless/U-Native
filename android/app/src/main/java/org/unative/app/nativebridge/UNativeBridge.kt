@@ -43,6 +43,7 @@ object UNativeBridge {
         asyncShaders: Boolean
     ): Boolean
 
+    external fun nativeSetSaveDir(saveDir: String)
     external fun nativeRequestStop()
     external fun nativeStopGame()
 
