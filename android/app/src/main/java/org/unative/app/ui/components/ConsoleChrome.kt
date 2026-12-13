@@ -21,7 +21,6 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -32,8 +31,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -199,55 +200,58 @@ fun ConsoleMainTopBar(
             }
         }
 
-        // Right: Clean Open Clock + Battery + Controller Indicator directly on the canvas
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            if (controllerConnected) {
-                Icon(
-                    imageVector = Icons.Rounded.SportsEsports,
-                    contentDescription = "Controller Connected",
-                    tint = palette.accentSuccess,
-                    modifier = Modifier.size(19.dp)
-                )
-            }
-
+            // Right: Tactile Ceramic Status Capsule (Controller + Battery + Clock)
             Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(palette.pillBackground.copy(alpha = 0.88f))
+                    .border(1.dp, palette.glassBorder, RoundedCornerShape(999.dp))
+                    .padding(horizontal = 13.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(11.dp)
             ) {
-                val batteryTint = when {
-                    status.isCharging -> palette.accentSuccess
-                    status.batteryPercent <= 18 -> palette.accentDanger
-                    status.batteryPercent <= 35 -> UNativeAmber
-                    else -> palette.accentSuccess
+                if (controllerConnected) {
+                    ConsoleGlyphs.GamepadBadge(
+                        color = palette.accentSuccess,
+                        size = 18.dp
+                    )
                 }
-                Icon(
-                    imageVector = when {
-                        status.isCharging -> Icons.Rounded.BatteryChargingFull
-                        status.batteryPercent >= 85 -> Icons.Rounded.BatteryFull
-                        else -> Icons.Rounded.BatteryStd
-                    },
-                    contentDescription = "Battery",
-                    tint = batteryTint,
-                    modifier = Modifier.size(18.dp)
-                )
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    val batteryTint = when {
+                        status.isCharging -> palette.accentSuccess
+                        status.batteryPercent <= 18 -> palette.accentDanger
+                        status.batteryPercent <= 35 -> UNativeAmber
+                        else -> palette.accentSuccess
+                    }
+                    Icon(
+                        imageVector = when {
+                            status.isCharging -> Icons.Rounded.BatteryChargingFull
+                            status.batteryPercent >= 85 -> Icons.Rounded.BatteryFull
+                            else -> Icons.Rounded.BatteryStd
+                        },
+                        contentDescription = "Battery",
+                        tint = batteryTint,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Text(
+                        text = "${status.batteryPercent}%",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textSecondary
+                    )
+                }
+
                 Text(
-                    text = "${status.batteryPercent}%",
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = palette.textSecondary
+                    text = status.timeText,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = palette.textPrimary
                 )
             }
-
-            Text(
-                text = status.timeText,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = palette.textPrimary
-            )
-        }
     }
 }
 
@@ -262,29 +266,43 @@ private fun TopBarIconItem(
     onClick: () -> Unit
 ) {
     val palette = LocalUNativeColors.current
-    val shape = RoundedCornerShape(11.dp)
+    val shape = RoundedCornerShape(13.dp)
     val isActiveNavTab = isActiveTab && action != TopBarAction.FILTER
+    val ceramicBg = if (isActiveNavTab) {
+        Brush.verticalGradient(
+            listOf(
+                palette.glassCardElevated,
+                if (palette.isDark) lerp(palette.glassCard, Color.Black, 0.14f)
+                else lerp(palette.glassCard, Color(0xFFE7EEF6), 0.35f)
+            )
+        )
+    } else {
+        Brush.verticalGradient(
+            listOf(
+                palette.glassCard.copy(alpha = if (palette.isDark) 0.55f else 0.72f),
+                palette.glassCardSubtle.copy(alpha = if (palette.isDark) 0.45f else 0.58f)
+            )
+        )
+    }
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(3.dp)
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Box(
             modifier = Modifier
-                .size(40.dp)
+                .size(42.dp)
                 .explicitBreathingCursor(
                     active = isCursorFocused,
-                    cornerRadius = 11.dp,
-                    scaleWhenActive = 1.05f
+                    cornerRadius = 13.dp,
+                    scaleWhenActive = 1.06f
                 )
                 .clip(shape)
-                .background(
-                    if (isActiveNavTab) {
-                        palette.glassCard.copy(alpha = if (palette.isDark) 0.9f else 0.95f)
-                    } else Color.Transparent
-                )
-                .then(
-                    if (isActiveNavTab) Modifier.border(1.dp, palette.glassBorder, shape) else Modifier
+                .background(ceramicBg)
+                .border(
+                    width = 1.dp,
+                    color = if (isActiveNavTab) tint.copy(alpha = 0.55f) else palette.glassBorder.copy(alpha = 0.85f),
+                    shape = shape
                 )
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
@@ -293,12 +311,12 @@ private fun TopBarIconItem(
                 ),
             contentAlignment = Alignment.Center
         ) {
-            Icon(
-                imageVector = action.icon,
-                contentDescription = action.label,
-                tint = tint,
-                modifier = Modifier.size(24.dp)
-            )
+            when (action) {
+                TopBarAction.LIBRARY -> ConsoleGlyphs.LibraryGrid(color = tint, size = 21.dp)
+                TopBarAction.BUILDS -> ConsoleGlyphs.CompilerCore(color = tint, size = 22.dp)
+                TopBarAction.FILTER -> ConsoleGlyphs.FilterSliders(color = tint, size = 21.dp)
+                TopBarAction.SETTINGS -> ConsoleGlyphs.ConsoleGear(color = tint, size = 22.dp)
+            }
             if (showBadgeDot) {
                 Box(
                     modifier = Modifier
@@ -314,8 +332,8 @@ private fun TopBarIconItem(
         // Crisp razor-thin active tab anchor
         Box(
             modifier = Modifier
-                .width(if (isActiveNavTab) 16.dp else 0.dp)
-                .height(2.5.dp)
+                .width(if (isActiveNavTab) 18.dp else 0.dp)
+                .height(3.dp)
                 .clip(CircleShape)
                 .background(tint)
         )

@@ -81,6 +81,7 @@ public:
     void attach_audio(AudioBackend* audio) { audio_ = audio; }
     void set_trace_hle(bool enable) { trace_hle_ = enable; }
     void set_profile_hle(bool enable) { profile_hle_ = enable; }
+    void set_virtual_clock(bool enable) { virtual_clock_ = enable; }
     [[nodiscard]] const std::unordered_map<std::string, uint64_t>& hle_call_counts() const noexcept { return hle_call_counts_; }
     using DynLoadRegistrar = std::function<uint32_t(const std::string& module_name, const std::string& symbol_name)>;
     using RplExportMap = std::unordered_map<std::string, std::pair<uint32_t, bool>>; // sym -> {vaddr, is_data}
@@ -106,7 +107,7 @@ public:
     [[nodiscard]] bool has_other_runnable_threads() const noexcept;
     [[nodiscard]] bool consume_yield_request() noexcept;
     // Returns true if switched to another runnable thread; false if current thread stays active.
-    bool schedule_next_thread(PpcCpuState& active_ctx, bool current_exited = false);
+    bool schedule_next_thread(PpcCpuState& active_ctx, bool current_exited = false, GuestMemory* mem = nullptr);
     [[nodiscard]] uint32_t active_thread_va() const noexcept { return active_thread_va_; }
 
     [[nodiscard]] const CafeDiagnosticCounters& diagnostics() const noexcept { return diag_; }
@@ -212,6 +213,7 @@ private:
     bool proc_ui_running_ = true;
     bool trace_hle_ = false;
     bool profile_hle_ = false;
+    bool virtual_clock_ = false;
     std::unordered_map<std::string, uint64_t> hle_call_counts_;
 
     void register_coreinit();

@@ -1,5 +1,6 @@
 package org.unative.app.ui
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
@@ -10,6 +11,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -23,8 +25,6 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -39,15 +39,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.unative.app.gpu.InstalledGpuDriver
 import org.unative.app.model.AppThemeMode
-import org.unative.app.model.BuildResultInfo
 import org.unative.app.model.UNativeSettings
 import org.unative.app.model.WuaGameEntry
 import org.unative.app.service.AotBuildProgressSnapshot
 import org.unative.app.storage.StorageManager
 import org.unative.app.storage.StorageVolumeOption
+import org.unative.app.ui.components.BuildCrashPromptContent
 import org.unative.app.ui.components.ConsoleMainTopBar
 import org.unative.app.ui.components.ConsolePrimaryButton
 import org.unative.app.ui.components.ConsoleSecondaryButton
+import org.unative.app.ui.components.ConsoleToggleSwitch
 import org.unative.app.ui.components.ControllerHintStrip
 import org.unative.app.ui.components.FloatingConsoleSheet
 import org.unative.app.ui.components.FloatingSheetHeader
@@ -57,9 +58,9 @@ import org.unative.app.ui.components.OledBuildSleepCurtain
 import org.unative.app.ui.components.ProvideCursorBreath
 import org.unative.app.ui.components.TopBarAction
 import org.unative.app.ui.components.consoleFocusable
-import org.unative.app.ui.screens.AotPipelineStages
 import org.unative.app.ui.screens.BuildScreen
 import org.unative.app.ui.screens.DriverDownloaderSheetContent
+import org.unative.app.ui.screens.GameMenuNavEvent
 import org.unative.app.ui.screens.GamePageScreen
 import org.unative.app.ui.screens.HomeNavEvent
 import org.unative.app.ui.screens.LibraryFilterSortSheetContent
@@ -83,11 +84,13 @@ fun UNativeAppShell(
     showControllerHints: Boolean,
     globalFrameGen: FrameGenMode,
     globalAsyncShaders: Boolean,
-    keepAwakeScreenOff: Boolean,
     isSleepScreenActive: Boolean,
     currentTab: Int,
     openGamePage: WuaGameEntry?,
     openGamePageInitialTab: Int,
+    gameMenuNavEvent: GameMenuNavEvent?,
+    crashedBuildAlert: Pair<String, String>?,
+    crashPromptButtonIndex: Int = 1,
     perGameProfiles: Map<String, PerGameProfile>,
     homeTopBarFocused: Boolean,
     focusedTopBarIndex: Int,
@@ -96,10 +99,8 @@ fun UNativeAppShell(
     games: List<WuaGameEntry>,
     buildSnapshot: AotBuildProgressSnapshot,
     isLoadingLaunch: Boolean,
-    lastBuildResult: BuildResultInfo?,
     buildHistory: List<BuildHistoryEntry>,
     playtimeByTitleId: Map<String, PlaytimeStats>,
-    diagnosticsText: String,
     statusBanner: String?,
     statusBannerTick: Int,
     buildLocationPath: String,
@@ -130,13 +131,13 @@ fun UNativeAppShell(
     onOpenDriverDownloader: () -> Unit,
     onDismissDriverDownloader: () -> Unit,
     onDriverDownloaded: (InstalledGpuDriver) -> Unit,
+    onDismissCrashAlert: () -> Unit,
     onSelectTab: (Int) -> Unit,
     onSelectGame: (WuaGameEntry) -> Unit,
     onSelectThemeMode: (AppThemeMode) -> Unit,
     onShowControllerHintsChanged: (Boolean) -> Unit,
     onGlobalFrameGenChanged: (FrameGenMode) -> Unit,
     onGlobalAsyncShadersChanged: (Boolean) -> Unit,
-    onKeepAwakeScreenOffChanged: (Boolean) -> Unit,
     onEnterSleepScreenClick: () -> Unit,
     onWakeSleepScreenClick: () -> Unit,
     onCompleteSetup: () -> Unit,
@@ -152,7 +153,6 @@ fun UNativeAppShell(
     onBuildClick: (WuaGameEntry) -> Unit,
     onPlayClick: (WuaGameEntry) -> Unit,
     onChangeBuildLocationClick: () -> Unit,
-    onRefreshDiagnostics: () -> Unit,
     onClearBuildHistory: () -> Unit,
     onSettingsChanged: (UNativeSettings) -> Unit,
     onInstallDriverZipClick: () -> Unit,
@@ -170,17 +170,21 @@ fun UNativeAppShell(
     var activeSort by remember { mutableStateOf(LibrarySortOrder.ALPHABETICAL) }
     val hasActiveFilterOrSort = activeFilter != LibraryViewFilter.ALL || activeSort != LibrarySortOrder.ALPHABETICAL
 
-    // Cache last opened game so pop-out exit animation renders smoothly without blanking mid-fade
+    // Cache last opened game & crash alert so pop-out exit animations render smoothly
     var cachedGameSheetEntry by remember { mutableStateOf<WuaGameEntry?>(null) }
     LaunchedEffect(openGamePage) {
         if (openGamePage != null) cachedGameSheetEntry = openGamePage
     }
+    var cachedCrashAlert by remember { mutableStateOf<Pair<String, String>?>(null) }
+    LaunchedEffect(crashedBuildAlert) {
+        if (crashedBuildAlert != null) cachedCrashAlert = crashedBuildAlert
+    }
 
-    val anyOverlayOpen = openGamePage != null ||
-        currentTab != 0 ||
+    val anyPopupOpen = openGamePage != null ||
         showBuildLocationDialog ||
         showLibraryFilterDialog ||
-        showDriverDownloader
+        showDriverDownloader ||
+        crashedBuildAlert != null
 
     val effectiveBuilding = buildSnapshot.isBuilding || isLoadingLaunch
 
@@ -215,7 +219,7 @@ fun UNativeAppShell(
                         onBackAtFirstStep = onBackAtFirstSetupStep
                     )
                 } else {
-                    // 1. Anchored Home Canvas (NEVER unmounts while floating menus pop in/out!)
+                    // Main Full-Tab Stage: Library (0), Builds (1), Settings (2)
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -223,7 +227,7 @@ fun UNativeAppShell(
                     ) {
                         ConsoleMainTopBar(
                             currentTab = currentTab,
-                            focusedTopBarIndex = if (!anyOverlayOpen && homeTopBarFocused) focusedTopBarIndex else null,
+                            focusedTopBarIndex = if (currentTab == 0 && !anyPopupOpen && homeTopBarFocused) focusedTopBarIndex else null,
                             isBuilding = buildSnapshot.isBuilding,
                             hasActiveFilter = hasActiveFilterOrSort,
                             controllerConnected = controllerConnected,
@@ -235,28 +239,95 @@ fun UNativeAppShell(
                                 .weight(1f)
                                 .fillMaxWidth()
                         ) {
-                            LibraryScreen(
-                                games = games,
-                                activeFilter = activeFilter,
-                                activeSort = activeSort,
-                                playtimeByTitleId = playtimeByTitleId,
-                                perGameProfiles = perGameProfiles,
-                                isGridFocused = !anyOverlayOpen && !homeTopBarFocused,
-                                navEvent = homeNavEvent,
-                                onRequestFocusTopBar = onRequestFocusTopBar,
-                                onRequestFocusGrid = onRequestFocusGrid,
-                                onResetFilterClick = { activeFilter = LibraryViewFilter.ALL },
-                                onSelectGameFolderClick = onSelectGameFolderClick,
-                                onImportWuaClick = onImportWuaClick,
-                                onShareLogsClick = { onShareLogsClick(null) },
-                                onOpenGamePage = onOpenGamePage,
-                                onPlayClick = onPlayClick,
-                                onSelectGame = onSelectGame
-                            )
+                            AnimatedContent(
+                                targetState = currentTab,
+                                transitionSpec = {
+                                    fadeIn(tween(150)) togetherWith fadeOut(tween(110))
+                                },
+                                label = "mainFullTabTransition"
+                            ) { tab ->
+                                when (tab) {
+                                    0 -> LibraryScreen(
+                                        games = games,
+                                        activeFilter = activeFilter,
+                                        activeSort = activeSort,
+                                        playtimeByTitleId = playtimeByTitleId,
+                                        perGameProfiles = perGameProfiles,
+                                        isGridFocused = !anyPopupOpen && !homeTopBarFocused,
+                                        navEvent = homeNavEvent,
+                                        onRequestFocusTopBar = onRequestFocusTopBar,
+                                        onRequestFocusGrid = onRequestFocusGrid,
+                                        onResetFilterClick = { activeFilter = LibraryViewFilter.ALL },
+                                        onSelectGameFolderClick = onSelectGameFolderClick,
+                                        onImportWuaClick = onImportWuaClick,
+                                        onShareLogsClick = { onShareLogsClick(null) },
+                                        onOpenGamePage = onOpenGamePage,
+                                        onPlayClick = onPlayClick,
+                                        onSelectGame = onSelectGame
+                                    )
+                                    1 -> BuildScreen(
+                                        activeBuildGame = buildSnapshot.activeGame,
+                                        buildLocationPath = buildLocationPath,
+                                        savesLocationPath = savesLocationPath,
+                                        isBuilding = buildSnapshot.isBuilding,
+                                        elapsedSeconds = buildSnapshot.elapsedSeconds,
+                                        activeStageIndex = buildSnapshot.stageIndex,
+                                        buildProgress = buildSnapshot.progress,
+                                        buildFilesDone = buildSnapshot.filesDone,
+                                        buildFilesTotal = buildSnapshot.filesTotal,
+                                        buildBytesDone = buildSnapshot.bytesDone,
+                                        buildBytesTotal = buildSnapshot.bytesTotal,
+                                        buildDetail = buildSnapshot.detail,
+                                        allGames = games,
+                                        buildHistory = buildHistory,
+                                        onEnterSleepScreenClick = onEnterSleepScreenClick,
+                                        onGoToLibraryClick = { onSelectTab(0) },
+                                        onChangeBuildLocationClick = onChangeBuildLocationClick,
+                                        onRunBuild = onBuildClick,
+                                        onLaunchGame = onPlayClick,
+                                        onOpenGamePage = { g -> onOpenGamePage(g, 0) },
+                                        onShareFailedLogClick = onShareLogsClick,
+                                        onClearHistoryClick = onClearBuildHistory
+                                    )
+                                    else -> SettingsScreen(
+                                        settings = settings,
+                                        installedDrivers = installedDrivers,
+                                        storageVolumes = storageVolumes,
+                                        sameBuildsAndSaves = sameBuildsAndSaves,
+                                        buildsLocationDisplay = buildLocationPath,
+                                        savesLocationDisplay = savesLocationPath,
+                                        hasCustomStorageFolders = hasCustomStorageFolders,
+                                        gameFolderUris = gameFolderUris,
+                                        cacheSizeBytes = cacheSizeBytes,
+                                        controllerConnected = controllerConnected,
+                                        controllerName = controllerName,
+                                        showControllerHints = showControllerHints,
+                                        globalFrameGen = globalFrameGen,
+                                        globalAsyncShaders = globalAsyncShaders,
+                                        onShowControllerHintsChanged = onShowControllerHintsChanged,
+                                        onGlobalFrameGenChanged = onGlobalFrameGenChanged,
+                                        onGlobalAsyncShadersChanged = onGlobalAsyncShadersChanged,
+                                        onSameBuildsAndSavesChanged = onSameBuildsAndSavesChanged,
+                                        onPickBuildsFolderClick = onPickBuildsFolderClick,
+                                        onPickSavesFolderClick = onPickSavesFolderClick,
+                                        onResetCustomStorageFoldersClick = onResetCustomStorageFoldersClick,
+                                        onOpenDriverDownloaderClick = onOpenDriverDownloader,
+                                        onSettingsChanged = onSettingsChanged,
+                                        onInstallDriverZipClick = onInstallDriverZipClick,
+                                        onDeleteDriverClick = onDeleteDriverClick,
+                                        onAddGameFolderClick = onSelectGameFolderClick,
+                                        onRemoveGameFolderClick = onRemoveGameFolderClick,
+                                        onClearCacheClick = onClearCacheClick,
+                                        onRescanFoldersClick = onRescanFoldersClick,
+                                        onRerunSetupClick = onRerunSetup,
+                                        onShareLogsClick = { onShareLogsClick(null) }
+                                    )
+                                }
+                            }
                         }
 
                         // Opt-in Controller Hints Strip (OFF by default; toggleable in Settings -> Appearance)
-                        if (showControllerHints && controllerConnected && !anyOverlayOpen) {
+                        if (showControllerHints && controllerConnected && !anyPopupOpen) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -264,101 +335,17 @@ fun UNativeAppShell(
                                 contentAlignment = Alignment.Center
                             ) {
                                 ControllerHintStrip(
-                                    hints = listOf(
-                                        "D-Pad" to "Browse",
-                                        "A" to "Play / Build",
-                                        "Y" to "Game Menu",
-                                        "L1/R1" to "Tabs"
-                                    )
+                                    hints = when (currentTab) {
+                                        0 -> listOf("D-Pad" to "Browse", "A" to "Play / Build", "Y" to "Game Menu", "L1/R1" to "Tabs")
+                                        1 -> listOf("D-Pad" to "Navigate", "A" to "Select", "B" to "Home")
+                                        else -> listOf("D-Pad" to "Adjust", "A" to "Toggle", "B" to "Home")
+                                    }
                                 )
                             }
                         }
                     }
 
-                    // 2. Floating Builds Workbench Sheet
-                    FloatingConsoleSheet(
-                        visible = currentTab == 1 && openGamePage == null,
-                        onDismiss = { onSelectTab(0) },
-                        maxWidth = 820.dp,
-                        maxHeightFraction = 0.88f
-                    ) {
-                        BuildScreen(
-                            activeBuildGame = buildSnapshot.activeGame,
-                            buildLocationPath = buildLocationPath,
-                            savesLocationPath = savesLocationPath,
-                            isBuilding = buildSnapshot.isBuilding,
-                            elapsedSeconds = buildSnapshot.elapsedSeconds,
-                            activeStageIndex = buildSnapshot.stageIndex,
-                            buildProgress = buildSnapshot.progress,
-                            buildFilesDone = buildSnapshot.filesDone,
-                            buildFilesTotal = buildSnapshot.filesTotal,
-                            buildBytesDone = buildSnapshot.bytesDone,
-                            buildBytesTotal = buildSnapshot.bytesTotal,
-                            buildDetail = buildSnapshot.detail,
-                            keepAwakeScreenOff = keepAwakeScreenOff,
-                            wakeLockHeld = buildSnapshot.wakeLockHeld,
-                            lastResult = lastBuildResult,
-                            diagnosticsText = diagnosticsText,
-                            allGames = games,
-                            buildHistory = buildHistory,
-                            onCloseClick = { onSelectTab(0) },
-                            onKeepAwakeScreenOffChanged = onKeepAwakeScreenOffChanged,
-                            onEnterSleepScreenClick = onEnterSleepScreenClick,
-                            onGoToLibraryClick = { onSelectTab(0) },
-                            onChangeBuildLocationClick = onChangeBuildLocationClick,
-                            onRunBuild = onBuildClick,
-                            onLaunchGame = onPlayClick,
-                            onOpenGamePage = { g -> onOpenGamePage(g, 0) },
-                            onRefreshDiagnostics = onRefreshDiagnostics,
-                            onShareLogsClick = onShareLogsClick,
-                            onClearHistoryClick = onClearBuildHistory
-                        )
-                    }
-
-                    // 3. Floating System Settings Sheet
-                    FloatingConsoleSheet(
-                        visible = currentTab == 2 && openGamePage == null,
-                        onDismiss = { onSelectTab(0) },
-                        maxWidth = 860.dp,
-                        maxHeightFraction = 0.88f
-                    ) {
-                        SettingsScreen(
-                            settings = settings,
-                            installedDrivers = installedDrivers,
-                            storageVolumes = storageVolumes,
-                            sameBuildsAndSaves = sameBuildsAndSaves,
-                            buildsLocationDisplay = buildLocationPath,
-                            savesLocationDisplay = savesLocationPath,
-                            hasCustomStorageFolders = hasCustomStorageFolders,
-                            gameFolderUris = gameFolderUris,
-                            cacheSizeBytes = cacheSizeBytes,
-                            controllerConnected = controllerConnected,
-                            controllerName = controllerName,
-                            showControllerHints = showControllerHints,
-                            globalFrameGen = globalFrameGen,
-                            globalAsyncShaders = globalAsyncShaders,
-                            onShowControllerHintsChanged = onShowControllerHintsChanged,
-                            onGlobalFrameGenChanged = onGlobalFrameGenChanged,
-                            onGlobalAsyncShadersChanged = onGlobalAsyncShadersChanged,
-                            onSameBuildsAndSavesChanged = onSameBuildsAndSavesChanged,
-                            onPickBuildsFolderClick = onPickBuildsFolderClick,
-                            onPickSavesFolderClick = onPickSavesFolderClick,
-                            onResetCustomStorageFoldersClick = onResetCustomStorageFoldersClick,
-                            onCloseClick = { onSelectTab(0) },
-                            onOpenDriverDownloaderClick = onOpenDriverDownloader,
-                            onSettingsChanged = onSettingsChanged,
-                            onInstallDriverZipClick = onInstallDriverZipClick,
-                            onDeleteDriverClick = onDeleteDriverClick,
-                            onAddGameFolderClick = onSelectGameFolderClick,
-                            onRemoveGameFolderClick = onRemoveGameFolderClick,
-                            onClearCacheClick = onClearCacheClick,
-                            onRescanFoldersClick = onRescanFoldersClick,
-                            onRerunSetupClick = onRerunSetup,
-                            onShareLogsClick = { onShareLogsClick(null) }
-                        )
-                    }
-
-                    // 4. Floating Game Menu Sheet (A on unbuilt game, Y on built game)
+                    // 1. Floating Game Menu Popup (ONLY the Game Menu pops up over the screen!)
                     FloatingConsoleSheet(
                         visible = openGamePage != null,
                         onDismiss = onCloseGamePage,
@@ -374,6 +361,7 @@ fun UNativeAppShell(
                             GamePageScreen(
                                 game = sheetGame,
                                 initialTabIndex = openGamePageInitialTab,
+                                navEvent = gameMenuNavEvent,
                                 globalSettings = settings,
                                 globalFrameGen = globalFrameGen,
                                 globalAsyncShaders = globalAsyncShaders,
@@ -392,13 +380,12 @@ fun UNativeAppShell(
                                 onOpenDriverDownloaderClick = onOpenDriverDownloader,
                                 onInstallDriverZipClick = onInstallDriverZipClick,
                                 onChangeBuildLocationClick = onChangeBuildLocationClick,
-                                onClearGameShaderCacheClick = { onClearGameShaderCache(sheetGame) },
-                                onShareLogsClick = { onShareLogsClick(sheetGame.titleName) }
+                                onClearGameShaderCacheClick = { onClearGameShaderCache(sheetGame) }
                             )
                         }
                     }
 
-                    // 5. Floating Library Filter & Sort Sheet
+                    // 2. Floating Library Filter & Sort Popup
                     FloatingConsoleSheet(
                         visible = showLibraryFilterDialog,
                         onDismiss = onDismissLibraryFilter,
@@ -429,7 +416,7 @@ fun UNativeAppShell(
                         )
                     }
 
-                    // 6. Floating Builds & Saves Folder Picker Sheet
+                    // 3. Floating Builds & Saves Folder Picker Popup
                     FloatingConsoleSheet(
                         visible = showBuildLocationDialog,
                         onDismiss = onDismissBuildLocationDialog,
@@ -455,7 +442,7 @@ fun UNativeAppShell(
                         )
                     }
 
-                    // 7. Floating GPU Driver Downloader Sheet (accessible from Settings or Game Menu)
+                    // 4. Floating GPU Driver Downloader Popup
                     FloatingConsoleSheet(
                         visible = showDriverDownloader,
                         onDismiss = onDismissDriverDownloader,
@@ -469,6 +456,28 @@ fun UNativeAppShell(
                             },
                             onDismiss = onDismissDriverDownloader
                         )
+                    }
+
+                    // 5. Floating Build Crash / Share Log Prompt (ONLY appears when a build actually crashes/fails!)
+                    FloatingConsoleSheet(
+                        visible = crashedBuildAlert != null,
+                        onDismiss = onDismissCrashAlert,
+                        maxWidth = 480.dp,
+                        fillHeight = false
+                    ) {
+                        val crashInfo = crashedBuildAlert ?: cachedCrashAlert
+                        if (crashInfo != null) {
+                            BuildCrashPromptContent(
+                                gameTitle = crashInfo.first,
+                                errorMessage = crashInfo.second,
+                                selectedButtonIndex = crashPromptButtonIndex,
+                                onShareLog = {
+                                    onDismissCrashAlert()
+                                    onShareLogsClick(crashInfo.first)
+                                },
+                                onDismiss = onDismissCrashAlert
+                            )
+                        }
                     }
                 }
 
@@ -489,15 +498,9 @@ fun UNativeAppShell(
                         .padding(bottom = 24.dp)
                 )
 
-                // OLED Screen-Off Sleep Curtain while compiling in background
-                val stagePair = AotPipelineStages[buildSnapshot.stageIndex.coerceIn(0, AotPipelineStages.lastIndex)]
-                val pct = if (buildSnapshot.progress > 0f) (buildSnapshot.progress * 100f).toInt().coerceIn(0, 100) else -1
+                // Pure solid black screen-off curtain (zero text, 1 tap or any button press wakes immediately!)
                 OledBuildSleepCurtain(
                     visible = isSleepScreenActive && buildSnapshot.isBuilding,
-                    gameTitle = buildSnapshot.activeGame?.titleName ?: "Game",
-                    elapsedSeconds = buildSnapshot.elapsedSeconds,
-                    stageLabel = buildSnapshot.detail.ifBlank { stagePair.first },
-                    progressPercent = pct,
                     onWake = onWakeSleepScreenClick
                 )
             }
@@ -623,7 +626,6 @@ private fun BuildLocationSheetContent(
                 .padding(horizontal = 18.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Same vs Separate Folder Toggle
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -635,7 +637,7 @@ private fun BuildLocationSheetContent(
                     )
                     .background(palette.glassCardSubtle, RoundedCornerShape(12.dp))
                     .border(1.dp, palette.glassBorder, RoundedCornerShape(12.dp))
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -652,17 +654,9 @@ private fun BuildLocationSheetContent(
                         color = palette.textSecondary
                     )
                 }
-                Switch(
-                    checked = sameBuildsAndSaves,
-                    onCheckedChange = onSameBuildsAndSavesChanged,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = palette.accentPrimary
-                    )
-                )
+                ConsoleToggleSwitch(checked = sameBuildsAndSaves)
             }
 
-            // Custom Folder Pickers + Game-Named Preview
             Column(
                 modifier = Modifier
                     .fillMaxWidth()

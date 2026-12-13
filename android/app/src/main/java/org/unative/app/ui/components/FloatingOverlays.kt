@@ -21,6 +21,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -31,7 +34,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -284,22 +286,16 @@ fun BoxScope.FloatingToastNotification(
 }
 
 /**
- * Pure-black OLED-friendly Screen-Off / Pocket Build Mode curtain.
- * Lowers display brightness to minimum while the background Foreground Service & WakeLock
- * continue compiling at full speed (and users may also press the physical Power button!).
+ * Pure pitch-black OLED screen-off curtain during active builds.
+ * Zero text, zero icons, zero pixels lit — any single tap or any button press wakes immediately.
  */
 @Composable
 fun BoxScope.OledBuildSleepCurtain(
     visible: Boolean,
-    gameTitle: String,
-    elapsedSeconds: Int,
-    stageLabel: String,
-    progressPercent: Int = -1,
     onWake: () -> Unit
 ) {
     val context = LocalContext.current
 
-    // Gently lower screen brightness while sleep curtain is active and restore on exit
     DisposableEffect(visible) {
         val activity = context as? Activity
         val window = activity?.window
@@ -318,74 +314,102 @@ fun BoxScope.OledBuildSleepCurtain(
         }
     }
 
-    // Subtle burn-in protection shift every 12 seconds
-    var shiftIdx by remember { mutableIntStateOf(0) }
-    LaunchedEffect(visible) {
-        while (visible) {
-            delay(12_000L)
-            shiftIdx = (shiftIdx + 1) % 4
-        }
-    }
-
-    val offsetY = when (shiftIdx) {
-        0 -> 0.dp
-        1 -> (-14).dp
-        2 -> 12.dp
-        else -> (-6).dp
-    }
-
     AnimatedVisibility(
         visible = visible,
-        enter = fadeIn(tween(260)),
-        exit = fadeOut(tween(180)),
+        enter = fadeIn(tween(220)),
+        exit = fadeOut(tween(150)),
         modifier = Modifier.fillMaxSize()
     ) {
-        val clock = "%02d:%02d".format(elapsedSeconds / 60, elapsedSeconds % 60)
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
                 .pointerInput(Unit) {
-                    detectTapGestures(
-                        onDoubleTap = { onWake() },
-                        onTap = { /* single accidental pocket touch ignored; double-tap or button wakes */ }
-                    )
-                },
-            contentAlignment = Alignment.Center
+                    detectTapGestures(onTap = { onWake() })
+                }
+        )
+    }
+}
+
+/**
+ * Clean floating crash prompt shown ONLY when an AOT build crashes or fails.
+ */
+@Composable
+fun BuildCrashPromptContent(
+    gameTitle: String,
+    errorMessage: String,
+    selectedButtonIndex: Int = 1,
+    onShareLog: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalUNativeColors.current
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        FloatingSheetHeader(
+            title = "Build Failed",
+            subtitle = gameTitle,
+            onClose = onDismiss
+        )
+        HorizontalDivider(color = palette.divider)
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .offset(y = offsetY)
-                    .padding(horizontal = 32.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            Row(
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = "Building $gameTitle",
-                    color = Color.White.copy(alpha = 0.42f),
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    textAlign = TextAlign.Center,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                Icon(
+                    imageVector = Icons.Rounded.ErrorOutline,
+                    contentDescription = null,
+                    tint = UNativeCoral,
+                    modifier = Modifier.size(20.dp).padding(top = 1.dp)
                 )
-                Text(
-                    text = if (progressPercent in 0..100) {
-                        "$progressPercent%  •  $stageLabel  •  $clock"
-                    } else {
-                        "$stageLabel  •  $clock"
-                    },
-                    color = Color(0xFF38C8F0).copy(alpha = 0.45f),
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    textAlign = TextAlign.Center
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "The build for $gameTitle stopped unexpectedly.",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary
+                    )
+                    if (errorMessage.isNotBlank()) {
+                        Text(
+                            text = errorMessage,
+                            fontSize = 12.sp,
+                            color = palette.textSecondary,
+                            lineHeight = 17.sp,
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = "Would you like to share the diagnostic log to help investigate this issue?",
+                fontSize = 12.sp,
+                color = palette.textSecondary
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                ConsoleSecondaryButton(
+                    text = "Dismiss",
+                    externalFocused = selectedButtonIndex == 0,
+                    onClick = onDismiss
                 )
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    text = "Double-tap or press any button to wake  •  Safe to press Power to turn screen off",
-                    color = Color.White.copy(alpha = 0.24f),
-                    fontSize = 11.sp,
-                    textAlign = TextAlign.Center
+                Spacer(Modifier.width(10.dp))
+                ConsolePrimaryButton(
+                    text = "Share Log",
+                    externalFocused = selectedButtonIndex == 1,
+                    onClick = onShareLog,
+                    leadingIcon = { Icon(Icons.Rounded.Share, null, Modifier.size(16.dp)) }
                 )
             }
         }

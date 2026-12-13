@@ -6,6 +6,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "unative/gx2/latte_spirv.hpp"
 
@@ -203,6 +204,10 @@ private:
     std::vector<Gx2FrameDrawBatch> frame_batches_;
     uint32_t active_tex0_va_ = 0;
     uint64_t active_tex0_hash_ = 0;
+    bool active_tex0_is_rt_ = false;
+    float centered_ortho_hw_ = 0.0f;
+    float centered_ortho_hh_ = 0.0f;
+    std::unordered_set<uint32_t> render_target_vas_;
     std::unordered_map<uint32_t, Gx2DecodedTexture> decoded_textures_;
     size_t decoded_texture_bytes_ = 0;
     Gx2Stats stats_{};

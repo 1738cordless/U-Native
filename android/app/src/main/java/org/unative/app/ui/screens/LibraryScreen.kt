@@ -1,6 +1,9 @@
 package org.unative.app.ui.screens
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -507,24 +510,44 @@ private fun MainRefGameTile(
     onClick: () -> Unit
 ) {
     val palette = LocalUNativeColors.current
-    val outerShape = RoundedCornerShape(13.dp)
-    val innerShape = RoundedCornerShape(9.dp)
+    val outerShape = RoundedCornerShape(15.dp)
+    val innerShape = RoundedCornerShape(10.dp)
     val framePadding = (size * 0.062f).coerceIn(5.dp, 8.dp)
     val playtimeLabel = PlaytimeStore.formatCompactPlaytime(playtimeStats?.totalSeconds ?: 0L)
     val cachedBitmap = remember(game.titleId, game.icon) { game.icon?.asImageBitmap() }
+    val bezelBrush = remember(palette.isDark, palette.tileFrame) {
+        Brush.verticalGradient(
+            if (palette.isDark) {
+                listOf(Color(0xFF333F56), Color(0xFF222B3C))
+            } else {
+                listOf(Color(0xFFFFFFFF), Color(0xFFDDE3EC))
+            }
+        )
+    }
 
-    // Crisp zero-shadow-lag recessed ceramic tile frame matching main reference
+    // Authentic tactile Wii / Wii U porcelain beveled tile bezel (zero Skia shadow lag!)
     Box(
         modifier = Modifier
             .size(size)
             .explicitBreathingCursor(
                 active = isFocused,
-                cornerRadius = 13.dp,
-                scaleWhenActive = 1.035f,
+                cornerRadius = 15.dp,
+                scaleWhenActive = 1.038f,
                 subtleSelectedOutline = isSelected && !isFocused
             )
-            .background(palette.tileFrame, outerShape)
-            .border(1.dp, palette.glassBorder, outerShape)
+            .clip(outerShape)
+            .background(bezelBrush)
+            .border(
+                width = 1.dp,
+                brush = Brush.verticalGradient(
+                    if (palette.isDark) {
+                        listOf(Color.White.copy(alpha = 0.14f), Color.Black.copy(alpha = 0.35f))
+                    } else {
+                        listOf(Color.White, Color(0xFFC7D1DF))
+                    }
+                ),
+                shape = outerShape
+            )
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -758,22 +781,28 @@ private fun BottomTitleAndDotsBar(
             }
         }
 
-        // Main-reference rounded-square page indicator dots (■ ■ ■)
+        // Smooth spring-expanding console page indicator pills
         Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.padding(bottom = 2.dp)
         ) {
             val shownDots = pageCount.coerceAtLeast(1)
             for (p in 0 until shownDots) {
                 val active = p == currentPage
+                val pillWidth by animateDpAsState(
+                    targetValue = if (active) 22.dp else 9.dp,
+                    animationSpec = spring(dampingRatio = 0.80f, stiffness = Spring.StiffnessMedium),
+                    label = "pageDotWidth"
+                )
                 Box(
                     modifier = Modifier
-                        .size(9.dp)
-                        .clip(RoundedCornerShape(3.dp))
+                        .width(pillWidth)
+                        .height(9.dp)
+                        .clip(RoundedCornerShape(4.dp))
                         .background(
                             if (active) palette.accentPrimary
-                            else palette.textMuted.copy(alpha = 0.45f)
+                            else palette.textMuted.copy(alpha = 0.42f)
                         )
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },

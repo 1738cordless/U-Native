@@ -248,10 +248,16 @@ Result<BuildSummary> UNativeSession::compile_opened_archive() {
     }
 
     // Initialize main OSThread struct in guest memory (0xE0001000) for OSGetCurrentThread()
+    // Public WUT coreinit/thread.h layout:
+    //   +0x000 OSContext (gpr[0..31] at +0x008..+0x084)
+    //   +0x320 tag ("tHrD"), +0x324 state (2=RUNNING), +0x394 stackStart (top), +0x398 stackEnd (bottom)
     constexpr uint32_t MAIN_THREAD_VA = 0xE0001000u;
-    memory_.write32(MAIN_THREAD_VA + 0x324, 0x74487244u); // "tHrD" tag
-    memory_.write32(MAIN_THREAD_VA + 0x39C, GuestMemory::STACK_TOP);
-    memory_.write32(MAIN_THREAD_VA + 0x3A0, GuestMemory::STACK_TOP - GuestMemory::STACK_SIZE);
+    memory_.write32(MAIN_THREAD_VA + 0x000, 0x4F53436Fu); // "OSCo"
+    memory_.write32(MAIN_THREAD_VA + 0x00C, GuestMemory::STACK_TOP - 64); // gpr[1] (SP)
+    memory_.write32(MAIN_THREAD_VA + 0x320, 0x74487244u); // "tHrD" tag
+    memory_.write8(MAIN_THREAD_VA + 0x324, 2u);           // OS_THREAD_STATE_RUNNING
+    memory_.write32(MAIN_THREAD_VA + 0x394, GuestMemory::STACK_TOP);
+    memory_.write32(MAIN_THREAD_VA + 0x398, GuestMemory::STACK_TOP - GuestMemory::STACK_SIZE);
     memory_.write32(MAIN_THREAD_VA + 0x5C4, 1); // Core 1 (Wii U main app core)
 
     cfg_ = analyze_rpx_cfg(rpx_);
@@ -292,7 +298,7 @@ std::string UNativeSession::generate_full_diagnostic_report() const {
 
     std::ostringstream out;
     out << "============================================================\n";
-    out << " U NATIVE DIAGNOSTIC REPORT (v0.13-alpha)\n";
+    out << " U NATIVE DIAGNOSTIC REPORT (v0.14-alpha)\n";
     out << "============================================================\n\n";
 
     out << "[1] TITLE METADATA (.wua)\n";

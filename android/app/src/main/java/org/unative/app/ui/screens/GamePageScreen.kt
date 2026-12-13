@@ -1,6 +1,7 @@
 package org.unative.app.ui.screens
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -9,7 +10,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -19,6 +21,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DeleteSweep
@@ -28,30 +32,23 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.SdStorage
-import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -64,11 +61,9 @@ import org.unative.app.model.ScreenMode
 import org.unative.app.model.UNativeSettings
 import org.unative.app.model.WuaGameEntry
 import org.unative.app.storage.StorageManager
-import org.unative.app.ui.components.ConsoleGlassCard
-import org.unative.app.ui.components.ConsolePrimaryButton
-import org.unative.app.ui.components.ConsoleSecondaryButton
 import org.unative.app.ui.components.ConsoleStatusPill
-import org.unative.app.ui.components.consoleFocusable
+import org.unative.app.ui.components.ConsoleToggleSwitch
+import org.unative.app.ui.components.explicitBreathingCursor
 import org.unative.app.ui.state.BuildHistoryEntry
 import org.unative.app.ui.state.FpsCapMode
 import org.unative.app.ui.state.FrameGenMode
@@ -82,20 +77,40 @@ import org.unative.app.ui.theme.UNativeAmber
 import org.unative.app.ui.theme.UNativeCyan
 import org.unative.app.ui.theme.UNativeViolet
 import kotlin.math.abs
+import kotlin.math.roundToInt
+
+/**
+ * Deterministic controller commands routed directly from MainActivity whenever the floating Game Menu is open.
+ * Guarantees 100% immediate frame-1 D-Pad / Stick / A / L1 / R1 navigation even in Android Touch Mode!
+ */
+enum class GameMenuNavCommand {
+    UP, DOWN, LEFT, RIGHT, CONFIRM, TAB_PREV, TAB_NEXT
+}
+
+data class GameMenuNavEvent(
+    val command: GameMenuNavCommand,
+    val seq: Long
+)
 
 private enum class GamePageTab(
     val label: String,
     val icon: ImageVector
 ) {
     OVERVIEW("Overview", Icons.Rounded.Info),
-    SETTINGS("Per-Game Settings", Icons.Rounded.Tune),
+    SETTINGS("Settings", Icons.Rounded.Tune),
     DRIVERS("Drivers & Storage", Icons.Rounded.Memory)
 }
+
+private val RES_VALUES = listOf(null, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 2.5f)
+private val RES_LABELS = listOf("Global", "0.75x", "1.0x", "1.25x", "1.5x", "2.0x", "2.5x")
+private val DZ_VALUES = listOf(null, 0.06f, 0.12f, 0.18f, 0.25f)
+private val DZ_LABELS = listOf("Global", "6%", "12%", "18%", "25%")
 
 @Composable
 fun GamePageScreen(
     game: WuaGameEntry,
     initialTabIndex: Int = 0,
+    navEvent: GameMenuNavEvent? = null,
     globalSettings: UNativeSettings,
     globalFrameGen: FrameGenMode,
     globalAsyncShaders: Boolean,
@@ -114,8 +129,7 @@ fun GamePageScreen(
     onOpenDriverDownloaderClick: () -> Unit,
     onInstallDriverZipClick: () -> Unit,
     onChangeBuildLocationClick: () -> Unit,
-    onClearGameShaderCacheClick: () -> Unit,
-    onShareLogsClick: () -> Unit
+    onClearGameShaderCacheClick: () -> Unit
 ) {
     val palette = LocalUNativeColors.current
     val config = LocalConfiguration.current
@@ -123,92 +137,291 @@ fun GamePageScreen(
 
     var activeTab by remember(game.titleId, initialTabIndex) {
         mutableStateOf(
-            if (game.isBuilt) {
-                GamePageTab.entries.getOrElse(initialTabIndex) { GamePageTab.OVERVIEW }
-            } else {
-                GamePageTab.OVERVIEW
-            }
+            if (game.isBuilt) GamePageTab.entries.getOrElse(initialTabIndex) { GamePageTab.OVERVIEW }
+            else GamePageTab.OVERVIEW
         )
     }
 
-    val primaryCtaFocus = remember { FocusRequester() }
-    LaunchedEffect(game.titleId, game.isBuilt) {
-        withFrameNanos {}
-        runCatching { primaryCtaFocus.requestFocus() }
+    // Deterministic cursor state — ALWAYS active on row 0 (Build Native AOT or Play Game) from frame 1!
+    var focusedRow by remember(game.titleId, game.isBuilt) { mutableIntStateOf(0) }
+    var focusedCol by remember(game.titleId, game.isBuilt) { mutableIntStateOf(0) }
+    var lastHandledSeq by remember(game.titleId) { mutableLongStateOf(navEvent?.seq ?: 0L) }
+
+    val scrollState = rememberScrollState()
+    val rowYMap = remember { mutableStateMapOf<Int, Int>() }
+
+    // Reset scroll cleanly when changing sub-tab
+    LaunchedEffect(activeTab) {
+        rowYMap.clear()
+        scrollState.scrollTo(0)
+    }
+
+    // Smoothly scroll focused body row into view
+    LaunchedEffect(focusedRow, activeTab) {
+        val y = rowYMap[focusedRow] ?: return@LaunchedEffect
+        val target = (y - 90).coerceIn(0, scrollState.maxValue)
+        scrollState.animateScrollTo(target, tween(160, easing = FastOutSlowInEasing))
     }
 
     val (bannerStart, bannerEnd) = remember(game.titleId, game.icon, palette.isDark) {
         PerGameProfileStore.extractBannerAccent(game.icon, game.titleName, palette.isDark)
     }
 
-    // Helper: modifying any per-game override automatically turns on the custom profile
     fun updateProfile(transform: (PerGameProfile) -> PerGameProfile) {
-        val next = transform(profile).copy(enabled = true)
-        onProfileChanged(next)
+        onProfileChanged(transform(profile).copy(enabled = true))
+    }
+
+    fun cycleTriState(cur: Boolean?, delta: Int): Boolean? {
+        val list = listOf(null, true, false)
+        val idx = list.indexOf(cur).coerceAtLeast(0)
+        return list[(idx + delta + list.size) % list.size]
+    }
+
+    val curProfile by rememberUpdatedState(profile)
+    val curDrivers by rememberUpdatedState(installedDrivers)
+    val curGame by rememberUpdatedState(game)
+    val curIsBuilding by rememberUpdatedState(isBuilding)
+
+    fun maxRowForTab(tab: GamePageTab): Int {
+        if (!curGame.isBuilt) return 2 // 0: Build, 1: Change Storage, 2: Close
+        return when (tab) {
+            GamePageTab.OVERVIEW -> 3 // 0: Play/Rebuild, 1: Sub-tabs, 2: Per-Game Settings, 3: Drivers & Storage
+            GamePageTab.SETTINGS -> if (curProfile.enabled) 15 else 14
+            GamePageTab.DRIVERS -> 5 + curDrivers.size // 2: Download/Zip, 3: Global, 4: System, 5..: drivers, last: Clear/Storage
+        }
+    }
+
+    // Handle deterministic controller commands directly from MainActivity
+    LaunchedEffect(navEvent?.seq) {
+        val ev = navEvent ?: return@LaunchedEffect
+        if (ev.seq <= lastHandledSeq) return@LaunchedEffect
+        lastHandledSeq = ev.seq
+
+        val g = curGame
+        val p = curProfile
+        val maxRow = maxRowForTab(activeTab)
+
+        when (ev.command) {
+            GameMenuNavCommand.TAB_PREV -> {
+                if (g.isBuilt) {
+                    val tabs = GamePageTab.entries
+                    activeTab = tabs[(activeTab.ordinal - 1 + tabs.size) % tabs.size]
+                    focusedRow = 1
+                    focusedCol = 0
+                }
+            }
+            GameMenuNavCommand.TAB_NEXT -> {
+                if (g.isBuilt) {
+                    val tabs = GamePageTab.entries
+                    activeTab = tabs[(activeTab.ordinal + 1) % tabs.size]
+                    focusedRow = 1
+                    focusedCol = 0
+                }
+            }
+            GameMenuNavCommand.UP -> {
+                if (focusedRow > 0) {
+                    focusedRow -= 1
+                    focusedCol = 0
+                }
+            }
+            GameMenuNavCommand.DOWN -> {
+                if (focusedRow < maxRow) {
+                    focusedRow += 1
+                    focusedCol = 0
+                }
+            }
+            GameMenuNavCommand.LEFT, GameMenuNavCommand.RIGHT -> {
+                val delta = if (ev.command == GameMenuNavCommand.RIGHT) 1 else -1
+                if (!g.isBuilt) {
+                    if (focusedRow == 0) {
+                        focusedCol = if (focusedCol == 0) 1 else 0
+                    }
+                    return@LaunchedEffect
+                }
+
+                if (focusedRow == 0) {
+                    focusedCol = if (focusedCol == 0) 1 else 0
+                } else if (focusedRow == 1) {
+                    val tabs = GamePageTab.entries
+                    activeTab = tabs[(activeTab.ordinal + delta + tabs.size) % tabs.size]
+                } else if (activeTab == GamePageTab.SETTINGS) {
+                    when (focusedRow) {
+                        2 -> onProfileChanged(p.copy(enabled = !p.enabled))
+                        3 -> {
+                            val cur = if (p.enabled) p.frameGenMode else globalFrameGen
+                            val all = FrameGenMode.entries
+                            updateProfile { it.copy(frameGenMode = all[(cur.ordinal + delta + all.size) % all.size]) }
+                        }
+                        4 -> {
+                            val cur = if (p.enabled) p.fpsCap else FpsCapMode.NATIVE
+                            val all = FpsCapMode.entries
+                            updateProfile { it.copy(fpsCap = all[(cur.ordinal + delta + all.size) % all.size]) }
+                        }
+                        5 -> {
+                            val idx = if (!p.enabled || p.resolutionScale == null) 0
+                            else RES_VALUES.indexOfFirst { it != null && abs(it - p.resolutionScale) < 0.05f }.coerceAtLeast(0)
+                            val next = (idx + delta + RES_VALUES.size) % RES_VALUES.size
+                            updateProfile { it.copy(resolutionScale = RES_VALUES[next]) }
+                        }
+                        6 -> updateProfile { it.copy(vsyncEnabled = cycleTriState(if (p.enabled) p.vsyncEnabled else null, delta)) }
+                        7 -> {
+                            val cur = if (p.enabled) p.asyncShaderCompile else globalAsyncShaders
+                            updateProfile { it.copy(asyncShaderCompile = !cur) }
+                        }
+                        8 -> updateProfile { it.copy(patchBcnTextures = cycleTriState(if (p.enabled) p.patchBcnTextures else null, delta)) }
+                        9 -> updateProfile { it.copy(showPerfHud = cycleTriState(if (p.enabled) p.showPerfHud else null, delta)) }
+                        10 -> {
+                            val total = ScreenMode.entries.size + 1
+                            val idx = if (!p.enabled || p.screenMode == null) 0 else p.screenMode.ordinal + 1
+                            val next = (idx + delta + total) % total
+                            updateProfile { it.copy(screenMode = if (next == 0) null else ScreenMode.entries[next - 1]) }
+                        }
+                        11 -> {
+                            val total = OverlayVisibilityMode.entries.size + 1
+                            val idx = if (!p.enabled || p.overlayMode == null) 0 else p.overlayMode.ordinal + 1
+                            val next = (idx + delta + total) % total
+                            updateProfile { it.copy(overlayMode = if (next == 0) null else OverlayVisibilityMode.entries[next - 1]) }
+                        }
+                        12 -> {
+                            val idx = if (!p.enabled || p.stickDeadzone == null) 0
+                            else DZ_VALUES.indexOfFirst { it != null && abs(it - p.stickDeadzone) < 0.02f }.coerceAtLeast(0)
+                            val next = (idx + delta + DZ_VALUES.size) % DZ_VALUES.size
+                            updateProfile { it.copy(stickDeadzone = DZ_VALUES[next]) }
+                        }
+                        13 -> updateProfile { it.copy(gyroEnabled = cycleTriState(if (p.enabled) p.gyroEnabled else null, delta)) }
+                        14 -> updateProfile { it.copy(swapNintendoFaceButtons = cycleTriState(if (p.enabled) p.swapNintendoFaceButtons else null, delta)) }
+                    }
+                } else if (activeTab == GamePageTab.DRIVERS) {
+                    val maintRow = 5 + curDrivers.size
+                    if (focusedRow == 2 || focusedRow == maintRow) {
+                        focusedCol = if (focusedCol == 0) 1 else 0
+                    }
+                }
+            }
+            GameMenuNavCommand.CONFIRM -> {
+                if (!g.isBuilt) {
+                    when (focusedRow) {
+                        0 -> if (!curIsBuilding) {
+                            if (focusedCol == 0) onPlayClick() else onBuildClick()
+                        }
+                        1 -> onChangeBuildLocationClick()
+                        2 -> onBackClick()
+                    }
+                    return@LaunchedEffect
+                }
+
+                when (focusedRow) {
+                    0 -> {
+                        if (!curIsBuilding) {
+                            if (focusedCol == 0) onPlayClick() else onBuildClick()
+                        }
+                    }
+                    1 -> {
+                        val tabs = GamePageTab.entries
+                        activeTab = tabs[(activeTab.ordinal + 1) % tabs.size]
+                    }
+                    else -> when (activeTab) {
+                        GamePageTab.OVERVIEW -> {
+                            if (focusedRow == 2) {
+                                activeTab = GamePageTab.SETTINGS
+                                focusedRow = 2
+                            } else if (focusedRow == 3) {
+                                activeTab = GamePageTab.DRIVERS
+                                focusedRow = 2
+                            }
+                        }
+                        GamePageTab.SETTINGS -> {
+                            when (focusedRow) {
+                                2 -> onProfileChanged(p.copy(enabled = !p.enabled))
+                                3 -> {
+                                    val cur = if (p.enabled) p.frameGenMode else globalFrameGen
+                                    val all = FrameGenMode.entries
+                                    updateProfile { it.copy(frameGenMode = all[(cur.ordinal + 1) % all.size]) }
+                                }
+                                4 -> {
+                                    val cur = if (p.enabled) p.fpsCap else FpsCapMode.NATIVE
+                                    val all = FpsCapMode.entries
+                                    updateProfile { it.copy(fpsCap = all[(cur.ordinal + 1) % all.size]) }
+                                }
+                                5 -> {
+                                    val idx = if (!p.enabled || p.resolutionScale == null) 0
+                                    else RES_VALUES.indexOfFirst { it != null && abs(it - p.resolutionScale) < 0.05f }.coerceAtLeast(0)
+                                    updateProfile { it.copy(resolutionScale = RES_VALUES[(idx + 1) % RES_VALUES.size]) }
+                                }
+                                6 -> updateProfile { it.copy(vsyncEnabled = cycleTriState(if (p.enabled) p.vsyncEnabled else null, 1)) }
+                                7 -> {
+                                    val cur = if (p.enabled) p.asyncShaderCompile else globalAsyncShaders
+                                    updateProfile { it.copy(asyncShaderCompile = !cur) }
+                                }
+                                8 -> updateProfile { it.copy(patchBcnTextures = cycleTriState(if (p.enabled) p.patchBcnTextures else null, 1)) }
+                                9 -> updateProfile { it.copy(showPerfHud = cycleTriState(if (p.enabled) p.showPerfHud else null, 1)) }
+                                10 -> {
+                                    val total = ScreenMode.entries.size + 1
+                                    val idx = if (!p.enabled || p.screenMode == null) 0 else p.screenMode.ordinal + 1
+                                    val next = (idx + 1) % total
+                                    updateProfile { it.copy(screenMode = if (next == 0) null else ScreenMode.entries[next - 1]) }
+                                }
+                                11 -> {
+                                    val total = OverlayVisibilityMode.entries.size + 1
+                                    val idx = if (!p.enabled || p.overlayMode == null) 0 else p.overlayMode.ordinal + 1
+                                    val next = (idx + 1) % total
+                                    updateProfile { it.copy(overlayMode = if (next == 0) null else OverlayVisibilityMode.entries[next - 1]) }
+                                }
+                                12 -> {
+                                    val idx = if (!p.enabled || p.stickDeadzone == null) 0
+                                    else DZ_VALUES.indexOfFirst { it != null && abs(it - p.stickDeadzone) < 0.02f }.coerceAtLeast(0)
+                                    updateProfile { it.copy(stickDeadzone = DZ_VALUES[(idx + 1) % DZ_VALUES.size]) }
+                                }
+                                13 -> updateProfile { it.copy(gyroEnabled = cycleTriState(if (p.enabled) p.gyroEnabled else null, 1)) }
+                                14 -> updateProfile { it.copy(swapNintendoFaceButtons = cycleTriState(if (p.enabled) p.swapNintendoFaceButtons else null, 1)) }
+                                15 -> {
+                                    onResetProfile()
+                                    focusedRow = 2
+                                }
+                            }
+                        }
+                        GamePageTab.DRIVERS -> {
+                            val maintRow = 5 + curDrivers.size
+                            when {
+                                focusedRow == 2 -> if (focusedCol == 0) onOpenDriverDownloaderClick() else onInstallDriverZipClick()
+                                focusedRow == 3 -> updateProfile { it.copy(driverOverride = null) }
+                                focusedRow == 4 -> updateProfile { it.copy(driverOverride = "") }
+                                focusedRow in 5 until maintRow -> {
+                                    curDrivers.getOrNull(focusedRow - 5)?.let { drv ->
+                                        updateProfile { it.copy(driverOverride = drv.folderName) }
+                                    }
+                                }
+                                focusedRow == maintRow -> if (focusedCol == 0) onClearGameShaderCacheClick() else onChangeBuildLocationClick()
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     val globalDriverLabel = remember(globalSettings.selectedDriverFolder, installedDrivers) {
-        if (globalSettings.selectedDriverFolder.isBlank()) {
-            "System Vulkan"
-        } else {
-            installedDrivers.firstOrNull { it.folderName == globalSettings.selectedDriverFolder }?.label
-                ?: globalSettings.selectedDriverFolder
-        }
+        if (globalSettings.selectedDriverFolder.isBlank()) "System Vulkan"
+        else installedDrivers.firstOrNull { it.folderName == globalSettings.selectedDriverFolder }?.label
+            ?: globalSettings.selectedDriverFolder
     }
-
     val effectiveDriverLabel = remember(profile, globalDriverLabel, installedDrivers) {
-        if (!profile.enabled || profile.driverOverride == null) {
-            "$globalDriverLabel (Global)"
-        } else if (profile.driverOverride.isBlank()) {
-            "System Vulkan"
-        } else {
-            installedDrivers.firstOrNull { it.folderName == profile.driverOverride }?.label
-                ?: profile.driverOverride
-        }
+        if (!profile.enabled || profile.driverOverride == null) "$globalDriverLabel (Global)"
+        else if (profile.driverOverride.isBlank()) "System Vulkan"
+        else installedDrivers.firstOrNull { it.folderName == profile.driverOverride }?.label ?: profile.driverOverride
     }
-
     val effectiveRes = if (profile.enabled) (profile.resolutionScale ?: globalSettings.resolutionScale) else globalSettings.resolutionScale
     val effectiveFrameGen = if (profile.enabled) profile.frameGenMode else globalFrameGen
     val effectiveFpsCap = if (profile.enabled) profile.fpsCap else FpsCapMode.NATIVE
     val effectiveScreenMode = if (profile.enabled) (profile.screenMode ?: globalSettings.screenMode) else globalSettings.screenMode
     val effectiveAsyncShaders = if (profile.enabled) profile.asyncShaderCompile else globalAsyncShaders
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .onPreviewKeyEvent { ev ->
-                if (ev.type == KeyEventType.KeyDown) {
-                    when (ev.key) {
-                        Key.ButtonB, Key.Escape, Key.Back -> {
-                            onBackClick()
-                            true
-                        }
-                        Key.ButtonL1 -> {
-                            if (!game.isBuilt) return@onPreviewKeyEvent false
-                            val tabs = GamePageTab.entries
-                            activeTab = tabs[(activeTab.ordinal - 1 + tabs.size) % tabs.size]
-                            true
-                        }
-                        Key.ButtonR1 -> {
-                            if (!game.isBuilt) return@onPreviewKeyEvent false
-                            val tabs = GamePageTab.entries
-                            activeTab = tabs[(activeTab.ordinal + 1) % tabs.size]
-                            true
-                        }
-                        else -> false
-                    }
-                } else false
-            }
-    ) {
+    Column(modifier = Modifier.fillMaxSize()) {
         // 1. Bespoke Wii / Wii U Floating Sheet Hero Header
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(bannerStart, bannerEnd.copy(alpha = 0.85f))
-                    )
-                )
+                .background(Brush.verticalGradient(listOf(bannerStart, bannerEnd.copy(alpha = 0.88f))))
         ) {
             Column(
                 modifier = Modifier
@@ -216,23 +429,18 @@ fun GamePageScreen(
                     .padding(horizontal = if (isLandscape) 20.dp else 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(11.dp)
             ) {
-                // Top Bar: Status Badges + Guaranteed Close (x) Button
+                // Status Badges + Guaranteed Close (x) Button
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                         ConsoleStatusPill(
                             text = if (game.isBuilt) "Built" else "Needs Build",
                             accentColor = if (game.isBuilt) UNativeAccentGreen else UNativeAmber
                         )
-                        if (game.isBuilt && profile.enabled) {
-                            ConsoleStatusPill("Custom Profile", palette.accentPrimary)
-                        }
+                        if (game.isBuilt && profile.enabled) ConsoleStatusPill("Custom Profile", palette.accentPrimary)
                         if (game.hasUpdate) ConsoleStatusPill("Update", UNativeCyan)
                         if (game.hasDlc) ConsoleStatusPill("DLC", UNativeViolet)
                     }
@@ -240,36 +448,38 @@ fun GamePageScreen(
                     Box(
                         modifier = Modifier
                             .size(34.dp)
-                            .consoleFocusable(
+                            .explicitBreathingCursor(
+                                active = !game.isBuilt && focusedRow == 2,
                                 cornerRadius = 10.dp,
-                                scaleOnFocus = 1.04f,
-                                onClick = onBackClick
+                                scaleWhenActive = 1.05f
                             )
                             .clip(RoundedCornerShape(10.dp))
-                            .background(palette.glassCard.copy(alpha = 0.88f))
-                            .border(1.dp, palette.glassBorder, RoundedCornerShape(10.dp)),
+                            .background(palette.glassCard.copy(alpha = 0.90f))
+                            .border(1.dp, palette.glassBorder, RoundedCornerShape(10.dp))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = onBackClick
+                            ),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(Icons.Rounded.Close, contentDescription = "Close", tint = palette.textPrimary, modifier = Modifier.size(18.dp))
                     }
                 }
 
-                // Hero Game Identity + Primary CTA
+                // Hero Game Identity + Primary CTAs
                 if (isLandscape) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                        horizontalArrangement = Arrangement.spacedBy(15.dp)
                     ) {
-                        GameHeroArtwork(game = game, sizeDp = 88)
+                        GameHeroArtwork(game = game, sizeDp = 78)
 
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
                                 text = game.titleName,
-                                fontSize = 21.sp,
+                                fontSize = 19.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = palette.textPrimary,
                                 maxLines = 1,
@@ -281,21 +491,15 @@ fun GamePageScreen(
                                     game.titleId.takeIf { it.isNotBlank() },
                                     "v${game.version}"
                                 ).filterNotNull().joinToString("  •  "),
-                                fontSize = 12.sp,
+                                fontSize = 11.5.sp,
                                 color = palette.textSecondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Spacer(Modifier.height(2.dp))
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Icon(Icons.Rounded.Schedule, null, tint = palette.accentPrimary, modifier = Modifier.size(13.dp))
-                                val pt = PlaytimeStore.formatPlaytime(playtimeStats?.totalSeconds ?: 0L)
-                                val last = PlaytimeStore.formatRelativeLastPlayed(playtimeStats?.lastPlayedEpochMs ?: 0L)
                                 Text(
-                                    text = "$pt  •  $last",
+                                    text = "${PlaytimeStore.formatPlaytime(playtimeStats?.totalSeconds ?: 0L)}  •  ${PlaytimeStore.formatRelativeLastPlayed(playtimeStats?.lastPlayedEpochMs ?: 0L)}",
                                     fontSize = 11.5.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = palette.textSecondary
@@ -303,56 +507,71 @@ fun GamePageScreen(
                             }
                         }
 
-                        // Primary Action Cluster
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             if (game.isBuilt) {
-                                ConsolePrimaryButton(
+                                GameMenuButton(
                                     text = if (isBuilding) "Loading..." else "Play Game",
+                                    isPrimary = true,
+                                    accentColor = UNativeAccentGreen,
+                                    focused = focusedRow == 0 && focusedCol == 0,
                                     enabled = !isBuilding,
-                                    accentStart = UNativeAccentGreen,
-                                    accentEnd = UNativeAccentGreen,
-                                    onClick = onPlayClick,
-                                    modifier = Modifier.focusRequester(primaryCtaFocus),
-                                    leadingIcon = { Icon(Icons.Rounded.PlayArrow, null, Modifier.size(19.dp)) }
+                                    onClick = {
+                                        focusedRow = 0; focusedCol = 0
+                                        onPlayClick()
+                                    },
+                                    icon = Icons.Rounded.PlayArrow
                                 )
-                                ConsoleSecondaryButton(
+                                GameMenuButton(
                                     text = "Rebuild",
+                                    isPrimary = false,
+                                    focused = focusedRow == 0 && focusedCol == 1,
                                     enabled = !isBuilding,
-                                    onClick = onBuildClick,
-                                    leadingIcon = { Icon(Icons.Rounded.Build, null, Modifier.size(15.dp)) }
+                                    onClick = {
+                                        focusedRow = 0; focusedCol = 1
+                                        onBuildClick()
+                                    },
+                                    icon = Icons.Rounded.Build
                                 )
                             } else {
-                                ConsolePrimaryButton(
-                                    text = if (isBuilding) "Building..." else "Build",
+                                GameMenuButton(
+                                    text = if (isBuilding) "Loading..." else "Play Direct",
+                                    isPrimary = true,
+                                    accentColor = UNativeAccentGreen,
+                                    focused = focusedRow == 0 && focusedCol == 0,
                                     enabled = !isBuilding,
-                                    onClick = onBuildClick,
-                                    modifier = Modifier.focusRequester(primaryCtaFocus),
-                                    leadingIcon = { Icon(Icons.Rounded.Build, null, Modifier.size(17.dp)) }
+                                    onClick = {
+                                        focusedRow = 0; focusedCol = 0
+                                        onPlayClick()
+                                    },
+                                    icon = Icons.Rounded.PlayArrow
                                 )
-                                ConsoleSecondaryButton(
-                                    text = "Share Log",
-                                    onClick = onShareLogsClick,
-                                    leadingIcon = { Icon(Icons.Rounded.Share, null, Modifier.size(15.dp)) }
+                                GameMenuButton(
+                                    text = if (isBuilding) "Building..." else "Build",
+                                    isPrimary = false,
+                                    accentColor = palette.accentPrimary,
+                                    focused = focusedRow == 0 && focusedCol == 1,
+                                    enabled = !isBuilding,
+                                    onClick = {
+                                        focusedRow = 0; focusedCol = 1
+                                        onBuildClick()
+                                    },
+                                    icon = Icons.Rounded.Build
                                 )
                             }
                         }
                     }
                 } else {
-                    // Portrait Hero Block
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                            horizontalArrangement = Arrangement.spacedBy(13.dp)
                         ) {
-                            GameHeroArtwork(game = game, sizeDp = 72)
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            GameHeroArtwork(game = game, sizeDp = 66)
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
                                     text = game.titleName,
-                                    fontSize = 18.sp,
+                                    fontSize = 17.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = palette.textPrimary,
                                     maxLines = 2,
@@ -371,55 +590,105 @@ fun GamePageScreen(
                                 )
                             }
                         }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (game.isBuilt) {
-                                ConsolePrimaryButton(
+                                GameMenuButton(
                                     text = if (isBuilding) "Loading..." else "Play Game",
+                                    isPrimary = true,
+                                    accentColor = UNativeAccentGreen,
+                                    focused = focusedRow == 0 && focusedCol == 0,
                                     enabled = !isBuilding,
-                                    accentStart = UNativeAccentGreen,
-                                    accentEnd = UNativeAccentGreen,
-                                    onClick = onPlayClick,
-                                    modifier = Modifier.weight(1f).focusRequester(primaryCtaFocus),
-                                    leadingIcon = { Icon(Icons.Rounded.PlayArrow, null, Modifier.size(18.dp)) }
+                                    onClick = { focusedRow = 0; focusedCol = 0; onPlayClick() },
+                                    icon = Icons.Rounded.PlayArrow,
+                                    modifier = Modifier.weight(1f)
                                 )
-                                ConsoleSecondaryButton(
+                                GameMenuButton(
                                     text = "Rebuild",
+                                    isPrimary = false,
+                                    focused = focusedRow == 0 && focusedCol == 1,
                                     enabled = !isBuilding,
-                                    onClick = onBuildClick,
-                                    leadingIcon = { Icon(Icons.Rounded.Build, null, Modifier.size(15.dp)) }
+                                    onClick = { focusedRow = 0; focusedCol = 1; onBuildClick() },
+                                    icon = Icons.Rounded.Build
                                 )
                             } else {
-                                ConsolePrimaryButton(
-                                    text = if (isBuilding) "Building..." else "Build",
+                                GameMenuButton(
+                                    text = if (isBuilding) "Loading..." else "Play Direct",
+                                    isPrimary = true,
+                                    accentColor = UNativeAccentGreen,
+                                    focused = focusedRow == 0 && focusedCol == 0,
                                     enabled = !isBuilding,
-                                    onClick = onBuildClick,
-                                    modifier = Modifier.weight(1f).focusRequester(primaryCtaFocus),
-                                    leadingIcon = { Icon(Icons.Rounded.Build, null, Modifier.size(17.dp)) }
+                                    onClick = { focusedRow = 0; focusedCol = 0; onPlayClick() },
+                                    icon = Icons.Rounded.PlayArrow,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                GameMenuButton(
+                                    text = if (isBuilding) "Building..." else "Build",
+                                    isPrimary = false,
+                                    accentColor = palette.accentPrimary,
+                                    focused = focusedRow == 0 && focusedCol == 1,
+                                    enabled = !isBuilding,
+                                    onClick = { focusedRow = 0; focusedCol = 1; onBuildClick() },
+                                    icon = Icons.Rounded.Build
                                 )
                             }
                         }
                     }
                 }
 
-                // Built-Game Sub-Tabs Strip
+                // Built-Game Sub-Tabs Segmented Bar (Row 1 — Left/Right or L1/R1 switches!)
                 if (game.isBuilt) {
+                    val tabTrackShape = RoundedCornerShape(12.dp)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .explicitBreathingCursor(
+                                active = focusedRow == 1,
+                                cornerRadius = 12.dp,
+                                scaleWhenActive = 1.012f
+                            )
+                            .clip(tabTrackShape)
+                            .background(palette.glassCardSubtle.copy(alpha = 0.85f))
+                            .border(1.dp, palette.glassBorder, tabTrackShape)
+                            .padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         GamePageTab.entries.forEach { tab ->
-                            ConsoleSecondaryButton(
-                                text = tab.label,
-                                selected = activeTab == tab,
-                                onClick = { activeTab = tab },
-                                leadingIcon = { Icon(tab.icon, contentDescription = null, modifier = Modifier.size(15.dp)) }
-                            )
+                            val selected = activeTab == tab
+                            val pillShape = RoundedCornerShape(9.dp)
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(pillShape)
+                                    .background(if (selected) palette.glassCardElevated else Color.Transparent)
+                                    .then(if (selected) Modifier.border(1.dp, palette.accentPrimary.copy(alpha = 0.55f), pillShape) else Modifier)
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                        onClick = {
+                                            activeTab = tab
+                                            focusedRow = 1
+                                        }
+                                    )
+                                    .padding(vertical = 8.dp, horizontal = 8.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = tab.icon,
+                                    contentDescription = null,
+                                    tint = if (selected) palette.accentPrimary else palette.textSecondary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = tab.label,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) palette.textPrimary else palette.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }
@@ -428,83 +697,772 @@ fun GamePageScreen(
 
         HorizontalDivider(color = palette.divider)
 
-        // 2. Scrollable Page Body
+        // 2. Scrollable Controller-Driven Content Stage
         Column(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = if (isLandscape) 24.dp else 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .verticalScroll(scrollState)
+                .padding(horizontal = if (isLandscape) 20.dp else 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             if (!game.isBuilt) {
-                // Dedicated Pre-Build Overview & Readiness View
-                UnbuiltGameBody(
-                    game = game,
-                    buildLocationPath = buildLocationPath,
-                    savesLocationPath = savesLocationPath,
-                    latestBuildEntry = latestBuildEntry,
-                    onChangeBuildLocationClick = onChangeBuildLocationClick
-                )
+                val folderName = remember(game.titleName, game.titleId) {
+                    StorageManager.sanitizeGameFolderName(game.titleName, game.titleId)
+                }
+                val packageContents = buildList {
+                    add("Base Game")
+                    if (game.hasUpdate) add("Update")
+                    if (game.hasDlc) add("DLC")
+                }.joinToString(" + ")
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(palette.glassCardSubtle)
+                        .border(1.dp, palette.glassBorder, RoundedCornerShape(14.dp))
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("Ready for Ahead-of-Time Compilation", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                    Text(
+                        text = "Compiles this .wua archive once into native ARM64 code directly from its folder. Once built, this menu unlocks Per-Game Profiles, Frame Generation, and GPU Drivers.",
+                        fontSize = 12.5.sp,
+                        color = palette.textSecondary,
+                        lineHeight = 18.sp
+                    )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        GameSpecBox("Package", packageContents, Modifier.weight(1f))
+                        GameSpecBox("Executable", game.mainRpx.ifBlank { "Auto RPX" }, Modifier.weight(1f))
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        GameSpecBox("Title ID", game.titleId.ifBlank { "Unknown" }, Modifier.weight(1f))
+                        GameSpecBox("Product Code", game.productCode.ifBlank { "WUP" }, Modifier.weight(1f))
+                    }
+                }
+
+                // Row 1: Change Builds & Saves Output Folder
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onGloballyPositioned { rowYMap[1] = it.positionInParent().y.roundToInt() }
+                        .explicitBreathingCursor(active = focusedRow == 1, cornerRadius = 14.dp, scaleWhenActive = 1.015f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(palette.glassCardSubtle)
+                        .border(1.dp, palette.glassBorder, RoundedCornerShape(14.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = { focusedRow = 1; onChangeBuildLocationClick() }
+                        )
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f).padding(end = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Rounded.SdStorage, null, tint = palette.accentPrimary, modifier = Modifier.size(19.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Builds & Saves Folders", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                            Text(
+                                text = "Build: $buildLocationPath/$folderName",
+                                fontSize = 11.sp,
+                                color = palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (savesLocationPath.isNotBlank()) {
+                                Text(
+                                    text = "Saves: $savesLocationPath/$folderName",
+                                    fontSize = 11.sp,
+                                    color = palette.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                    Text("Change", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.accentPrimary)
+                }
             } else {
                 AnimatedContent(
                     targetState = activeTab,
-                    transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(100)) },
-                    label = "gamePageTabFade"
+                    transitionSpec = { fadeIn(tween(130)) togetherWith fadeOut(tween(90)) },
+                    label = "gameMenuTabContent"
                 ) { tab ->
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         when (tab) {
-                            GamePageTab.OVERVIEW -> BuiltOverviewBody(
-                                game = game,
-                                playtimeStats = playtimeStats,
-                                latestBuildEntry = latestBuildEntry,
-                                usingCustomProfile = profile.enabled,
-                                effectiveDriverLabel = effectiveDriverLabel,
-                                effectiveRes = effectiveRes,
-                                effectiveFrameGen = effectiveFrameGen,
-                                effectiveFpsCap = effectiveFpsCap,
-                                effectiveScreenMode = effectiveScreenMode,
-                                effectiveAsyncShaders = effectiveAsyncShaders,
-                                onOpenSettingsTab = { activeTab = GamePageTab.SETTINGS },
-                                onOpenDriversTab = { activeTab = GamePageTab.DRIVERS },
-                                onShareLogsClick = onShareLogsClick
-                            )
+                            GamePageTab.OVERVIEW -> {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    GameSpecBox("Playtime", PlaytimeStore.formatPlaytime(playtimeStats?.totalSeconds ?: 0L), Modifier.weight(1f), centered = true)
+                                    GameSpecBox("Sessions", "${playtimeStats?.sessionCount ?: 0}", Modifier.weight(1f), centered = true)
+                                    GameSpecBox("Last Played", PlaytimeStore.formatRelativeLastPlayed(playtimeStats?.lastPlayedEpochMs ?: 0L), Modifier.weight(1f), centered = true)
+                                }
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    GameSpecBox("GPU Driver", effectiveDriverLabel, Modifier.weight(1f))
+                                    GameSpecBox("Resolution", "${"%.2f".format(effectiveRes)}x", Modifier.weight(1f))
+                                    GameSpecBox("Frame Gen", effectiveFrameGen.shortLabel, Modifier.weight(1f))
+                                }
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    GameSpecBox("FPS Cap", effectiveFpsCap.shortLabel, Modifier.weight(1f))
+                                    GameSpecBox("Display", effectiveScreenMode.shortLabel, Modifier.weight(1f))
+                                    GameSpecBox("Async Shaders", if (effectiveAsyncShaders) "On" else "Off", Modifier.weight(1f))
+                                }
+                                if (latestBuildEntry != null && latestBuildEntry.success) {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        GameSpecBox("PPC Decode", "${"%.1f".format(latestBuildEntry.decodeCoveragePercent)}%", Modifier.weight(1f))
+                                        GameSpecBox("ARM64 Blocks", "${latestBuildEntry.nativeArm64Blocks}", Modifier.weight(1f))
+                                        GameSpecBox("Functions", "${latestBuildEntry.functions}", Modifier.weight(1f))
+                                    }
+                                }
 
-                            GamePageTab.SETTINGS -> PerGameSettingsBody(
-                                profile = profile,
-                                globalSettings = globalSettings,
-                                globalFrameGen = globalFrameGen,
-                                globalAsyncShaders = globalAsyncShaders,
-                                onToggleCustomProfile = { enabled ->
-                                    onProfileChanged(profile.copy(enabled = enabled))
-                                },
-                                onResetProfile = onResetProfile,
-                                onUpdateProfile = { transform -> updateProfile(transform) }
-                            )
+                                // Row 2: Customize Per-Game Settings shortcut
+                                GameMenuActionRow(
+                                    title = "Per-Game Settings & Frame Gen",
+                                    subtitle = if (profile.enabled) "Custom profile active for this title" else "Using global defaults — customize anytime",
+                                    icon = Icons.Rounded.Tune,
+                                    focused = focusedRow == 2,
+                                    onClick = { activeTab = GamePageTab.SETTINGS; focusedRow = 2 },
+                                    modifier = Modifier.onGloballyPositioned { rowYMap[2] = it.positionInParent().y.roundToInt() }
+                                )
+                                // Row 3: Drivers & Storage shortcut
+                                GameMenuActionRow(
+                                    title = "GPU Drivers & Storage",
+                                    subtitle = "Driver: $effectiveDriverLabel",
+                                    icon = Icons.Rounded.Memory,
+                                    focused = focusedRow == 3,
+                                    onClick = { activeTab = GamePageTab.DRIVERS; focusedRow = 2 },
+                                    modifier = Modifier.onGloballyPositioned { rowYMap[3] = it.positionInParent().y.roundToInt() }
+                                )
+                            }
 
-                            GamePageTab.DRIVERS -> PerGameDriversStorageBody(
-                                game = game,
-                                profile = profile,
-                                globalDriverLabel = globalDriverLabel,
-                                installedDrivers = installedDrivers,
-                                buildLocationPath = buildLocationPath,
-                                savesLocationPath = savesLocationPath,
-                                onSelectDriverOverride = { folderOrNull ->
-                                    updateProfile { it.copy(driverOverride = folderOrNull) }
-                                },
-                                onOpenDownloader = onOpenDriverDownloaderClick,
-                                onInstallZip = onInstallDriverZipClick,
-                                onChangeBuildLocation = onChangeBuildLocationClick,
-                                onClearGameShaderCache = onClearGameShaderCacheClick,
-                                onRebuildGame = onBuildClick,
-                                onShareLogs = onShareLogsClick
-                            )
+                            GamePageTab.SETTINGS -> {
+                                // Row 2: Master Custom Profile Switch
+                                GameMenuToggleRow(
+                                    title = "Use Custom Profile for This Game",
+                                    subtitle = if (profile.enabled) "Overrides below apply only to this game" else "Adjust any setting below to enable custom profile",
+                                    checked = profile.enabled,
+                                    focused = focusedRow == 2,
+                                    onToggle = { focusedRow = 2; onProfileChanged(profile.copy(enabled = !profile.enabled)) },
+                                    modifier = Modifier.onGloballyPositioned { rowYMap[2] = it.positionInParent().y.roundToInt() }
+                                )
+
+                                // Row 3: Frame Generation
+                                val dispFg = if (profile.enabled) profile.frameGenMode else globalFrameGen
+                                GameMenuCycleRow(
+                                    title = "Frame Generation",
+                                    subtitle = dispFg.description,
+                                    valueText = dispFg.shortLabel,
+                                    focused = focusedRow == 3,
+                                    onPrev = {
+                                        focusedRow = 3
+                                        val all = FrameGenMode.entries
+                                        updateProfile { it.copy(frameGenMode = all[(dispFg.ordinal - 1 + all.size) % all.size]) }
+                                    },
+                                    onNext = {
+                                        focusedRow = 3
+                                        val all = FrameGenMode.entries
+                                        updateProfile { it.copy(frameGenMode = all[(dispFg.ordinal + 1) % all.size]) }
+                                    },
+                                    modifier = Modifier.onGloballyPositioned { rowYMap[3] = it.positionInParent().y.roundToInt() }
+                                )
+
+                                // Row 4: FPS Cap
+                                val dispCap = if (profile.enabled) profile.fpsCap else FpsCapMode.NATIVE
+                                GameMenuCycleRow(
+                                    title = "Frame Rate Limit",
+                                    subtitle = dispCap.label,
+                                    valueText = dispCap.shortLabel,
+                                    focused = focusedRow == 4,
+                                    onPrev = {
+                                        focusedRow = 4
+                                        val all = FpsCapMode.entries
+                                        updateProfile { it.copy(fpsCap = all[(dispCap.ordinal - 1 + all.size) % all.size]) }
+                                    },
+                                    onNext = {
+                                        focusedRow = 4
+                                        val all = FpsCapMode.entries
+                                        updateProfile { it.copy(fpsCap = all[(dispCap.ordinal + 1) % all.size]) }
+                                    },
+                                    modifier = Modifier.onGloballyPositioned { rowYMap[4] = it.positionInParent().y.roundToInt() }
+                                )
+
+                                // Row 5: Resolution Scale
+                                val resIdx = if (!profile.enabled || profile.resolutionScale == null) 0
+                                else RES_VALUES.indexOfFirst { it != null && abs(it - profile.resolutionScale) < 0.05f }.coerceAtLeast(0)
+                                GameMenuCycleRow(
+                                    title = "Internal Resolution Scale",
+                                    subtitle = "Global default: ${"%.2f".format(globalSettings.resolutionScale)}x",
+                                    valueText = RES_LABELS[resIdx],
+                                    focused = focusedRow == 5,
+                                    onPrev = {
+                                        focusedRow = 5
+                                        updateProfile { it.copy(resolutionScale = RES_VALUES[(resIdx - 1 + RES_VALUES.size) % RES_VALUES.size]) }
+                                    },
+                                    onNext = {
+                                        focusedRow = 5
+                                        updateProfile { it.copy(resolutionScale = RES_VALUES[(resIdx + 1) % RES_VALUES.size]) }
+                                    },
+                                    modifier = Modifier.onGloballyPositioned { rowYMap[5] = it.positionInParent().y.roundToInt() }
+                                )
+
+                                // Row 6: V-Sync
+                                val vsyncVal = if (profile.enabled) profile.vsyncEnabled else null
+                                GameMenuCycleRow(
+                                    title = "V-Sync Frame Pacing",
+                                    subtitle = "Global: ${if (globalSettings.vsyncEnabled) "On" else "Off"}",
+                                    valueText = triStateLabel(vsyncVal),
+                                    focused = focusedRow == 6,
+                                    onPrev = { focusedRow = 6; updateProfile { it.copy(vsyncEnabled = cycleTriState(vsyncVal, -1)) } },
+                                    onNext = { focusedRow = 6; updateProfile { it.copy(vsyncEnabled = cycleTriState(vsyncVal, 1)) } },
+                                    modifier = Modifier.onGloballyPositioned { rowYMap[6] = it.positionInParent().y.roundToInt() }
+                                )
+
+                                // Row 7: Async Shader Compilation
+                                val asyncVal = if (profile.enabled) profile.asyncShaderCompile else globalAsyncShaders
+                                GameMenuToggleRow(
+                                    title = "Async Shader Compilation",
+                                    subtitle = "Compiles Vulkan pipelines asynchronously to reduce hitching",
+                                    checked = asyncVal,
+                                    focused = focusedRow == 7,
+                                    onToggle = { focusedRow = 7; updateProfile { it.copy(asyncShaderCompile = !asyncVal) } },
+                                    modifier = Modifier.onGloballyPositioned { rowYMap[7] = it.positionInParent().y.roundToInt() }
+                                )
+
+                                // Row 8: Adreno BCn Patch
+                                val bcnVal = if (profile.enabled) profile.patchBcnTextures else null
+                                GameMenuCycleRow(
+                                    title = "Adreno BCn Texture Patch",
+                                    subtitle = "Global: ${if (globalSettings.patchBcnTextures) "On" else "Off"}",
+                                    valueText = triStateLabel(bcnVal),
+                                    focused = focusedRow == 8,
+                                    onPrev = { focusedRow = 8; updateProfile { it.copy(patchBcnTextures = cycleTriState(bcnVal, -1)) } },
+                                    onNext = { focusedRow = 8; updateProfile { it.copy(patchBcnTextures = cycleTriState(bcnVal, 1)) } },
+                                    modifier = Modifier.onGloballyPositioned { rowYMap[8] = it.positionInParent().y.roundToInt() }
+                                )
+
+                                // Row 9: Performance HUD
+                                val hudVal = if (profile.enabled) profile.showPerfHud else null
+                                GameMenuCycleRow(
+                                    title = "In-Game Performance HUD",
+                                    subtitle = "Global: ${if (globalSettings.showPerfHud) "On" else "Off"}",
+                                    valueText = triStateLabel(hudVal),
+                                    focused = focusedRow == 9,
+                                    onPrev = { focusedRow = 9; updateProfile { it.copy(showPerfHud = cycleTriState(hudVal, -1)) } },
+                                    onNext = { focusedRow = 9; updateProfile { it.copy(showPerfHud = cycleTriState(hudVal, 1)) } },
+                                    modifier = Modifier.onGloballyPositioned { rowYMap[9] = it.positionInParent().y.roundToInt() }
+                                )
+
+                                // Row 10: Display Mode
+                                val scrIdx = if (!profile.enabled || profile.screenMode == null) 0 else profile.screenMode.ordinal + 1
+                                val scrLabels = listOf("Global") + ScreenMode.entries.map { it.shortLabel }
+                                GameMenuCycleRow(
+                                    title = "Display Mode",
+                                    subtitle = "Global: ${globalSettings.screenMode.label}",
+                                    valueText = scrLabels[scrIdx],
+                                    focused = focusedRow == 10,
+                                    onPrev = {
+                                        focusedRow = 10
+                                        val next = (scrIdx - 1 + scrLabels.size) % scrLabels.size
+                                        updateProfile { it.copy(screenMode = if (next == 0) null else ScreenMode.entries[next - 1]) }
+                                    },
+                                    onNext = {
+                                        focusedRow = 10
+                                        val next = (scrIdx + 1) % scrLabels.size
+                                        updateProfile { it.copy(screenMode = if (next == 0) null else ScreenMode.entries[next - 1]) }
+                                    },
+                                    modifier = Modifier.onGloballyPositioned { rowYMap[10] = it.positionInParent().y.roundToInt() }
+                                )
+
+                                // Row 11: On-Screen Touch Controls
+                                val ovIdx = if (!profile.enabled || profile.overlayMode == null) 0 else profile.overlayMode.ordinal + 1
+                                val ovLabels = listOf("Global") + OverlayVisibilityMode.entries.map { it.shortLabel }
+                                GameMenuCycleRow(
+                                    title = "On-Screen Touch Controls",
+                                    subtitle = "Global: ${globalSettings.overlayMode.shortLabel}",
+                                    valueText = ovLabels[ovIdx],
+                                    focused = focusedRow == 11,
+                                    onPrev = {
+                                        focusedRow = 11
+                                        val next = (ovIdx - 1 + ovLabels.size) % ovLabels.size
+                                        updateProfile { it.copy(overlayMode = if (next == 0) null else OverlayVisibilityMode.entries[next - 1]) }
+                                    },
+                                    onNext = {
+                                        focusedRow = 11
+                                        val next = (ovIdx + 1) % ovLabels.size
+                                        updateProfile { it.copy(overlayMode = if (next == 0) null else OverlayVisibilityMode.entries[next - 1]) }
+                                    },
+                                    modifier = Modifier.onGloballyPositioned { rowYMap[11] = it.positionInParent().y.roundToInt() }
+                                )
+
+                                // Row 12: Stick Deadzone
+                                val dzIdx = if (!profile.enabled || profile.stickDeadzone == null) 0
+                                else DZ_VALUES.indexOfFirst { it != null && abs(it - profile.stickDeadzone) < 0.02f }.coerceAtLeast(0)
+                                GameMenuCycleRow(
+                                    title = "Analog Stick Deadzone",
+                                    subtitle = "Global: ${(globalSettings.stickDeadzone * 100).toInt()}%",
+                                    valueText = DZ_LABELS[dzIdx],
+                                    focused = focusedRow == 12,
+                                    onPrev = {
+                                        focusedRow = 12
+                                        updateProfile { it.copy(stickDeadzone = DZ_VALUES[(dzIdx - 1 + DZ_VALUES.size) % DZ_VALUES.size]) }
+                                    },
+                                    onNext = {
+                                        focusedRow = 12
+                                        updateProfile { it.copy(stickDeadzone = DZ_VALUES[(dzIdx + 1) % DZ_VALUES.size]) }
+                                    },
+                                    modifier = Modifier.onGloballyPositioned { rowYMap[12] = it.positionInParent().y.roundToInt() }
+                                )
+
+                                // Row 13: Gyroscope
+                                val gyroVal = if (profile.enabled) profile.gyroEnabled else null
+                                GameMenuCycleRow(
+                                    title = "Device Gyroscope Motion",
+                                    subtitle = "Global: ${if (globalSettings.gyroEnabled) "On" else "Off"}",
+                                    valueText = triStateLabel(gyroVal),
+                                    focused = focusedRow == 13,
+                                    onPrev = { focusedRow = 13; updateProfile { it.copy(gyroEnabled = cycleTriState(gyroVal, -1)) } },
+                                    onNext = { focusedRow = 13; updateProfile { it.copy(gyroEnabled = cycleTriState(gyroVal, 1)) } },
+                                    modifier = Modifier.onGloballyPositioned { rowYMap[13] = it.positionInParent().y.roundToInt() }
+                                )
+
+                                // Row 14: Nintendo Face Buttons
+                                val faceVal = if (profile.enabled) profile.swapNintendoFaceButtons else null
+                                GameMenuCycleRow(
+                                    title = "Nintendo Face Button Layout",
+                                    subtitle = "Global: ${if (globalSettings.swapNintendoFaceButtons) "On" else "Off"}",
+                                    valueText = triStateLabel(faceVal),
+                                    focused = focusedRow == 14,
+                                    onPrev = { focusedRow = 14; updateProfile { it.copy(swapNintendoFaceButtons = cycleTriState(faceVal, -1)) } },
+                                    onNext = { focusedRow = 14; updateProfile { it.copy(swapNintendoFaceButtons = cycleTriState(faceVal, 1)) } },
+                                    modifier = Modifier.onGloballyPositioned { rowYMap[14] = it.positionInParent().y.roundToInt() }
+                                )
+
+                                // Row 15: Reset Profile
+                                if (profile.enabled) {
+                                    GameMenuActionRow(
+                                        title = "Reset Profile to Global Defaults",
+                                        subtitle = "Clears all custom overrides for this game",
+                                        icon = Icons.Rounded.RestartAlt,
+                                        focused = focusedRow == 15,
+                                        onClick = { onResetProfile(); focusedRow = 2 },
+                                        modifier = Modifier.onGloballyPositioned { rowYMap[15] = it.positionInParent().y.roundToInt() }
+                                    )
+                                }
+                            }
+
+                            GamePageTab.DRIVERS -> {
+                                val effectiveOverride = if (profile.enabled) profile.driverOverride else null
+                                val folderName = remember(game.titleName, game.titleId) {
+                                    StorageManager.sanitizeGameFolderName(game.titleName, game.titleId)
+                                }
+
+                                // Row 2: Download Drivers | Install .zip
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .onGloballyPositioned { rowYMap[2] = it.positionInParent().y.roundToInt() },
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    GameMenuButton(
+                                        text = "Download Drivers",
+                                        isPrimary = true,
+                                        accentColor = palette.accentPrimary,
+                                        focused = focusedRow == 2 && focusedCol == 0,
+                                        onClick = { focusedRow = 2; focusedCol = 0; onOpenDriverDownloaderClick() },
+                                        icon = Icons.Rounded.CloudDownload,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    GameMenuButton(
+                                        text = "Install .zip",
+                                        isPrimary = false,
+                                        focused = focusedRow == 2 && focusedCol == 1,
+                                        onClick = { focusedRow = 2; focusedCol = 1; onInstallDriverZipClick() },
+                                        icon = Icons.Rounded.Add,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+
+                                // Row 3: Follow Global Driver
+                                GameMenuRadioRow(
+                                    title = "Follow Global Driver",
+                                    subtitle = "Currently: $globalDriverLabel",
+                                    selected = effectiveOverride == null,
+                                    focused = focusedRow == 3,
+                                    onClick = { focusedRow = 3; updateProfile { it.copy(driverOverride = null) } },
+                                    modifier = Modifier.onGloballyPositioned { rowYMap[3] = it.positionInParent().y.roundToInt() }
+                                )
+
+                                // Row 4: System Vulkan
+                                GameMenuRadioRow(
+                                    title = "System Vulkan Driver (Default)",
+                                    subtitle = "Built-in device GPU driver",
+                                    selected = effectiveOverride == "",
+                                    focused = focusedRow == 4,
+                                    onClick = { focusedRow = 4; updateProfile { it.copy(driverOverride = "") } },
+                                    modifier = Modifier.onGloballyPositioned { rowYMap[4] = it.positionInParent().y.roundToInt() }
+                                )
+
+                                // Row 5..: Installed Turnip Drivers
+                                installedDrivers.forEachIndexed { idx, drv ->
+                                    val rowIdx = 5 + idx
+                                    GameMenuRadioRow(
+                                        title = drv.label,
+                                        subtitle = listOf(drv.vendor, drv.libraryName).filter { it.isNotBlank() }.joinToString(" • "),
+                                        selected = effectiveOverride == drv.folderName,
+                                        focused = focusedRow == rowIdx,
+                                        onClick = { focusedRow = rowIdx; updateProfile { it.copy(driverOverride = drv.folderName) } },
+                                        modifier = Modifier.onGloballyPositioned { rowYMap[rowIdx] = it.positionInParent().y.roundToInt() }
+                                    )
+                                }
+
+                                HorizontalDivider(color = palette.divider, modifier = Modifier.padding(vertical = 2.dp))
+
+                                Text(
+                                    text = "Build: $buildLocationPath/$folderName" +
+                                        if (savesLocationPath.isNotBlank()) "\nSaves: $savesLocationPath/$folderName" else "",
+                                    fontSize = 11.sp,
+                                    color = palette.textSecondary,
+                                    lineHeight = 16.sp
+                                )
+
+                                val maintRow = 5 + installedDrivers.size
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .onGloballyPositioned { rowYMap[maintRow] = it.positionInParent().y.roundToInt() },
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    GameMenuButton(
+                                        text = "Clear Shaders",
+                                        isPrimary = false,
+                                        focused = focusedRow == maintRow && focusedCol == 0,
+                                        onClick = { focusedRow = maintRow; focusedCol = 0; onClearGameShaderCacheClick() },
+                                        icon = Icons.Rounded.DeleteSweep,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    GameMenuButton(
+                                        text = "Change Storage",
+                                        isPrimary = false,
+                                        focused = focusedRow == maintRow && focusedCol == 1,
+                                        onClick = { focusedRow = maintRow; focusedCol = 1; onChangeBuildLocationClick() },
+                                        icon = Icons.Rounded.SdStorage,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+}
+
+private fun triStateLabel(value: Boolean?): String = when (value) {
+    null -> "Global"
+    true -> "On"
+    false -> "Off"
+}
+
+@Composable
+private fun GameMenuButton(
+    text: String,
+    isPrimary: Boolean,
+    focused: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    accentColor: Color = LocalUNativeColors.current.accentPrimary,
+    icon: ImageVector? = null
+) {
+    val palette = LocalUNativeColors.current
+    val shape = RoundedCornerShape(13.dp)
+    val bgBrush = if (isPrimary) {
+        val top = if (enabled) lerp(accentColor, Color.White, 0.14f) else Color.Gray.copy(alpha = 0.45f)
+        val bot = if (enabled) lerp(accentColor, Color.Black, 0.14f) else Color.Gray.copy(alpha = 0.45f)
+        Brush.verticalGradient(listOf(top, bot))
+    } else {
+        Brush.verticalGradient(
+            listOf(
+                palette.glassCardElevated,
+                if (palette.isDark) lerp(palette.glassCard, Color.Black, 0.12f)
+                else lerp(palette.glassCard, Color(0xFFE6ECF4), 0.35f)
+            )
+        )
+    }
+    val fg = if (isPrimary) Color.White else palette.textPrimary
+
+    Row(
+        modifier = modifier
+            .defaultMinSize(minHeight = 41.dp)
+            .explicitBreathingCursor(active = focused, cornerRadius = 13.dp, scaleWhenActive = 1.028f)
+            .clip(shape)
+            .background(bgBrush)
+            .border(
+                width = 1.dp,
+                color = if (isPrimary) Color.White.copy(alpha = 0.22f) else palette.glassBorder,
+                shape = shape
+            )
+            .clickable(
+                enabled = enabled,
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 15.dp, vertical = 9.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (icon != null) {
+            Icon(icon, contentDescription = null, tint = fg, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+        }
+        Text(
+            text = text,
+            color = fg,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun GameMenuCycleRow(
+    title: String,
+    subtitle: String,
+    valueText: String,
+    focused: Boolean,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalUNativeColors.current
+    val shape = RoundedCornerShape(13.dp)
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .explicitBreathingCursor(active = focused, cornerRadius = 13.dp, scaleWhenActive = 1.015f)
+            .clip(shape)
+            .background(palette.glassCardSubtle)
+            .border(1.dp, palette.glassBorder, shape)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onNext
+            )
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+            Text(title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+            if (subtitle.isNotBlank()) {
+                Text(subtitle, fontSize = 11.sp, color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onPrev
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Rounded.ChevronLeft, null, tint = if (focused) palette.accentPrimary else palette.textMuted, modifier = Modifier.size(18.dp))
+            }
+            Box(
+                modifier = Modifier
+                    .defaultMinSize(minWidth = 74.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(palette.glassCardElevated)
+                    .border(1.dp, if (focused) palette.accentPrimary.copy(alpha = 0.6f) else palette.glassBorder, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = valueText,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (focused) palette.accentPrimary else palette.textPrimary,
+                    maxLines = 1
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onNext
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Rounded.ChevronRight, null, tint = if (focused) palette.accentPrimary else palette.textMuted, modifier = Modifier.size(18.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun GameMenuToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    focused: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalUNativeColors.current
+    val shape = RoundedCornerShape(13.dp)
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .explicitBreathingCursor(active = focused, cornerRadius = 13.dp, scaleWhenActive = 1.015f)
+            .clip(shape)
+            .background(palette.glassCardSubtle)
+            .border(1.dp, palette.glassBorder, shape)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onToggle
+            )
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+            Text(title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+            Text(subtitle, fontSize = 11.sp, color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        ConsoleToggleSwitch(checked = checked)
+    }
+}
+
+@Composable
+private fun GameMenuActionRow(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    focused: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalUNativeColors.current
+    val shape = RoundedCornerShape(13.dp)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .explicitBreathingCursor(active = focused, cornerRadius = 13.dp, scaleWhenActive = 1.015f)
+            .clip(shape)
+            .background(palette.glassCardSubtle)
+            .border(1.dp, palette.glassBorder, shape)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            modifier = Modifier.weight(1f).padding(end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(icon, null, tint = if (focused) palette.accentPrimary else palette.textSecondary, modifier = Modifier.size(18.dp))
+            Column {
+                Text(title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                Text(subtitle, fontSize = 11.sp, color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        Icon(Icons.Rounded.ChevronRight, null, tint = if (focused) palette.accentPrimary else palette.textMuted, modifier = Modifier.size(19.dp))
+    }
+}
+
+@Composable
+private fun GameMenuRadioRow(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    focused: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalUNativeColors.current
+    val shape = RoundedCornerShape(13.dp)
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .explicitBreathingCursor(active = focused, cornerRadius = 13.dp, scaleWhenActive = 1.015f)
+            .clip(shape)
+            .background(
+                if (selected) palette.accentPrimary.copy(alpha = if (palette.isDark) 0.18f else 0.11f)
+                else palette.glassCardSubtle
+            )
+            .border(
+                width = if (selected) 1.4.dp else 1.dp,
+                color = if (selected) palette.accentPrimary.copy(alpha = 0.7f) else palette.glassBorder,
+                shape = shape
+            )
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 13.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(20.dp)
+                .clip(CircleShape)
+                .border(2.dp, if (selected) palette.accentPrimary else palette.textMuted, CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            if (selected) {
+                Icon(Icons.Rounded.CheckCircle, null, tint = palette.accentPrimary, modifier = Modifier.size(18.dp))
+            }
+        }
+        Spacer(Modifier.width(11.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (subtitle.isNotBlank()) {
+                Text(
+                    text = subtitle,
+                    fontSize = 11.sp,
+                    color = palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }
@@ -525,7 +1483,7 @@ private fun GameHeroArtwork(
             .clip(outerShape)
             .background(palette.tileFrame)
             .border(1.dp, palette.glassBorder, outerShape)
-            .padding(5.dp)
+            .padding(4.dp)
     ) {
         Box(
             modifier = Modifier
@@ -580,611 +1538,9 @@ private fun FallbackHeroArtwork(titleName: String) {
         Text(
             text = initials,
             color = Color.White,
-            fontSize = 24.sp,
+            fontSize = 22.sp,
             fontWeight = FontWeight.Bold
         )
-    }
-}
-
-@Composable
-private fun UnbuiltGameBody(
-    game: WuaGameEntry,
-    buildLocationPath: String,
-    savesLocationPath: String,
-    latestBuildEntry: BuildHistoryEntry?,
-    onChangeBuildLocationClick: () -> Unit
-) {
-    val palette = LocalUNativeColors.current
-    val folderName = remember(game.titleName, game.titleId) {
-        StorageManager.sanitizeGameFolderName(game.titleName, game.titleId)
-    }
-
-    // Standalone Build Readiness Card
-    ConsoleGlassCard(cornerRadius = 20.dp, elevated = true, contentPadding = PaddingValues(18.dp)) {
-        Text(
-            text = "Ready to Build",
-            fontSize = 15.5.sp,
-            fontWeight = FontWeight.Bold,
-            color = palette.textPrimary
-        )
-        Spacer(Modifier.height(4.dp))
-        Text(
-            text = "U Native unpacks and builds this .wua archive into a self-contained game folder in your Builds directory so it launches faster and stays playable even if you remove the original .wua file. After building, this page unlocks Play, Per-Game Settings, Frame Generation, and custom GPU drivers.",
-            fontSize = 12.5.sp,
-            color = palette.textSecondary,
-            lineHeight = 18.5.sp
-        )
-
-        Spacer(Modifier.height(14.dp))
-
-        val packageContents = buildList {
-            add("Base Game")
-            if (game.hasUpdate) add("Update")
-            if (game.hasDlc) add("DLC")
-        }.joinToString(" + ")
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            GameSpecBox("Archive Package", packageContents, Modifier.weight(1f))
-            GameSpecBox("Main Executable", game.mainRpx.ifBlank { "Auto-detected RPX" }, Modifier.weight(1f))
-        }
-        Spacer(Modifier.height(8.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            GameSpecBox("Title ID", game.titleId.ifBlank { "Unknown" }, Modifier.weight(1f))
-            GameSpecBox("Product Code", game.productCode.ifBlank { "WUP" }, Modifier.weight(1f))
-        }
-
-        if (latestBuildEntry != null && !latestBuildEntry.success && !latestBuildEntry.errorMessage.isNullOrBlank()) {
-            Spacer(Modifier.height(12.dp))
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(palette.accentDanger.copy(alpha = 0.10f))
-                    .border(1.dp, palette.accentDanger.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
-                    .padding(12.dp)
-            ) {
-                Text(
-                    text = "Previous build note: ${latestBuildEntry.errorMessage}",
-                    fontSize = 12.sp,
-                    color = palette.accentDanger
-                )
-            }
-        }
-    }
-
-    // Build & Save Folder Output Card (clean console row, zero AI icon box)
-    ConsoleGlassCard(cornerRadius = 14.dp, contentPadding = PaddingValues(16.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(
-                modifier = Modifier.weight(1f).padding(end = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Icon(Icons.Rounded.SdStorage, null, tint = palette.accentPrimary, modifier = Modifier.size(20.dp))
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("Builds & Saves Output", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-                    Text(
-                        text = "Build: $buildLocationPath/$folderName",
-                        fontSize = 11.sp,
-                        color = palette.textSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (savesLocationPath.isNotBlank()) {
-                        Text(
-                            text = "Saves: $savesLocationPath/$folderName",
-                            fontSize = 11.sp,
-                            color = palette.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
-            ConsoleSecondaryButton(text = "Change", onClick = onChangeBuildLocationClick)
-        }
-    }
-}
-
-@Composable
-private fun BuiltOverviewBody(
-    game: WuaGameEntry,
-    playtimeStats: PlaytimeStats?,
-    latestBuildEntry: BuildHistoryEntry?,
-    usingCustomProfile: Boolean,
-    effectiveDriverLabel: String,
-    effectiveRes: Float,
-    effectiveFrameGen: FrameGenMode,
-    effectiveFpsCap: FpsCapMode,
-    effectiveScreenMode: ScreenMode,
-    effectiveAsyncShaders: Boolean,
-    onOpenSettingsTab: () -> Unit,
-    onOpenDriversTab: () -> Unit,
-    onShareLogsClick: () -> Unit
-) {
-    val palette = LocalUNativeColors.current
-    val totalPlaytime = PlaytimeStore.formatPlaytime(playtimeStats?.totalSeconds ?: 0L)
-    val sessions = playtimeStats?.sessionCount ?: 0
-    val lastPlayed = PlaytimeStore.formatRelativeLastPlayed(playtimeStats?.lastPlayedEpochMs ?: 0L)
-
-    // Activity Summary Row
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        GameSpecBox("Total Playtime", totalPlaytime, Modifier.weight(1f), centered = true)
-        GameSpecBox("Sessions", "$sessions", Modifier.weight(1f), centered = true)
-        GameSpecBox("Last Played", lastPlayed, Modifier.weight(1f), centered = true)
-    }
-
-    // Active Launch Profile Summary Card
-    ConsoleGlassCard(cornerRadius = 20.dp, elevated = true, contentPadding = PaddingValues(18.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = if (usingCustomProfile) "Active Custom Profile" else "Launch Configuration",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = palette.textPrimary
-                )
-                Text(
-                    text = if (usingCustomProfile) {
-                        "This title launches with its own dedicated settings & driver."
-                    } else {
-                        "Following global defaults. Customize anytime in Per-Game Settings."
-                    },
-                    fontSize = 11.5.sp,
-                    color = palette.textSecondary
-                )
-            }
-            ConsoleStatusPill(
-                text = if (usingCustomProfile) "Per-Game" else "Global",
-                accentColor = if (usingCustomProfile) palette.accentPrimary else palette.textSecondary
-            )
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            GameSpecBox("GPU Driver", effectiveDriverLabel, Modifier.weight(1f))
-            GameSpecBox("Resolution", "${"%.2f".format(effectiveRes)}x", Modifier.weight(1f))
-            GameSpecBox("Frame Gen", effectiveFrameGen.shortLabel, Modifier.weight(1f))
-        }
-        Spacer(Modifier.height(8.dp))
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            GameSpecBox("FPS Cap", effectiveFpsCap.shortLabel, Modifier.weight(1f))
-            GameSpecBox("Display", effectiveScreenMode.shortLabel, Modifier.weight(1f))
-            GameSpecBox("Async Shaders", if (effectiveAsyncShaders) "Enabled" else "Off", Modifier.weight(1f))
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ConsoleSecondaryButton(
-                text = "Customize Profile",
-                onClick = onOpenSettingsTab,
-                leadingIcon = { Icon(Icons.Rounded.Tune, null, Modifier.size(15.dp)) }
-            )
-            ConsoleSecondaryButton(
-                text = "Choose Driver",
-                onClick = onOpenDriversTab,
-                leadingIcon = { Icon(Icons.Rounded.Memory, null, Modifier.size(15.dp)) }
-            )
-            ConsoleSecondaryButton(
-                text = "Share Log",
-                onClick = onShareLogsClick,
-                leadingIcon = { Icon(Icons.Rounded.Share, null, Modifier.size(15.dp)) }
-            )
-        }
-    }
-
-    // Build & Archive Details Card
-    ConsoleGlassCard(cornerRadius = 18.dp, contentPadding = PaddingValues(16.dp)) {
-        Text("Archive & Compilation Info", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-        Spacer(Modifier.height(10.dp))
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            GameSpecBox("Title ID", game.titleId.ifBlank { "Unknown" }, Modifier.weight(1f))
-            GameSpecBox("Executable", game.mainRpx.ifBlank { "Auto RPX" }, Modifier.weight(1f))
-        }
-        if (latestBuildEntry != null && latestBuildEntry.success) {
-            Spacer(Modifier.height(8.dp))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                GameSpecBox("PPC Decode", "${"%.1f".format(latestBuildEntry.decodeCoveragePercent)}%", Modifier.weight(1f))
-                GameSpecBox("ARM64 Blocks", "${latestBuildEntry.nativeArm64Blocks}", Modifier.weight(1f))
-                GameSpecBox("Functions", "${latestBuildEntry.functions}", Modifier.weight(1f))
-            }
-        }
-    }
-}
-
-@Composable
-private fun PerGameSettingsBody(
-    profile: PerGameProfile,
-    globalSettings: UNativeSettings,
-    globalFrameGen: FrameGenMode,
-    globalAsyncShaders: Boolean,
-    onToggleCustomProfile: (Boolean) -> Unit,
-    onResetProfile: () -> Unit,
-    onUpdateProfile: ((PerGameProfile) -> PerGameProfile) -> Unit
-) {
-    val palette = LocalUNativeColors.current
-
-    // Master Custom Profile Switch Card
-    ConsoleGlassCard(cornerRadius = 20.dp, elevated = true, contentPadding = PaddingValues(16.dp)) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .consoleFocusable(
-                    cornerRadius = 12.dp,
-                    scaleOnFocus = 1.015f,
-                    onClick = { onToggleCustomProfile(!profile.enabled) }
-                )
-                .padding(vertical = 2.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                Text(
-                    text = "Use Custom Profile for This Game",
-                    fontSize = 14.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = palette.textPrimary
-                )
-                Text(
-                    text = if (profile.enabled) {
-                        "Overrides below apply exclusively when launching this title."
-                    } else {
-                        "Currently using global settings. Adjust any option below to create a profile."
-                    },
-                    fontSize = 11.5.sp,
-                    color = palette.textSecondary
-                )
-            }
-            Switch(
-                checked = profile.enabled,
-                onCheckedChange = onToggleCustomProfile,
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = Color.White,
-                    checkedTrackColor = palette.accentPrimary
-                )
-            )
-        }
-
-        if (profile.enabled) {
-            Spacer(Modifier.height(10.dp))
-            HorizontalDivider(color = palette.divider)
-            Spacer(Modifier.height(10.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End
-            ) {
-                ConsoleSecondaryButton(
-                    text = "Reset Profile to Global",
-                    onClick = onResetProfile,
-                    leadingIcon = { Icon(Icons.Rounded.RestartAlt, null, Modifier.size(16.dp)) }
-                )
-            }
-        }
-    }
-
-    // Performance, Resolution & Frame Generation Card
-    ConsoleGlassCard(cornerRadius = 20.dp, contentPadding = PaddingValues(18.dp)) {
-        Text("Performance & Frame Generation", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-        Spacer(Modifier.height(12.dp))
-
-        // Frame Generation Selector
-        val displayedFg = if (profile.enabled) profile.frameGenMode else globalFrameGen
-        GameOptionChipGroup(
-            title = "Frame Generation",
-            subtitle = displayedFg.description,
-            options = FrameGenMode.entries.map { it.shortLabel },
-            selectedIndex = displayedFg.ordinal,
-            onSelect = { idx ->
-                onUpdateProfile { it.copy(frameGenMode = FrameGenMode.entries[idx]) }
-            }
-        )
-
-        Spacer(Modifier.height(12.dp))
-
-        // FPS Cap Selector
-        val displayedCap = if (profile.enabled) profile.fpsCap else FpsCapMode.NATIVE
-        GameOptionChipGroup(
-            title = "Frame Rate Limit",
-            subtitle = displayedCap.label,
-            options = FpsCapMode.entries.map { it.shortLabel },
-            selectedIndex = displayedCap.ordinal,
-            onSelect = { idx ->
-                onUpdateProfile { it.copy(fpsCap = FpsCapMode.entries[idx]) }
-            }
-        )
-
-        Spacer(Modifier.height(12.dp))
-
-        // Resolution Scale Selector
-        val resValues = listOf(null, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 2.5f)
-        val resLabels = listOf("Global", "0.75x", "1.0x", "1.25x", "1.5x", "2.0x", "2.5x")
-        val selectedResIdx = if (!profile.enabled || profile.resolutionScale == null) {
-            0
-        } else {
-            resValues.indexOfFirst { it != null && abs(it - profile.resolutionScale) < 0.05f }.coerceAtLeast(0)
-        }
-        GameOptionChipGroup(
-            title = "Internal Resolution Scale",
-            subtitle = "Global default: ${"%.2f".format(globalSettings.resolutionScale)}x",
-            options = resLabels,
-            selectedIndex = selectedResIdx,
-            onSelect = { idx ->
-                onUpdateProfile { it.copy(resolutionScale = resValues[idx]) }
-            }
-        )
-
-        Spacer(Modifier.height(12.dp))
-        HorizontalDivider(color = palette.divider)
-        Spacer(Modifier.height(12.dp))
-
-        // V-Sync Override
-        TriStateOverrideRow(
-            title = "V-Sync Frame Pacing",
-            globalLabel = if (globalSettings.vsyncEnabled) "On" else "Off",
-            value = if (profile.enabled) profile.vsyncEnabled else null,
-            onSelect = { v -> onUpdateProfile { it.copy(vsyncEnabled = v) } }
-        )
-
-        Spacer(Modifier.height(8.dp))
-
-        // Async Shader Compilation
-        val asyncChecked = if (profile.enabled) profile.asyncShaderCompile else globalAsyncShaders
-        GameSwitchRow(
-            title = "Async Shader Compilation",
-            subtitle = "Compiles Vulkan pipelines asynchronously to reduce hitching",
-            checked = asyncChecked,
-            onCheckedChange = { enabled -> onUpdateProfile { it.copy(asyncShaderCompile = enabled) } }
-        )
-
-        Spacer(Modifier.height(8.dp))
-
-        // Adreno BCn Texture Patch
-        TriStateOverrideRow(
-            title = "Adreno BCn Texture Patch",
-            globalLabel = if (globalSettings.patchBcnTextures) "On" else "Off",
-            value = if (profile.enabled) profile.patchBcnTextures else null,
-            onSelect = { v -> onUpdateProfile { it.copy(patchBcnTextures = v) } }
-        )
-
-        Spacer(Modifier.height(8.dp))
-
-        // Performance HUD Override
-        TriStateOverrideRow(
-            title = "In-Game Performance HUD",
-            globalLabel = if (globalSettings.showPerfHud) "On" else "Off",
-            value = if (profile.enabled) profile.showPerfHud else null,
-            onSelect = { v -> onUpdateProfile { it.copy(showPerfHud = v) } }
-        )
-    }
-
-    // Display & Controls Overrides Card
-    ConsoleGlassCard(cornerRadius = 20.dp, contentPadding = PaddingValues(18.dp)) {
-        Text("Display & Controls Overrides", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-        Spacer(Modifier.height(12.dp))
-
-        // Screen Mode
-        val screenLabels = listOf("Global") + ScreenMode.entries.map { it.shortLabel }
-        val selectedScreenIdx = if (!profile.enabled || profile.screenMode == null) {
-            0
-        } else {
-            profile.screenMode.ordinal + 1
-        }
-        GameOptionChipGroup(
-            title = "Display Mode",
-            subtitle = "Global default: ${globalSettings.screenMode.label}",
-            options = screenLabels,
-            selectedIndex = selectedScreenIdx,
-            onSelect = { idx ->
-                val mode = if (idx == 0) null else ScreenMode.entries[idx - 1]
-                onUpdateProfile { it.copy(screenMode = mode) }
-            }
-        )
-
-        Spacer(Modifier.height(12.dp))
-
-        // On-Screen Touch Controls
-        val overlayLabels = listOf("Global") + OverlayVisibilityMode.entries.map { it.shortLabel }
-        val selectedOverlayIdx = if (!profile.enabled || profile.overlayMode == null) {
-            0
-        } else {
-            profile.overlayMode.ordinal + 1
-        }
-        GameOptionChipGroup(
-            title = "On-Screen Touch Controls",
-            subtitle = "Global default: ${globalSettings.overlayMode.shortLabel}",
-            options = overlayLabels,
-            selectedIndex = selectedOverlayIdx,
-            onSelect = { idx ->
-                val mode = if (idx == 0) null else OverlayVisibilityMode.entries[idx - 1]
-                onUpdateProfile { it.copy(overlayMode = mode) }
-            }
-        )
-
-        Spacer(Modifier.height(12.dp))
-
-        // Stick Deadzone
-        val dzValues = listOf(null, 0.06f, 0.12f, 0.18f, 0.25f)
-        val dzLabels = listOf("Global", "6%", "12%", "18%", "25%")
-        val selectedDzIdx = if (!profile.enabled || profile.stickDeadzone == null) {
-            0
-        } else {
-            dzValues.indexOfFirst { it != null && abs(it - profile.stickDeadzone) < 0.02f }.coerceAtLeast(0)
-        }
-        GameOptionChipGroup(
-            title = "Analog Stick Deadzone",
-            subtitle = "Global default: ${(globalSettings.stickDeadzone * 100).toInt()}%",
-            options = dzLabels,
-            selectedIndex = selectedDzIdx,
-            onSelect = { idx ->
-                onUpdateProfile { it.copy(stickDeadzone = dzValues[idx]) }
-            }
-        )
-
-        Spacer(Modifier.height(12.dp))
-        HorizontalDivider(color = palette.divider)
-        Spacer(Modifier.height(12.dp))
-
-        TriStateOverrideRow(
-            title = "Device Gyroscope Motion",
-            globalLabel = if (globalSettings.gyroEnabled) "On" else "Off",
-            value = if (profile.enabled) profile.gyroEnabled else null,
-            onSelect = { v -> onUpdateProfile { it.copy(gyroEnabled = v) } }
-        )
-
-        Spacer(Modifier.height(8.dp))
-
-        TriStateOverrideRow(
-            title = "Nintendo Face Button Layout (A/B & X/Y)",
-            globalLabel = if (globalSettings.swapNintendoFaceButtons) "On" else "Off",
-            value = if (profile.enabled) profile.swapNintendoFaceButtons else null,
-            onSelect = { v -> onUpdateProfile { it.copy(swapNintendoFaceButtons = v) } }
-        )
-    }
-}
-
-@Composable
-private fun PerGameDriversStorageBody(
-    game: WuaGameEntry,
-    profile: PerGameProfile,
-    globalDriverLabel: String,
-    installedDrivers: List<InstalledGpuDriver>,
-    buildLocationPath: String,
-    savesLocationPath: String,
-    onSelectDriverOverride: (String?) -> Unit,
-    onOpenDownloader: () -> Unit,
-    onInstallZip: () -> Unit,
-    onChangeBuildLocation: () -> Unit,
-    onClearGameShaderCache: () -> Unit,
-    onRebuildGame: () -> Unit,
-    onShareLogs: () -> Unit
-) {
-    val palette = LocalUNativeColors.current
-    val effectiveOverride = if (profile.enabled) profile.driverOverride else null
-
-    // Per-Game GPU Driver Card
-    ConsoleGlassCard(cornerRadius = 20.dp, elevated = true, contentPadding = PaddingValues(18.dp)) {
-        Text("Per-Game GPU Driver (Mesa Turnip)", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-        Spacer(Modifier.height(3.dp))
-        Text(
-            text = "Assign a specific Adreno Turnip driver or System Vulkan just for this title.",
-            fontSize = 12.sp,
-            color = palette.textSecondary
-        )
-        Spacer(Modifier.height(12.dp))
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ConsolePrimaryButton(
-                text = "Download Drivers",
-                onClick = onOpenDownloader,
-                leadingIcon = { Icon(Icons.Rounded.CloudDownload, null, Modifier.size(16.dp)) }
-            )
-            ConsoleSecondaryButton(
-                text = "Install .zip",
-                onClick = onInstallZip,
-                leadingIcon = { Icon(Icons.Rounded.Add, null, Modifier.size(15.dp)) }
-            )
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            GameDriverChoiceRow(
-                title = "Follow Global Driver",
-                subtitle = "Currently: $globalDriverLabel",
-                selected = effectiveOverride == null,
-                onClick = { onSelectDriverOverride(null) }
-            )
-            GameDriverChoiceRow(
-                title = "System Vulkan Driver (Default)",
-                subtitle = "Built-in device GPU driver — reliable fallback",
-                selected = effectiveOverride == "",
-                onClick = { onSelectDriverOverride("") }
-            )
-            installedDrivers.forEach { drv ->
-                GameDriverChoiceRow(
-                    title = drv.label,
-                    subtitle = listOf(drv.vendor, drv.libraryName, drv.description)
-                        .filter { it.isNotBlank() }
-                        .joinToString(" • "),
-                    selected = effectiveOverride == drv.folderName,
-                    onClick = { onSelectDriverOverride(drv.folderName) }
-                )
-            }
-        }
-    }
-
-    // Per-Game Storage & Maintenance Card
-    val folderName = remember(game.titleName, game.titleId) {
-        StorageManager.sanitizeGameFolderName(game.titleName, game.titleId)
-    }
-    ConsoleGlassCard(cornerRadius = 16.dp, contentPadding = PaddingValues(18.dp)) {
-        Text("Storage & Maintenance", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-        Spacer(Modifier.height(4.dp))
-        Text(
-            text = "Build folder: $buildLocationPath/$folderName",
-            fontSize = 11.5.sp,
-            color = palette.textSecondary,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis
-        )
-        if (savesLocationPath.isNotBlank()) {
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = "Saves folder: $savesLocationPath/$folderName",
-                fontSize = 11.5.sp,
-                color = palette.textSecondary,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        Spacer(Modifier.height(12.dp))
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            ConsoleSecondaryButton(
-                text = "Clear Game Shaders",
-                onClick = onClearGameShaderCache,
-                leadingIcon = { Icon(Icons.Rounded.DeleteSweep, null, Modifier.size(16.dp)) }
-            )
-            ConsoleSecondaryButton(
-                text = "Rebuild Native",
-                onClick = onRebuildGame,
-                leadingIcon = { Icon(Icons.Rounded.Build, null, Modifier.size(15.dp)) }
-            )
-            ConsoleSecondaryButton(
-                text = "Change Storage",
-                onClick = onChangeBuildLocation,
-                leadingIcon = { Icon(Icons.Rounded.SdStorage, null, Modifier.size(15.dp)) }
-            )
-            ConsoleSecondaryButton(
-                text = "Share Log",
-                onClick = onShareLogs,
-                leadingIcon = { Icon(Icons.Rounded.Share, null, Modifier.size(15.dp)) }
-            )
-        }
     }
 }
 
@@ -1198,202 +1554,22 @@ private fun GameSpecBox(
     val palette = LocalUNativeColors.current
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(11.dp))
             .background(palette.glassCardSubtle)
-            .border(1.dp, palette.glassBorder, RoundedCornerShape(12.dp))
-            .padding(horizontal = 12.dp, vertical = 9.dp),
+            .border(1.dp, palette.glassBorder, RoundedCornerShape(11.dp))
+            .padding(horizontal = 11.dp, vertical = 8.dp),
         horizontalAlignment = if (centered) Alignment.CenterHorizontally else Alignment.Start
     ) {
-        Text(label, fontSize = 10.5.sp, color = palette.textSecondary, maxLines = 1)
+        Text(label, fontSize = 10.sp, color = palette.textSecondary, maxLines = 1)
         Spacer(Modifier.height(2.dp))
         Text(
             text = value,
-            fontSize = 13.sp,
+            fontSize = 12.5.sp,
             fontWeight = FontWeight.SemiBold,
             color = palette.textPrimary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             textAlign = if (centered) TextAlign.Center else TextAlign.Start
         )
-    }
-}
-
-@Composable
-private fun GameOptionChipGroup(
-    title: String,
-    subtitle: String,
-    options: List<String>,
-    selectedIndex: Int,
-    onSelect: (Int) -> Unit
-) {
-    val palette = LocalUNativeColors.current
-    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-        Column {
-            Text(title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-            if (subtitle.isNotBlank()) {
-                Text(subtitle, fontSize = 11.sp, color = palette.textSecondary)
-            }
-        }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(7.dp)
-        ) {
-            options.forEachIndexed { idx, label ->
-                ConsoleSecondaryButton(
-                    text = label,
-                    selected = idx == selectedIndex,
-                    onClick = { onSelect(idx) }
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun TriStateOverrideRow(
-    title: String,
-    globalLabel: String,
-    value: Boolean?,
-    onSelect: (Boolean?) -> Unit
-) {
-    val palette = LocalUNativeColors.current
-    val shape = RoundedCornerShape(14.dp)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(palette.glassCardSubtle)
-            .border(1.dp, palette.glassBorder, shape)
-            .padding(horizontal = 13.dp, vertical = 9.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-            Text(title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-            Text("Global: $globalLabel", fontSize = 11.sp, color = palette.textSecondary)
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            ConsoleSecondaryButton(
-                text = "Global",
-                selected = value == null,
-                onClick = { onSelect(null) }
-            )
-            ConsoleSecondaryButton(
-                text = "On",
-                selected = value == true,
-                onClick = { onSelect(true) }
-            )
-            ConsoleSecondaryButton(
-                text = "Off",
-                selected = value == false,
-                onClick = { onSelect(false) }
-            )
-        }
-    }
-}
-
-@Composable
-private fun GameSwitchRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
-) {
-    val palette = LocalUNativeColors.current
-    val shape = RoundedCornerShape(14.dp)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .consoleFocusable(
-                cornerRadius = 14.dp,
-                scaleOnFocus = 1.015f,
-                onClick = { onCheckedChange(!checked) }
-            )
-            .background(palette.glassCardSubtle, shape)
-            .border(1.dp, palette.glassBorder, shape)
-            .padding(horizontal = 13.dp, vertical = 9.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-            Text(title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-            Text(subtitle, fontSize = 11.sp, color = palette.textSecondary)
-        }
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.White,
-                checkedTrackColor = palette.accentPrimary
-            )
-        )
-    }
-}
-
-@Composable
-private fun GameDriverChoiceRow(
-    title: String,
-    subtitle: String,
-    selected: Boolean,
-    onClick: () -> Unit
-) {
-    val palette = LocalUNativeColors.current
-    val shape = RoundedCornerShape(14.dp)
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .consoleFocusable(
-                cornerRadius = 14.dp,
-                scaleOnFocus = 1.018f,
-                isSelected = selected,
-                onClick = onClick
-            )
-            .background(
-                if (selected) palette.accentPrimary.copy(alpha = if (palette.isDark) 0.18f else 0.11f)
-                else palette.glassCardSubtle,
-                shape
-            )
-            .border(
-                width = if (selected) 1.4.dp else 1.dp,
-                color = if (selected) palette.accentPrimary.copy(alpha = 0.7f) else palette.glassBorder,
-                shape = shape
-            )
-            .padding(horizontal = 13.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            modifier = Modifier
-                .size(20.dp)
-                .clip(CircleShape)
-                .border(2.dp, if (selected) palette.accentPrimary else palette.textMuted, CircleShape),
-            contentAlignment = Alignment.Center
-        ) {
-            if (selected) {
-                Icon(Icons.Rounded.CheckCircle, null, tint = palette.accentPrimary, modifier = Modifier.size(18.dp))
-            }
-        }
-        Spacer(Modifier.width(11.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = palette.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            if (subtitle.isNotBlank()) {
-                Text(
-                    text = subtitle,
-                    fontSize = 11.sp,
-                    color = palette.textSecondary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
     }
 }

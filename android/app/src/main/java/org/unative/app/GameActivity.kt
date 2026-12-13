@@ -247,7 +247,12 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                                     override fun surfaceChanged(holder: SurfaceHolder, format: Int, w: Int, h: Int) {}
 
                                     override fun surfaceDestroyed(holder: SurfaceHolder) {
-                                        UNativeBridge.nativeStopGame()
+                                        UNativeBridge.nativeRequestStop()
+                                        Thread {
+                                            try {
+                                                UNativeBridge.nativeStopGame()
+                                            } catch (_: Throwable) {}
+                                        }.apply { isDaemon = true }.start()
                                     }
                                 })
                             }
@@ -501,17 +506,20 @@ class GameActivity : ComponentActivity(), SensorEventListener {
     private fun exitToLibrary() {
         if (exitingToLibrary) return
         exitingToLibrary = true
+        drawerOpenState.value = false
         flushPlaytime()
+        // Signal the native CPU/Vulkan loop to halt immediately without blocking the UI thread
+        try {
+            UNativeBridge.nativeRequestStop()
+        } catch (_: Throwable) {}
         Thread {
             try {
                 UNativeBridge.nativeStopGame()
             } catch (_: Throwable) {}
-            runOnUiThread {
-                if (!isFinishing && !isDestroyed) {
-                    finish()
-                }
-            }
-        }.start()
+        }.apply { isDaemon = true }.start()
+        if (!isFinishing && !isDestroyed) {
+            finish()
+        }
     }
 
     override fun onDestroy() {
@@ -522,8 +530,13 @@ class GameActivity : ComponentActivity(), SensorEventListener {
         dismissSecondaryDisplay()
         sensorManager?.unregisterListener(this)
         try {
-            UNativeBridge.nativeStopGame()
+            UNativeBridge.nativeRequestStop()
         } catch (_: Throwable) {}
+        Thread {
+            try {
+                UNativeBridge.nativeStopGame()
+            } catch (_: Throwable) {}
+        }.apply { isDaemon = true }.start()
     }
 
     private fun emitDrawerCommand(cmd: InGameMenuCommand) {

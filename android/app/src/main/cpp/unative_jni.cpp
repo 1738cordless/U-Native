@@ -19,6 +19,8 @@ constexpr const char* LOG_TAG = "UNative";
 
 std::mutex g_session_mutex;
 std::shared_ptr<unative::UNativeSession> g_session;
+std::mutex g_stop_mutex;
+std::weak_ptr<unative::UNativeSession> g_active_session_weak;
 std::thread g_game_thread;
 ANativeWindow* g_window = nullptr;
 std::atomic<bool> g_runtime_running{false};
@@ -196,6 +198,10 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeBuildGame(JNIEnv* env, job
 
     g_session.reset();
     g_session = std::make_shared<unative::UNativeSession>();
+    {
+        std::lock_guard<std::mutex> sl(g_stop_mutex);
+        g_active_session_weak = g_session;
+    }
     auto res = g_session->load_and_compile_wua(path);
     if (!res) {
         const std::string err = "{\"ok\":false,\"error\":\"" + escape_json(res.error_message) + "\"}";
@@ -215,6 +221,10 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeBuildGameFd(JNIEnv* env, j
 
     g_session.reset();
     g_session = std::make_shared<unative::UNativeSession>();
+    {
+        std::lock_guard<std::mutex> sl(g_stop_mutex);
+        g_active_session_weak = g_session;
+    }
     auto res = g_session->load_and_compile_wua_fd(static_cast<int>(fd), name);
     if (!res) {
         const std::string err = "{\"ok\":false,\"error\":\"" + escape_json(res.error_message) + "\"}";
@@ -242,6 +252,10 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeBuildWuaToDirFd(
 
     g_session.reset();
     g_session = std::make_shared<unative::UNativeSession>();
+    {
+        std::lock_guard<std::mutex> sl(g_stop_mutex);
+        g_active_session_weak = g_session;
+    }
     auto res = g_session->build_wua_to_directory_fd(
         static_cast<int>(fd), name, out_dir,
         [](const unative::BuildProgressInfo& info) {
@@ -266,6 +280,10 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeLoadBuiltDir(JNIEnv* env, 
 
     g_session.reset();
     g_session = std::make_shared<unative::UNativeSession>();
+    {
+        std::lock_guard<std::mutex> sl(g_stop_mutex);
+        g_active_session_weak = g_session;
+    }
     auto res = g_session->load_and_compile_directory(dir);
     if (!res) {
         const std::string err = "{\"ok\":false,\"error\":\"" + escape_json(res.error_message) + "\"}";
@@ -392,7 +410,28 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeStartWithSurface(
 }
 
 JNIEXPORT void JNICALL
+Java_org_unative_app_nativebridge_UNativeBridge_nativeRequestStop(JNIEnv*, jobject) {
+    std::shared_ptr<unative::UNativeSession> s;
+    {
+        std::lock_guard<std::mutex> sl(g_stop_mutex);
+        s = g_active_session_weak.lock();
+    }
+    if (s) {
+        s->request_stop();
+    }
+}
+
+JNIEXPORT void JNICALL
 Java_org_unative_app_nativebridge_UNativeBridge_nativeStopGame(JNIEnv*, jobject) {
+    // Signal stop BEFORE waiting for g_session_mutex so any active session exits immediately
+    {
+        std::shared_ptr<unative::UNativeSession> s;
+        {
+            std::lock_guard<std::mutex> sl(g_stop_mutex);
+            s = g_active_session_weak.lock();
+        }
+        if (s) s->request_stop();
+    }
     std::lock_guard<std::mutex> lock(g_session_mutex);
     stop_game_thread_locked();
 }

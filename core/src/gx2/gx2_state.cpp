@@ -125,6 +125,8 @@ void Gx2State::init(uint32_t cmd_buffer_addr, uint32_t cmd_buffer_size) {
     decoded_texture_bytes_ = 0;
     active_tex0_va_ = 0;
     active_tex0_hash_ = 0;
+    active_tex0_is_rt_ = false;
+    render_target_vas_.clear();
     shader_cache_.clear();
     fetch_shaders_.clear();
     active_fetch_shader_va_ = 0;
@@ -224,6 +226,11 @@ void Gx2State::set_clear_color(float r, float g, float b, float a) {
         display_lists_[recording_dl_va_].push_back(DisplayListOp{DisplayListOp::Kind::ClearColor, 0, 0, 0, 0, 0, 0, r, g, b, a, {}});
         return;
     }
+    // Ignore clears targeting tiny offscreen bloom/post-process FBOs (e.g. 320x180, 160x90) or GamePad DRC (854x480)
+    if ((color_buffer_.width > 0 && color_buffer_.width < 640u && color_buffer_.height < 400u) ||
+        (color_buffer_.width == 854u && color_buffer_.height == 480u)) {
+        return;
+    }
     clear_color_ = {r, g, b, a};
     stats_.clear_calls++;
 }
@@ -250,6 +257,9 @@ void Gx2State::set_color_buffer(const Gx2RenderTargetInfo& rt) {
         return;
     }
     color_buffer_ = rt;
+    if (rt.image_va != 0) {
+        render_target_vas_.insert(rt.image_va);
+    }
 }
 
 void Gx2State::set_depth_buffer(const Gx2RenderTargetInfo& rt) {
@@ -331,6 +341,7 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
     if (!tex_va) {
         active_tex0_va_ = 0;
         active_tex0_hash_ = 0;
+        active_tex0_is_rt_ = false;
         return;
     }
     const uint32_t w = mem.read32(tex_va + 0x04);
@@ -341,22 +352,28 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
     const uint32_t img_va = mem.read32(tex_va + 0x24);
     const uint32_t tile_mode = mem.read32(tex_va + 0x30);
     const uint32_t swizzle = mem.read32(tex_va + 0x34);
-    const uint32_t pitch = std::max(w, mem.read32(tex_va + 0x3C));
+    const uint32_t raw_pitch = mem.read32(tex_va + 0x3C);
+    const uint32_t pitch = std::max(w, raw_pitch);
     const uint32_t comp_map = mem.read32(tex_va + 0x84);
     (void)use;
-    (void)comp_map;
 
     if (!img_va || w == 0 || h == 0 || w > 4096 || h > 4096) {
         active_tex0_va_ = 0;
         active_tex0_hash_ = 0;
+        active_tex0_is_rt_ = false;
         return;
     }
-    // Skip binding our own TV colorbuffer as a texture (used for TV->DRC GamePad mirror blit)
-    if (img_va == color_buffer_.image_va || (img_va >= 0xF4000000u && img_va < 0xF6000000u && w == 1280 && h == 720)) {
+    // Skip binding any previously rendered offscreen FBO / TV colorbuffer as a texture
+    // (e.g. BADLAND's offscreen 1280x720 FBO blit or bloom passes, or TV->DRC mirror blit)
+    if (img_va == color_buffer_.image_va ||
+        render_target_vas_.contains(img_va) ||
+        (img_va >= 0xF4000000u && img_va < 0xF6000000u && w == 1280 && h == 720)) {
         active_tex0_va_ = 0;
         active_tex0_hash_ = 0;
+        active_tex0_is_rt_ = true;
         return;
     }
+    active_tex0_is_rt_ = false;
 
     const uint32_t fmt_base = fmt & 0x3Fu;
     const bool is_bc1 = (fmt_base == 0x31u);
@@ -432,9 +449,11 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
         return; // Cache hit!
     }
 
-    // Evict cache if over 128 MiB budget
-    constexpr size_t MAX_TEX_CACHE_BYTES = 128u * 1024u * 1024u;
-    if (decoded_texture_bytes_ + static_cast<size_t>(w) * h * 4 > MAX_TEX_CACHE_BYTES) {
+    // Evict cache if over 192 MiB budget
+    constexpr size_t MAX_TEX_CACHE_BYTES = 192u * 1024u * 1024u;
+    const uint32_t out_w = (w > 2048u) ? (w >> 1) : w;
+    const uint32_t out_h = (h > 2048u) ? (h >> 1) : h;
+    if (decoded_texture_bytes_ + static_cast<size_t>(out_w) * out_h * 4u > MAX_TEX_CACHE_BYTES) {
         decoded_textures_.clear();
         decoded_texture_bytes_ = 0;
     }
@@ -603,6 +622,33 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
         }
     }
 
+    // Downsample >2048px textures (e.g. BADLAND 4096x4096 BC2 atlases = 64 MiB RGBA8) by 2x -> 16 MiB
+    // so they always fit comfortably inside Android Vulkan staging memory & handheld RAM!
+    if (dt.width > 2048u || dt.height > 2048u) {
+        const uint32_t nw = std::max(1u, dt.width >> 1);
+        const uint32_t nh = std::max(1u, dt.height >> 1);
+        std::vector<uint8_t> small(static_cast<size_t>(nw) * nh * 4u);
+        for (uint32_t y = 0; y < nh; ++y) {
+            const uint32_t sy0 = y * 2u;
+            const uint32_t sy1 = std::min(dt.height - 1u, sy0 + 1u);
+            for (uint32_t x = 0; x < nw; ++x) {
+                const uint32_t sx0 = x * 2u;
+                const uint32_t sx1 = std::min(dt.width - 1u, sx0 + 1u);
+                const uint8_t* p00 = dt.rgba.data() + (static_cast<size_t>(sy0) * dt.width + sx0) * 4u;
+                const uint8_t* p10 = dt.rgba.data() + (static_cast<size_t>(sy0) * dt.width + sx1) * 4u;
+                const uint8_t* p01 = dt.rgba.data() + (static_cast<size_t>(sy1) * dt.width + sx0) * 4u;
+                const uint8_t* p11 = dt.rgba.data() + (static_cast<size_t>(sy1) * dt.width + sx1) * 4u;
+                uint8_t* dst = small.data() + (static_cast<size_t>(y) * nw + x) * 4u;
+                for (int c = 0; c < 4; ++c) {
+                    dst[c] = static_cast<uint8_t>((p00[c] + p10[c] + p01[c] + p11[c] + 2u) >> 2);
+                }
+            }
+        }
+        dt.width = nw;
+        dt.height = nh;
+        dt.rgba = std::move(small);
+    }
+
     if (auto old = decoded_textures_.find(img_va); old != decoded_textures_.end()) {
         decoded_texture_bytes_ -= old->second.rgba.size();
     }
@@ -660,9 +706,13 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
     draw_ex(mode, count, first_vertex, indexed);
     if (count < 3 || frame_vertices_.size() >= MAX_FRAME_VERTICES) return;
 
-    // Skip Wii U GamePad (DRC 854x480) mirror-pass draws when rendering the primary TV swapchain
+    // Skip Wii U GamePad (DRC 854x480) mirror-pass draws AND tiny offscreen bloom/post-process FBOs (e.g. 320x180, 160x90)
+    // AND skip post-process FBO-to-screen overwrite quads when active_tex0_is_rt_ is set (preserves the crisp scene underneath!).
     if ((std::abs(viewport_.width - 854.0f) < 1.0f && std::abs(viewport_.height - 480.0f) < 1.0f) ||
-        (color_buffer_.width == 854 && color_buffer_.height == 480)) {
+        (color_buffer_.width == 854 && color_buffer_.height == 480) ||
+        (color_buffer_.width > 0 && color_buffer_.width < 640u && color_buffer_.height < 400u) ||
+        (viewport_.width > 0.0f && viewport_.width < 640.0f && viewport_.height < 400.0f) ||
+        active_tex0_is_rt_) {
         return;
     }
 
@@ -791,6 +841,45 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
     const float fallback_b = use_tex ? 1.0f : (0.60f + 0.38f * static_cast<float>((draw_id * 131u) & 255u) / 255.0f);
 
     const uint32_t max_in = std::min<uint32_t>(count, 4096u);
+    // Detect centered orthographic 2D/UI coordinates (e.g. Unity [-427,427]x[-240,240] or [-640,640]x[-360,360])
+    bool use_centered_ortho = false;
+    if (!use_mvp && !is_lyt_unit_quad && max_in >= 3u) {
+        float min_x = 1e30f, max_x = -1e30f, min_y = 1e30f, max_y = -1e30f;
+        const uint32_t probe_n = std::min<uint32_t>(max_in, 64u);
+        for (uint32_t i = 0; i < probe_n; ++i) {
+            uint32_t v_idx = first_vertex + i;
+            if (indexed && indices_va != 0) {
+                if (index_type == 0) {
+                    const uint8_t* p = mem.translate(indices_va + i * 2, 2);
+                    v_idx = first_vertex + (p ? static_cast<uint32_t>(p[0] | (p[1] << 8)) : 0u);
+                } else if (index_type == 1) {
+                    const uint8_t* p = mem.translate(indices_va + i * 4, 4);
+                    v_idx = first_vertex + (p ? (static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+                                                 (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24)) : 0u);
+                } else if (index_type == 9) {
+                    v_idx = first_vertex + mem.read32(indices_va + i * 4);
+                } else {
+                    v_idx = first_vertex + mem.read16(indices_va + i * 2);
+                }
+            }
+            const uint32_t p_va = pos_buf.addr + v_idx * pos_buf.stride + pos_stream.offset;
+            const float px = read_guest_float_swapped(mem, p_va + 0, pos_stream.endian_swap);
+            const float py = read_guest_float_swapped(mem, p_va + 4, pos_stream.endian_swap);
+            if (is_finite_f(px) && is_finite_f(py)) {
+                min_x = std::min(min_x, px); max_x = std::max(max_x, px);
+                min_y = std::min(min_y, py); max_y = std::max(max_y, py);
+            }
+        }
+        if (min_x < -10.0f && max_x > 10.0f && std::abs(min_x + max_x) < 16.0f &&
+            min_y < -10.0f && max_y > 10.0f && std::abs(min_y + max_y) < 16.0f) {
+            centered_ortho_hw_ = std::max(std::abs(min_x), std::abs(max_x));
+            centered_ortho_hh_ = std::max(std::abs(min_y), std::abs(max_y));
+            use_centered_ortho = true;
+        } else if (centered_ortho_hw_ > 10.0f && (min_x < -10.0f || min_y < -10.0f) &&
+                   max_x <= centered_ortho_hw_ + 4.0f && max_y <= centered_ortho_hh_ + 4.0f) {
+            use_centered_ortho = true;
+        }
+    }
     if (trace_draws_ && stats_.draw_calls <= 16) {
         char buf[320];
         std::snprintf(buf, sizeof(buf),
@@ -853,6 +942,11 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
             const float py = lyt_oy - y * lyt_h;
             ox = px / (vp_w * 0.5f);
             oy = py / (vp_h * 0.5f);
+            oz = 0.0f;
+            ow = 1.0f;
+        } else if (!use_mvp && use_centered_ortho && centered_ortho_hw_ > 1.0f && centered_ortho_hh_ > 1.0f) {
+            ox = x / centered_ortho_hw_;
+            oy = y / centered_ortho_hh_;
             oz = 0.0f;
             ow = 1.0f;
         } else if (!use_mvp && (std::abs(ox) > 2.5f || std::abs(oy) > 2.5f)) {

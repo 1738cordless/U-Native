@@ -1180,7 +1180,7 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
         }
         // Handle thread exit / halt: if a worker thread exits cleanly (not fatal), switch back to another runnable thread!
         if (ctx.halted || ctx.pc == RETURN_SENTINEL_LR) {
-            if (!os.has_fatal_error() && os.has_other_runnable_threads() && os.schedule_next_thread(ctx, true)) {
+            if (!os.has_fatal_error() && os.has_other_runnable_threads() && os.schedule_next_thread(ctx, true, &mem)) {
                 slice_steps = 0;
                 continue;
             }
@@ -1194,7 +1194,7 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
             ? 65536u
             : ((os.diagnostics().gx2_swaps > 0) ? 262144u : 16384u);
         if ((slice_steps >= quantum || os.consume_yield_request()) && os.has_other_runnable_threads()) {
-            os.schedule_next_thread(ctx, false);
+            os.schedule_next_thread(ctx, false, &mem);
             slice_steps = 0;
         }
 

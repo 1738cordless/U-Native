@@ -1,26 +1,21 @@
-# U Native v0.13 Alpha
+# U Native v0.14 Alpha
 
-Massive **graphics rendering, game compatibility, and floating-sheet UI** upgrade for **U Native** (Android ARM64).
+Major **landscape rendering, Direct `.wua` launch, game exit stability, and Affordable Space Adventures** breakthrough for **U Native** (Android ARM64).
 
-## Graphics & Rendering Breakthrough (Distorted Visuals Fixed!)
-* **Fixed Scrambled / Bugged-Out Textures (AMD Latte 2D Detiling):** Fixed `GX2Surface` reading `surface.use` (`+0x1C`) instead of `surface.tileMode` (`+0x30`) and `surface.swizzle` (`+0x34`), wired `GX2SetSurfaceSwizzle`, and implemented a full clean-room **AMD R600/Latte 1D & 2D micro/macro texture detiler** across `8 / 16 / 32 / 64 / 128 bpp` (RGBA8, R5G6B5, RGBA4, BC1, BC2, BC3, BC4, BC5) with `compMap` channel swizzling.
-* **Crisp, Full-Color Game Output Verified Across Titles:**
-  * **BADLAND:** Fixed scrambled splash/atlas textures — renders razor-sharp Frogmind/BADLAND graphics.
-  * **Mario Kart 8:** Added Nintendo `nw::lyt` layout unit-quad & UV-matrix handling, `GX2SetVertexUniformBlock`, and removed untextured mask overlay boxes — renders crisp Mario Kart 8 graphics.
-  * **Super Mario 3D World:** Fixed background worker-thread starvation (256K worker quantum during VSync swaps) so `SceneInitThread` finishes loading in seconds instead of stalling on blank frames, plus little-endian `R5G6B5` + `compMap` full-color decoding — renders crisp Super Mario 3D World 1280×720 artwork.
-* **Vulkan Texture Pool Upgrade:** Raised `VulkanBackend` descriptor pool from 128 → 1,024 (`FREE_DESCRIPTOR_SET_BIT`) and GPU texture cache from 110 → 900 textures without descriptor leaks.
+## Graphics & Display Fixes
+* **Fixed Vertical / Sideways Screen on Handheld OLED Panels (Retroid Pocket 5 / Duo):** Switched Vulkan swapchain `preTransform` from `caps.currentTransform` (`ROTATE_90_BIT_KHR` on portrait-native panels) to `VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR` with landscape extent matching so games lock horizontally in 16:9 instead of rendering sideways/stretched.
+* **BADLAND Post-Loading Gameplay Fixed:** Downsamples oversized `4096×4096` BC2 atlases to `2048×2048` (`16 MiB` vs `64 MiB`), raises the Vulkan staging ring to `64 MiB` and CPU texture cache to `192 MiB`, skips tiny offscreen bloom passes (`< 640×400`), and skips fullscreen offscreen FBO-blit overwrite quads (`GX2SetColorBuffer` render-target tracking) so BADLAND transitions cleanly past loading into crisp full-color gameplay instead of shapes/artifacts.
+* **Centered Orthographic 2D/UI Support:** Automatically detects centered orthographic cameras (such as Unity `[-427, +427] × [-240, +240]`) so Unity Wii U titles render centered full-screen.
 
-## Affordable Space Adventures & Core Engine Stability
-* **Mono AOT PowerPC Fix:** Added all 14 `OE=1` PowerPC XO-form arithmetic opcodes (`divwuo.`, `divwo`, `addo`, `subfo`, `mullwo`, etc.) used by Unity/Mono `.rpl` modules, fixing `exit(1)` during startup.
-* **Zero-RAM Large Asset Streaming & Case-Insensitive Standalone Builds:** Added `WuaArchive` case-insensitive directory indexing (fixing missing `meta/meta.xml` Title ID & Unity resource lookups on Android Linux storage) and direct slice streaming for large assets (> 16 MiB, e.g. 673 MB `resources.assets`) using 0 MB RAM.
-* **Unity GPU Upload & Fiber Fixes:** Implemented real `dmae::DMAECopyMem`, `gx2::GX2GetSurfaceFormatBits`, `gx2::GX2CopySurface`, and reused terminated `FSAsyncCb` fiber slots to prevent MEM2 stack leaks during asset loading.
-* **Audio Callbacks Wired:** Wired `AXRegisterAppFrameCallback`, `AXRegisterFrameCallback`, and `AXGetDeviceFinalMixCallback` alongside TV final-mix pumping.
+## Affordable Space Adventures Fixed (Boots & Renders!)
+* **Fixed Real Wii U `OSThread` Layout & Mono Boehm GC:** Fixed `OSThread::stackStart` (`+0x394`), `OSThread::stackEnd` (`+0x398`), `OSThread::specific[0..15]` (`+0x57C`), `OSThread::state` (`+0x324`), live `OSThread::context.gpr[0..31]` syncing on thread switches, and Cafe OS stop-the-world priority-31 thread parking. Previously Boehm GC could not identify `MainThread`'s stack/TLS and prematurely collected live strings during `String.Substring`, triggering `XmlException` -> `exit(1)` during `>> Load first level`.
+* **Result:** Affordable Space Adventures now boots all the way through Unity 4.3, Mono AOT (all 10 `.rpl` modules), and the 673 MB streamed `resources.assets` into live GX2 frames and audio.
+* **Added `coreinit::OSConsoleWrite` & Exit Stack Backtraces** for cleaner diagnostics.
 
-## UI & Background Building Overhaul
-* **Bulletproof Floating Console Sheets:** Converted Game Menu, Builds Workbench, System Settings, Filter & Sort, Storage Picker, and GPU Driver Downloader into in-window spring-animated `FloatingConsoleSheet`s so `B` / `Back` always pops cleanly back to Home with zero stuck menus.
-* **Exact `A` vs `Y` Controls:** `A` opens Game Menu on unbuilt games and launches immediately on built games; `Y` opens Game Menu on built games.
-* **Screen-Off Background Building:** Added Android `dataSync` Foreground Service (`AotBuildService`) with `PARTIAL_WAKE_LOCK`, live progress notification, and pure-black OLED Sleep Curtain so large game builds finish reliably with the screen off.
-* **Non-Shifting Floating Toast:** Top-center auto-fading toast replaces the old layout-shifting status bar.
+## Direct `.wua` Play, Instant Exit & Library Stability
+* **Direct `.wua` Launch (`Play Direct`):** Unbuilt `.wua` games now show **`Play Direct`** right alongside **`Build`** in the Game Menu (and all "Native AOT" wording has been simplified to **`Build`**). Launch any `.wua` directly via zero-copy streaming in under a second without unpacking multi-gigabyte builds every time, or use **`Build`** to create an offline standalone folder.
+* **Fixed Exit-to-Library Hang:** Added lock-free `nativeRequestStop()` so pressing **Exit to Library** immediately signals the native runtime to halt, closes `GameActivity` cleanly on the UI thread, and performs Vulkan/thread teardown asynchronously off the UI thread (including `surfaceDestroyed` and `onDestroy`) with a snappy 100ms Vulkan wait timeout.
+* **Fixed `.wua` Library Temporarily Disappearing After Force-Close:** Library scanning now publishes discovered standalone builds and `.wua` titles incrementally as each file is inspected instead of waiting for the entire microSD scan to complete.
 
 ## Download
-Install **`U Native 0.13.apk`** from the Assets section below.
+Install **`U Native 0.14.apk`** from the Assets section below.

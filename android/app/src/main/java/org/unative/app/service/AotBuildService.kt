@@ -45,8 +45,7 @@ data class AotBuildRequest(
     val savesVolumeId: String,
     val customBuildsTreeUri: String,
     val customSavesTreeUri: String,
-    val sameBuildsAndSaves: Boolean,
-    val keepAwakeScreenOff: Boolean
+    val sameBuildsAndSaves: Boolean
 )
 
 data class AotBuildProgressSnapshot(
@@ -177,10 +176,7 @@ class AotBuildService : Service() {
         tickerJob?.cancel()
 
         val startMs = SystemClock.elapsedRealtime()
-        var lockAcquired = false
-        if (req.keepAwakeScreenOff) {
-            lockAcquired = acquirePartialWakeLock()
-        }
+        val lockAcquired = acquirePartialWakeLock()
 
         AotBuildCoordinator.update {
             it.copy(

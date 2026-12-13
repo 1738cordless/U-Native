@@ -144,7 +144,7 @@ struct AndroidVulkanImpl {
     VkBuffer staging_buffer = VK_NULL_HANDLE;
     VkDeviceMemory staging_memory = VK_NULL_HANDLE;
     void* staging_mapped = nullptr;
-    static constexpr size_t STAGING_SIZE = 32u * 1024u * 1024u;
+    static constexpr size_t STAGING_SIZE = 64u * 1024u * 1024u;
     GpuTexture white_tex{};
     bool white_uploaded = false;
     std::unordered_map<uint32_t, GpuTexture> gpu_textures;
@@ -877,9 +877,26 @@ VoidResult VulkanBackend::initialize(void* native_window, const VulkanConfig& co
 
     VkSurfaceCapabilitiesKHR caps{};
     vk->get_surf_caps(vk->physical_device, vk->surface, &caps);
-    vk->extent = (caps.currentExtent.width != UINT32_MAX)
-                     ? caps.currentExtent
-                     : VkExtent2D{config.width, config.height};
+    // Always request IDENTITY preTransform so Android SurfaceFlinger handles display panel rotation
+    // (critical on portrait-native OLED handhelds like Retroid Pocket 5 where currentTransform is ROTATE_90!).
+    VkSurfaceTransformFlagBitsKHR pre_transform =
+        (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+            ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+            : caps.currentTransform;
+
+    if (caps.currentExtent.width != UINT32_MAX && caps.currentExtent.width > 0 && caps.currentExtent.height > 0) {
+        vk->extent = caps.currentExtent;
+    } else {
+        vk->extent = VkExtent2D{config.width, config.height};
+    }
+    // If SurfaceFlinger reported portrait currentExtent while we use IDENTITY in a landscape Activity, swap to landscape
+    if (pre_transform == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR &&
+        vk->extent.width < vk->extent.height &&
+        config.width >= config.height) {
+        std::swap(vk->extent.width, vk->extent.height);
+    }
+    vk->extent.width = std::clamp(vk->extent.width, caps.minImageExtent.width, caps.maxImageExtent.width);
+    vk->extent.height = std::clamp(vk->extent.height, caps.minImageExtent.height, caps.maxImageExtent.height);
 
     uint32_t desired_imgs = std::max(2u, caps.minImageCount);
     if (caps.maxImageCount > 0 && desired_imgs > caps.maxImageCount) {
@@ -900,7 +917,7 @@ VoidResult VulkanBackend::initialize(void* native_window, const VulkanConfig& co
     sc_ci.imageArrayLayers = 1;
     sc_ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     sc_ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    sc_ci.preTransform = caps.currentTransform;
+    sc_ci.preTransform = pre_transform;
     sc_ci.compositeAlpha = comp_alpha;
     sc_ci.presentMode = config.vsync ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
     sc_ci.clipped = VK_TRUE;
@@ -1076,7 +1093,7 @@ void VulkanBackend::present_frame(const Gx2State& gx2) {
                           bool upload_textures) {
         // Use finite timeouts (500ms) and NEVER reset the fence before acquire_next_image succeeds,
         // otherwise VK_SUBOPTIMAL_KHR / VK_ERROR_OUT_OF_DATE_KHR leaves in_flight unsignaled forever!
-        constexpr uint64_t WAIT_TIMEOUT_NS = 500'000'000ull;
+        constexpr uint64_t WAIT_TIMEOUT_NS = 100'000'000ull;
         if (vk->wait_fences(vk->device, 1, &vk->in_flight, VK_TRUE, WAIT_TIMEOUT_NS) != VK_SUCCESS) {
             return;
         }

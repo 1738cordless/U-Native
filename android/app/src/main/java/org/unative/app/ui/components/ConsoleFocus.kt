@@ -5,9 +5,11 @@ import android.graphics.BitmapShader
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Paint
 import android.graphics.Shader
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -21,6 +23,7 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Text
@@ -43,6 +46,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -88,8 +92,7 @@ fun ProvideCursorBreath(content: @Composable () -> Unit) {
 /**
  * Switch OS-inspired crisp, fluid cyan cursor outline:
  * - ZERO bloom, ZERO fuzzy outer glow, ZERO blurry halo.
- * - Single razor-sharp 3.2dp stroke whose cyan-to-aqua color wave glides continuously around the perimeter.
- * - Optional crisp 1dp inner contrast rim so the cursor stays unmistakable over bright or dark artwork.
+ * - Single razor-sharp 3.2dp stroke whose cyan-to-aqua wave glides seamlessly around the perimeter.
  */
 fun ContentDrawScope.drawBreathingCyanOutline(
     cornerRadiusPx: Float,
@@ -107,7 +110,7 @@ fun ContentDrawScope.drawBreathingCyanOutline(
 
     val cDeep = if (strong) Color(0xFF009CE8) else primaryColor.copy(alpha = 0.80f)
     val cMid = if (strong) Color(0xFF00D4E8) else primaryColor
-    val cBright = if (strong) Color(0xFF5CF2FF) else Color(0xFF42E2F5)
+    val cBright = if (strong) Color(0xFF66F4FF) else Color(0xFF42E2F5)
 
     val fluidBrush = Brush.linearGradient(
         colors = listOf(cDeep, cMid, cBright, cMid, cDeep),
@@ -119,7 +122,6 @@ fun ContentDrawScope.drawBreathingCyanOutline(
     val inset = strokeWidth * 0.5f - 1.0.dp.toPx()
     val cr = CornerRadius((cornerRadiusPx - inset).coerceAtLeast(2f), (cornerRadiusPx - inset).coerceAtLeast(2f))
 
-    // Razor-sharp single fluid cyan border (zero bloom!)
     drawRoundRect(
         brush = fluidBrush,
         topLeft = Offset(inset, inset),
@@ -130,7 +132,7 @@ fun ContentDrawScope.drawBreathingCyanOutline(
 }
 
 /**
- * Explicit deterministic fluid Switch-style cursor modifier (used by Library grid, Top Bar, Setup, and Drawer).
+ * Explicit deterministic fluid Switch-style cursor modifier (used by Library grid, Top Bar, Setup, Game Menu, Drawer).
  */
 fun Modifier.explicitBreathingCursor(
     active: Boolean,
@@ -178,15 +180,15 @@ fun Modifier.explicitBreathingCursor(
 }
 
 /**
- * Standard Compose-focusable console modifier (used in Settings, Builds, Game Page, and Dialogs).
- * Draws the crisp zero-bloom fluid cyan outline cleanly on top of content.
+ * Standard Compose-focusable console modifier (used in Settings, Builds, and Dialogs).
  */
 fun Modifier.consoleFocusable(
-    cornerRadius: Dp = 12.dp,
+    cornerRadius: Dp = 13.dp,
     scaleOnFocus: Float = 1.018f,
     enabled: Boolean = true,
     isSelected: Boolean = false,
     breatheWhenSelected: Boolean = false,
+    externalFocused: Boolean = false,
     onFocused: (() -> Unit)? = null,
     onClick: (() -> Unit)? = null
 ): Modifier = composed {
@@ -194,10 +196,11 @@ fun Modifier.consoleFocusable(
     val breathState = LocalCursorBreath.current
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
-    val showFluidCursor = isFocused || (breatheWhenSelected && isSelected)
+    val effectiveFocused = isFocused || externalFocused
+    val showFluidCursor = effectiveFocused || (breatheWhenSelected && isSelected)
 
     val scale by animateFloatAsState(
-        targetValue = if (isFocused) scaleOnFocus else 1f,
+        targetValue = if (effectiveFocused) scaleOnFocus else 1f,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioNoBouncy,
             stiffness = Spring.StiffnessMedium
@@ -237,7 +240,7 @@ fun Modifier.consoleFocusable(
                     cornerRadiusPx = cornerRadius.toPx(),
                     primaryColor = palette.focusRingPrimary,
                     breath = breathState.value,
-                    strong = isFocused
+                    strong = effectiveFocused
                 )
             } else if (isSelected) {
                 val cr = CornerRadius(cornerRadius.toPx(), cornerRadius.toPx())
@@ -265,21 +268,19 @@ fun Modifier.consoleFocusable(
 }
 
 /**
- * Zero-lag authentic Wii / Wii U ceramic canvas backdrop:
- * - Pre-bakes a single tiny 24dp x 24dp micro-dot tile ONCE into a repeating GPU BitmapShader
- *   (1 single textured quad draw call instead of 2,500 drawCircle() calls per frame!).
- * - Layers 2 calm, ultra-smooth Wii U-inspired ceramic horizon arcs gently drifting at 60/120fps
- *   with near-zero CPU/GPU overhead.
+ * Studio-lit Wii / Wii U porcelain-ceramic canvas backdrop (locked 60/120fps, zero lag):
+ * 1. Crisp porcelain/obsidian studio gradient + soft daylight corner wash.
+ * 2. Pre-baked GPU BitmapShader micro-dot pattern (1 textured quad draw call).
+ * 3. Two serene, silky Wii / Wii U architectural horizon ribbons with crisp hairline crest highlights.
  */
 @Composable
 fun HorizonBackdrop(modifier: Modifier = Modifier) {
     val palette = LocalUNativeColors.current
     val density = LocalDensity.current
 
-    // Pre-bake static repeating soft circular dot tile ONCE per theme/density
     val dotShaderBrush = remember(palette.isDark, palette.backdropDotColor, density.density) {
-        val tilePx = with(density) { 22.dp.toPx() }.roundToInt().coerceAtLeast(16)
-        val dotRadiusPx = with(density) { 4.8.dp.toPx() }
+        val tilePx = with(density) { 20.dp.toPx() }.roundToInt().coerceAtLeast(16)
+        val dotRadiusPx = with(density) { 4.2.dp.toPx() }
         val bmp = Bitmap.createBitmap(tilePx, tilePx, Bitmap.Config.ARGB_8888)
         val canvas = AndroidCanvas(bmp)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -290,19 +291,21 @@ fun HorizonBackdrop(modifier: Modifier = Modifier) {
         ShaderBrush(BitmapShader(bmp, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT))
     }
 
-    val infinite = rememberInfiniteTransition(label = "wiiuHorizonWave")
+    val infinite = rememberInfiniteTransition(label = "wiiuHorizonStudio")
     val wavePhase = infinite.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 16_000, easing = LinearEasing),
+            animation = tween(durationMillis = 18_000, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
-        label = "horizonPhase"
+        label = "horizonStudioPhase"
     )
 
-    val wavePath1 = remember { Path() }
-    val wavePath2 = remember { Path() }
+    val waveFill1 = remember { Path() }
+    val waveCrest1 = remember { Path() }
+    val waveFill2 = remember { Path() }
+    val waveCrest2 = remember { Path() }
 
     Box(
         modifier = modifier
@@ -311,113 +314,156 @@ fun HorizonBackdrop(modifier: Modifier = Modifier) {
                 val baseBrush = Brush.verticalGradient(
                     colors = listOf(palette.backdropTop, palette.backdropBottom)
                 )
-                val bandColor1 = if (palette.isDark) {
-                    Color(0x14209CE0)
-                } else {
-                    Color(0x12009CE0)
-                }
-                val bandColor2 = if (palette.isDark) {
-                    Color(0x0E38C8F0)
-                } else {
-                    Color(0x0C6CC8F2)
-                }
+                val topLightWash = Brush.radialGradient(
+                    colors = if (palette.isDark) {
+                        listOf(Color(0x1E18AEE8), Color.Transparent)
+                    } else {
+                        listOf(Color(0x1C00A8EE), Color.Transparent)
+                    },
+                    center = Offset(size.width * 0.14f, size.height * 0.06f),
+                    radius = size.maxDimension * 0.55f
+                )
+                val bandBrush1 = Brush.verticalGradient(
+                    colors = if (palette.isDark) {
+                        listOf(Color(0x1820B4F0), Color(0x060E1826))
+                    } else {
+                        listOf(Color(0x16009EE4), Color(0x05D8ECF9))
+                    },
+                    startY = size.height * 0.68f,
+                    endY = size.height
+                )
+                val bandBrush2 = Brush.verticalGradient(
+                    colors = if (palette.isDark) {
+                        listOf(Color(0x1242D4FF), Color(0x040B121D))
+                    } else {
+                        listOf(Color(0x1450C8F5), Color(0x05EBF5FC))
+                    },
+                    startY = size.height * 0.76f,
+                    endY = size.height
+                )
+                val crestColor1 = if (palette.isDark) Color(0x2834C8FF) else Color(0x3000A8EB)
+                val crestColor2 = if (palette.isDark) Color(0x2068E2FF) else Color(0x38FFFFFF)
+                val crestStroke = Stroke(width = 1.25.dp.toPx())
 
                 onDrawBehind {
-                    // 1. Clean ceramic base gradient
                     drawRect(brush = baseBrush)
-                    // 2. Single-quad GPU repeating soft circular dot pattern (main reference)
                     drawRect(brush = dotShaderBrush)
+                    drawRect(brush = topLightWash)
 
-                    // 3. Calm, silky Wii / Wii U architectural horizon ribbon (only 2 smooth Bezier paths!)
                     val p = wavePhase.value * (2.0 * PI)
                     val w = size.width
                     val h = size.height
-                    val amp1 = h * 0.032f
-                    val amp2 = h * 0.024f
-                    val baseY1 = h * 0.78f
-                    val baseY2 = h * 0.85f
+                    val amp1 = h * 0.030f
+                    val amp2 = h * 0.022f
+                    val y1 = h * 0.76f
+                    val y2 = h * 0.84f
 
                     val s1a = sin(p).toFloat() * amp1
-                    val s1b = sin(p + 1.8).toFloat() * amp1
-                    wavePath1.reset()
-                    wavePath1.moveTo(0f, baseY1 + s1a)
-                    wavePath1.cubicTo(
-                        w * 0.33f, baseY1 - s1b * 1.15f,
-                        w * 0.66f, baseY1 + s1b * 1.15f,
-                        w, baseY1 + s1a
+                    val s1b = sin(p + 1.9).toFloat() * amp1
+                    waveCrest1.reset()
+                    waveCrest1.moveTo(0f, y1 + s1a)
+                    waveCrest1.cubicTo(
+                        w * 0.32f, y1 - s1b * 1.15f,
+                        w * 0.68f, y1 + s1b * 1.15f,
+                        w, y1 + s1a
                     )
-                    wavePath1.lineTo(w, h)
-                    wavePath1.lineTo(0f, h)
-                    wavePath1.close()
-                    drawPath(path = wavePath1, color = bandColor1)
+                    waveFill1.reset()
+                    waveFill1.addPath(waveCrest1)
+                    waveFill1.lineTo(w, h)
+                    waveFill1.lineTo(0f, h)
+                    waveFill1.close()
+                    drawPath(path = waveFill1, brush = bandBrush1)
+                    drawPath(path = waveCrest1, color = crestColor1, style = crestStroke)
 
-                    val s2a = sin(p + 2.4).toFloat() * amp2
-                    val s2b = sin(p + 4.2).toFloat() * amp2
-                    wavePath2.reset()
-                    wavePath2.moveTo(0f, baseY2 + s2a)
-                    wavePath2.cubicTo(
-                        w * 0.35f, baseY2 + s2b * 1.2f,
-                        w * 0.70f, baseY2 - s2b * 1.1f,
-                        w, baseY2 + s2a
+                    val s2a = sin(p + 2.5).toFloat() * amp2
+                    val s2b = sin(p + 4.3).toFloat() * amp2
+                    waveCrest2.reset()
+                    waveCrest2.moveTo(0f, y2 + s2a)
+                    waveCrest2.cubicTo(
+                        w * 0.36f, y2 + s2b * 1.2f,
+                        w * 0.70f, y2 - s2b * 1.1f,
+                        w, y2 + s2a
                     )
-                    wavePath2.lineTo(w, h)
-                    wavePath2.lineTo(0f, h)
-                    wavePath2.close()
-                    drawPath(path = wavePath2, color = bandColor2)
+                    waveFill2.reset()
+                    waveFill2.addPath(waveCrest2)
+                    waveFill2.lineTo(w, h)
+                    waveFill2.lineTo(0f, h)
+                    waveFill2.close()
+                    drawPath(path = waveFill2, brush = bandBrush2)
+                    drawPath(path = waveCrest2, color = crestColor2, style = crestStroke)
                 }
             }
     )
 }
 
 /**
- * Clean matte ceramic panel with crisp 1dp border — zero heavy Skia shadow tessellation lag.
+ * Tactile matte ceramic console panel with crisp hairline bevel and subtle top sheen.
  */
 @Composable
 fun ConsoleGlassCard(
     modifier: Modifier = Modifier,
-    cornerRadius: Dp = 14.dp,
+    cornerRadius: Dp = 16.dp,
     elevated: Boolean = false,
     contentPadding: PaddingValues = PaddingValues(16.dp),
     content: @Composable ColumnScope.() -> Unit
 ) {
     val palette = LocalUNativeColors.current
     val shape = RoundedCornerShape(cornerRadius)
-    val bgColor = if (elevated) palette.glassCardElevated else palette.glassCard
+    val bgTop = if (elevated) palette.glassCardElevated else palette.glassCard
+    val bgBottom = if (palette.isDark) {
+        lerp(bgTop, Color.Black, 0.08f)
+    } else {
+        lerp(bgTop, Color(0xFFEAF0F7), 0.22f)
+    }
 
     Column(
         modifier = modifier
             .clip(shape)
-            .background(bgColor)
+            .background(Brush.verticalGradient(listOf(bgTop, bgBottom)))
             .border(width = 1.dp, color = palette.glassBorder, shape = shape)
             .padding(contentPadding),
         content = content
     )
 }
 
+/**
+ * Tactile Wii / Wii U-inspired primary console button with subtle physical tonal depth & upper bevel.
+ */
 @Composable
 fun ConsolePrimaryButton(
     text: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    externalFocused: Boolean = false,
     accentStart: Color = UNativeCyan,
     accentEnd: Color = UNativeCyan,
     leadingIcon: (@Composable () -> Unit)? = null
 ) {
-    val shape = RoundedCornerShape(10.dp)
-    val fill = if (enabled) accentStart else Color.Gray.copy(alpha = 0.45f)
+    val shape = RoundedCornerShape(13.dp)
+    val topTone = if (enabled) lerp(accentStart, Color.White, 0.14f) else Color.Gray.copy(alpha = 0.45f)
+    val bottomTone = if (enabled) lerp(accentEnd, Color.Black, 0.14f) else Color.Gray.copy(alpha = 0.45f)
 
     Row(
         modifier = modifier
-            .defaultMinSize(minHeight = 40.dp)
+            .defaultMinSize(minHeight = 42.dp)
             .consoleFocusable(
-                cornerRadius = 10.dp,
-                scaleOnFocus = 1.022f,
+                cornerRadius = 13.dp,
+                scaleOnFocus = 1.024f,
                 enabled = enabled,
+                externalFocused = externalFocused,
                 onClick = onClick
             )
-            .background(fill, shape)
-            .padding(horizontal = 16.dp, vertical = 9.dp),
+            .clip(shape)
+            .background(Brush.verticalGradient(listOf(topTone, bottomTone)))
+            .border(
+                width = 1.dp,
+                brush = Brush.verticalGradient(
+                    listOf(Color.White.copy(alpha = 0.30f), Color.Black.copy(alpha = 0.16f))
+                ),
+                shape = shape
+            )
+            .padding(horizontal = 17.dp, vertical = 9.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -440,6 +486,9 @@ fun ConsolePrimaryButton(
     }
 }
 
+/**
+ * Tactile porcelain/obsidian secondary console button with crisp physical depth.
+ */
 @Composable
 fun ConsoleSecondaryButton(
     text: String,
@@ -447,34 +496,48 @@ fun ConsoleSecondaryButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     selected: Boolean = false,
+    externalFocused: Boolean = false,
     leadingIcon: (@Composable () -> Unit)? = null
 ) {
     val palette = LocalUNativeColors.current
-    val shape = RoundedCornerShape(10.dp)
-    val bg = if (selected) {
-        palette.accentPrimary.copy(alpha = if (palette.isDark) 0.22f else 0.12f)
+    val shape = RoundedCornerShape(12.dp)
+    val bgBrush = if (selected) {
+        Brush.verticalGradient(
+            listOf(
+                palette.accentPrimary.copy(alpha = if (palette.isDark) 0.28f else 0.16f),
+                palette.accentPrimary.copy(alpha = if (palette.isDark) 0.18f else 0.09f)
+            )
+        )
     } else {
-        palette.pillBackground
+        Brush.verticalGradient(
+            listOf(
+                palette.glassCardElevated,
+                if (palette.isDark) lerp(palette.glassCard, Color.Black, 0.12f)
+                else lerp(palette.glassCard, Color(0xFFE6ECF4), 0.35f)
+            )
+        )
     }
     val contentColor = if (selected) palette.accentPrimary else palette.textPrimary
 
     Row(
         modifier = modifier
-            .defaultMinSize(minHeight = 38.dp)
+            .defaultMinSize(minHeight = 39.dp)
             .consoleFocusable(
-                cornerRadius = 10.dp,
+                cornerRadius = 12.dp,
                 scaleOnFocus = 1.022f,
                 enabled = enabled,
                 isSelected = selected,
+                externalFocused = externalFocused,
                 onClick = onClick
             )
-            .background(bg, shape)
+            .clip(shape)
+            .background(bgBrush)
             .border(
                 width = 1.dp,
-                color = if (selected) palette.accentPrimary.copy(alpha = 0.72f) else palette.glassBorder,
+                color = if (selected) palette.accentPrimary.copy(alpha = 0.75f) else palette.glassBorder,
                 shape = shape
             )
-            .padding(horizontal = if (text.isEmpty()) 10.dp else 13.dp, vertical = 7.dp),
+            .padding(horizontal = if (text.isEmpty()) 11.dp else 14.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -497,26 +560,69 @@ fun ConsoleSecondaryButton(
     }
 }
 
+/**
+ * Bespoke smooth console toggle switch (never steals Compose focus, crisp spring thumb).
+ */
+@Composable
+fun ConsoleToggleSwitch(
+    checked: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalUNativeColors.current
+    val trackColor by animateColorAsState(
+        targetValue = if (checked) palette.accentPrimary else palette.glassBorder,
+        animationSpec = tween(160),
+        label = "consoleToggleTrack"
+    )
+    val thumbOffset by animateDpAsState(
+        targetValue = if (checked) 20.dp else 2.dp,
+        animationSpec = spring(dampingRatio = 0.80f, stiffness = Spring.StiffnessMedium),
+        label = "consoleToggleThumb"
+    )
+
+    Box(
+        modifier = modifier
+            .width(42.dp)
+            .height(24.dp)
+            .clip(CircleShape)
+            .background(trackColor)
+            .border(
+                width = 1.dp,
+                color = if (checked) palette.accentPrimary else palette.glassHighlightTop.copy(alpha = 0.35f),
+                shape = CircleShape
+            ),
+        contentAlignment = Alignment.CenterStart
+    ) {
+        Box(
+            modifier = Modifier
+                .offset(x = thumbOffset)
+                .size(18.dp)
+                .clip(CircleShape)
+                .background(Color.White)
+        )
+    }
+}
+
 @Composable
 fun ConsoleStatusPill(
     text: String,
     accentColor: Color,
     modifier: Modifier = Modifier,
-    shape: Shape = RoundedCornerShape(6.dp)
+    shape: Shape = RoundedCornerShape(7.dp)
 ) {
     Box(
         modifier = modifier
             .clip(shape)
-            .background(accentColor.copy(alpha = 0.11f))
-            .border(1.dp, accentColor.copy(alpha = 0.28f), shape)
-            .padding(horizontal = 7.dp, vertical = 2.dp),
+            .background(accentColor.copy(alpha = 0.12f))
+            .border(1.dp, accentColor.copy(alpha = 0.30f), shape)
+            .padding(horizontal = 8.dp, vertical = 2.5.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = text,
             color = accentColor,
             fontSize = 11.sp,
-            fontWeight = FontWeight.Medium,
+            fontWeight = FontWeight.SemiBold,
             maxLines = 1
         )
     }

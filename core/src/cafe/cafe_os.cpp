@@ -365,8 +365,8 @@ std::vector<std::string> CafeOsRuntime::debug_thread_states() const {
         const auto& t = threads_[i];
         char b[224];
         const char* wn = kWaitNames[static_cast<size_t>(t.wait_kind) < 6 ? static_cast<size_t>(t.wait_kind) : 0];
-        std::snprintf(b, sizeof(b), "[%zu] va=0x%08X '%s' run=%d term=%d wait=%s(0x%X) PC=0x%08X LR=0x%08X",
-                      i, t.thread_va, t.name.c_str(), t.runnable ? 1 : 0, t.terminated ? 1 : 0,
+        std::snprintf(b, sizeof(b), "[%zu] va=0x%08X '%s' prio=%d run=%d term=%d wait=%s(0x%X) PC=0x%08X LR=0x%08X",
+                      i, t.thread_va, t.name.c_str(), t.priority, t.runnable ? 1 : 0, t.terminated ? 1 : 0,
                       wn, t.wait_obj, t.ctx.pc, t.ctx.lr);
         out.emplace_back(b);
     }
@@ -528,7 +528,7 @@ bool CafeOsRuntime::consume_yield_request() noexcept {
     return r;
 }
 
-bool CafeOsRuntime::schedule_next_thread(PpcCpuState& active_ctx, bool current_exited) {
+bool CafeOsRuntime::schedule_next_thread(PpcCpuState& active_ctx, bool current_exited, GuestMemory* mem) {
     if (threads_.empty()) return false;
     auto& cur = threads_[active_thread_idx_];
     cur.ctx = active_ctx;
@@ -544,15 +544,37 @@ bool CafeOsRuntime::schedule_next_thread(PpcCpuState& active_ctx, bool current_e
             }
         }
     }
+    // Keep guest OSThread::context.gpr[0..31] and OSThread::state (+0x324) synced in RAM (required by Boehm GC!)
+    if (mem && cur.thread_va != 0) {
+        for (uint32_t r = 0; r < 32; ++r) {
+            mem->write32(cur.thread_va + 0x008u + r * 4u, cur.ctx.gpr[r]);
+        }
+        mem->write8(cur.thread_va + 0x324u, current_exited ? 8u : (cur.runnable ? 1u : 4u));
+    }
+
+    // Cafe OS priority rule: never run priority-31 (GC stop-the-world parked) threads while any higher-priority thread is runnable!
+    bool has_non_parked = false;
+    for (const auto& t : threads_) {
+        if (t.runnable && !t.terminated && t.priority < 31) {
+            has_non_parked = true;
+            break;
+        }
+    }
+
     const size_t n = threads_.size();
     for (size_t step = 1; step <= n; ++step) {
         const size_t idx = (active_thread_idx_ + step) % n;
         if (threads_[idx].runnable && !threads_[idx].terminated) {
-            if (idx == active_thread_idx_ && !current_exited) return false;
+            if (has_non_parked && threads_[idx].priority >= 31) continue;
+            if (idx == active_thread_idx_ && !current_exited) {
+                if (mem && threads_[idx].thread_va != 0) mem->write8(threads_[idx].thread_va + 0x324u, 2u);
+                return false;
+            }
             active_thread_idx_ = idx;
             active_thread_va_ = threads_[idx].thread_va;
             active_ctx = threads_[idx].ctx;
             active_ctx.halted = false;
+            if (mem && threads_[idx].thread_va != 0) mem->write8(threads_[idx].thread_va + 0x324u, 2u);
             return true;
         }
     }
@@ -606,7 +628,27 @@ void CafeOsRuntime::register_coreinit() {
         Logger::error("OSPanic", full);
         ctx.halted = true;
     };
-    handlers_["coreinit::exit"] = [this](PpcCpuState& ctx, GuestMemory&) {
+    handlers_["coreinit::OSConsoleWrite"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t ptr = ctx.gpr[3];
+        const uint32_t len = std::min<uint32_t>(ctx.gpr[4], 1024u);
+        if (ptr && len > 0) {
+            std::string s;
+            s.reserve(len);
+            for (uint32_t i = 0; i < len; ++i) {
+                char c = static_cast<char>(mem.read8(ptr + i));
+                if (c == '\0') break;
+                if (c == '\r') continue;
+                s.push_back(c);
+            }
+            while (!s.empty() && s.back() == '\n') s.pop_back();
+            if (!s.empty()) {
+                Logger::info("OSConsole", s);
+                std::lock_guard<std::mutex> lock(diag_mutex_);
+                if (diag_.os_reports.size() < 512) diag_.os_reports.push_back(s);
+            }
+        }
+    };
+    handlers_["coreinit::exit"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
         const int32_t code = static_cast<int32_t>(ctx.gpr[3]);
         {
             std::lock_guard<std::mutex> lock(diag_mutex_);
@@ -614,7 +656,18 @@ void CafeOsRuntime::register_coreinit() {
                 fatal_error_ = "Game exited with status " + std::to_string(code);
             }
         }
-        Logger::warn("CafeOS", "Guest called coreinit::exit(" + std::to_string(code) + ")");
+        std::string bt;
+        uint32_t sp = ctx.gpr[1];
+        for (int depth = 0; depth < 12 && sp >= 0x10000000u && (sp & 3u) == 0; ++depth) {
+            const uint32_t next_sp = mem.read32(sp);
+            const uint32_t lr = mem.read32(next_sp + 4);
+            char b[24];
+            std::snprintf(b, sizeof(b), "%s0x%08X", depth ? " <- " : "", lr);
+            bt += b;
+            if (next_sp <= sp || next_sp - sp > 0x100000u) break;
+            sp = next_sp;
+        }
+        Logger::warn("CafeOS", "Guest called coreinit::exit(" + std::to_string(code) + ") BT: " + bt);
         ctx.halted = true;
     };
     handlers_["coreinit::_Exit"] = handlers_["coreinit::exit"];
@@ -692,8 +745,29 @@ void CafeOsRuntime::register_coreinit() {
         }
     };
     handlers_["coreinit::OSGetThreadName"]    = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 0; };
-    handlers_["coreinit::OSSetThreadPriority"] = noop_one;
-    handlers_["coreinit::OSGetThreadPriority"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 16; };
+    handlers_["coreinit::OSSetThreadPriority"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t tva = ctx.gpr[3];
+        const int32_t prio = static_cast<int32_t>(ctx.gpr[4]);
+        for (auto& t : threads_) {
+            if (t.thread_va == tva) {
+                t.priority = prio;
+                if (t.thread_va != 0 && t.thread_va != active_thread_va_) {
+                    for (uint32_t r = 0; r < 32; ++r) {
+                        mem.write32(t.thread_va + 0x008u + r * 4u, t.ctx.gpr[r]);
+                    }
+                }
+                break;
+            }
+        }
+        ctx.gpr[3] = 1;
+    };
+    handlers_["coreinit::OSGetThreadPriority"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        const uint32_t tva = ctx.gpr[3];
+        for (const auto& t : threads_) {
+            if (t.thread_va == tva) { ctx.gpr[3] = static_cast<uint32_t>(t.priority); return; }
+        }
+        ctx.gpr[3] = 16;
+    };
     handlers_["coreinit::OSSetThreadAffinity"] = noop_one;
     handlers_["coreinit::OSGetThreadAffinity"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 7u; /* all 3 cores */ };
     handlers_["coreinit::OSSetExceptionCallback"] = noop_zero;
@@ -720,10 +794,16 @@ void CafeOsRuntime::register_coreinit() {
         const int32_t  prio      = static_cast<int32_t>(ctx.gpr[9]);
         if (!thread_va || !entry_va) { ctx.gpr[3] = 0; return; }
 
-        // Initialize OSThread header fields expected by Cafe OS / sead
-        mem.write32(thread_va + 0x324, 0x74487244u); // "tHrD"
-        mem.write32(thread_va + 0x39C, stack_top);
-        mem.write32(thread_va + 0x3A0, stack_top - stack_sz);
+        // Initialize OSThread header fields matching public WUT coreinit/thread.h layout:
+        //   +0x000 OSContext (gpr[0..31] at +0x008..+0x084)
+        //   +0x320 tag ("tHrD"), +0x324 state (1=READY), +0x394 stackStart (top), +0x398 stackEnd (bottom)
+        const uint32_t init_sp = (stack_top > 64) ? ((stack_top - 64) & ~15u) : (GuestMemory::STACK_TOP - 0x10000u);
+        mem.write32(thread_va + 0x000, 0x4F53436Fu); // "OSCo"
+        mem.write32(thread_va + 0x00C, init_sp);     // context.gpr[1] (SP)
+        mem.write32(thread_va + 0x320, 0x74487244u); // "tHrD"
+        mem.write8(thread_va + 0x324, 1u);           // OS_THREAD_STATE_READY
+        mem.write32(thread_va + 0x394, stack_top);
+        mem.write32(thread_va + 0x398, stack_top - stack_sz);
         mem.write32(thread_va + 0x5C4, 1);
 
         GuestThread gt;
@@ -733,7 +813,7 @@ void CafeOsRuntime::register_coreinit() {
         gt.terminated = false;
         gt.ctx.pc = entry_va;
         gt.ctx.lr = 0xFFFFFFFCu;
-        gt.ctx.gpr[1] = (stack_top > 64) ? ((stack_top - 64) & ~15u) : (GuestMemory::STACK_TOP - 0x10000u);
+        gt.ctx.gpr[1] = init_sp;
         gt.ctx.gpr[2] = ctx.gpr[2];
         gt.ctx.gpr[13] = ctx.gpr[13];
         gt.ctx.gpr[3] = int_arg;
@@ -761,10 +841,21 @@ void CafeOsRuntime::register_coreinit() {
         }
         ctx.gpr[3] = 1;
     };
-    handlers_["coreinit::OSSuspendThread"] = [this](PpcCpuState& ctx, GuestMemory&) {
+    handlers_["coreinit::OSSuspendThread"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
         const uint32_t tva = ctx.gpr[3];
         for (auto& t : threads_) {
-            if (t.thread_va == tva) { t.runnable = false; break; }
+            if (t.thread_va == tva) {
+                t.runnable = false;
+                // Sync thread's saved GPRs into guest OSThread::context (+0x008..+0x084) so Boehm GC can scan registers & SP!
+                if (t.thread_va != 0) {
+                    const PpcCpuState& st = (t.thread_va == active_thread_va_) ? ctx : t.ctx;
+                    for (uint32_t r = 0; r < 32; ++r) {
+                        mem.write32(t.thread_va + 0x008u + r * 4u, st.gpr[r]);
+                    }
+                    mem.write8(t.thread_va + 0x324u, 4u); // OS_THREAD_STATE_WAITING
+                }
+                break;
+            }
         }
         ctx.gpr[3] = 0;
     };
@@ -802,11 +893,11 @@ void CafeOsRuntime::register_coreinit() {
     };
     handlers_["coreinit::OSSetThreadSpecific"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
         const uint32_t idx = ctx.gpr[3] & 15u;
-        mem.write32(active_thread_va_ + 0x580 + idx * 4, ctx.gpr[4]);
+        mem.write32(active_thread_va_ + 0x57Cu + idx * 4u, ctx.gpr[4]);
     };
     handlers_["coreinit::OSGetThreadSpecific"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
         const uint32_t idx = ctx.gpr[3] & 15u;
-        ctx.gpr[3] = mem.read32(active_thread_va_ + 0x580 + idx * 4);
+        ctx.gpr[3] = mem.read32(active_thread_va_ + 0x57Cu + idx * 4u);
     };
     handlers_["coreinit::__OSGetTLS"] = [this](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = active_thread_va_ + 0x500; };
     handlers_["coreinit::__tls_get_addr"] = [](PpcCpuState& ctx, GuestMemory& mem) {
@@ -1074,18 +1165,25 @@ void CafeOsRuntime::register_coreinit() {
     };
 
     // Clocks, System Info, Hardware & Title ID
-    handlers_["coreinit::OSGetTime"] = [](PpcCpuState& ctx, GuestMemory&) {
+    handlers_["coreinit::OSGetTime"] = [this](PpcCpuState& ctx, GuestMemory&) {
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now().time_since_epoch()).count();
-        const uint64_t ticks = static_cast<uint64_t>(ns) / 16ull;
+        uint64_t ticks = static_cast<uint64_t>(ns) / 16ull;
+        if (virtual_clock_) {
+            ticks += diag_.gx2_swaps * 1035937ull; // +16.67ms per frame in headless dumpframe mode
+        }
         ctx.gpr[3] = static_cast<uint32_t>(ticks >> 32);
         ctx.gpr[4] = static_cast<uint32_t>(ticks & 0xFFFFFFFFu);
     };
     handlers_["coreinit::OSGetSystemTime"] = handlers_["coreinit::OSGetTime"];
-    handlers_["coreinit::OSGetTick"] = [](PpcCpuState& ctx, GuestMemory&) {
+    handlers_["coreinit::OSGetTick"] = [this](PpcCpuState& ctx, GuestMemory&) {
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now().time_since_epoch()).count();
-        ctx.gpr[3] = static_cast<uint32_t>((static_cast<uint64_t>(ns) / 16ull) & 0xFFFFFFFFu);
+        uint64_t ticks = static_cast<uint64_t>(ns) / 16ull;
+        if (virtual_clock_) {
+            ticks += diag_.gx2_swaps * 1035937ull;
+        }
+        ctx.gpr[3] = static_cast<uint32_t>(ticks & 0xFFFFFFFFu);
     };
     handlers_["coreinit::OSGetSystemTick"] = handlers_["coreinit::OSGetTick"];
     handlers_["coreinit::OSTicksToCalendarTime"] = [](PpcCpuState& ctx, GuestMemory& mem) {

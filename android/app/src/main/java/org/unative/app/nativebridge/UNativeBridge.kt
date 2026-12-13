@@ -43,6 +43,7 @@ object UNativeBridge {
         asyncShaders: Boolean
     ): Boolean
 
+    external fun nativeRequestStop()
     external fun nativeStopGame()
 
     external fun nativeUpdateInput(

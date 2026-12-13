@@ -15,7 +15,7 @@ namespace {
 
 void print_usage() {
     std::cout
-        << "U Native CLI v0.13-alpha - Wii U (.wua) Static Recompiler & Diagnostic Tool\n"
+        << "U Native CLI v0.14-alpha - Wii U (.wua) Static Recompiler & Diagnostic Tool\n"
         << "Usage:\n"
         << "  unative-cli inspect <game.wua>                 Inspect .wua metadata, RPX imports & PPC coverage\n"
         << "  unative-cli audit   <game.wua>                 Print full unknown (op,xo) & missing Cafe OS imports\n"
@@ -239,6 +239,66 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (cmd == "rplsym") {
+        if (argc < 6) return 1;
+        const std::string rpl_path = argv[3];
+        const uint32_t text_base = static_cast<uint32_t>(std::stoul(argv[4], nullptr, 16));
+        auto rpl_bytes = session.archive().read_virtual_file(rpl_path);
+        if (!rpl_bytes) { std::cerr << rpl_bytes.error_message << "\n"; return 1; }
+        auto mod = unative::parse_rpx_module(*rpl_bytes.value, rpl_path, text_base, text_base + 0x00800000u);
+        if (!mod) { std::cerr << mod.error_message << "\n"; return 1; }
+        std::vector<std::pair<uint32_t, std::string>> syms;
+        for (const auto& e : mod.value->exports) syms.emplace_back(e.vaddr, e.symbol_name);
+        std::sort(syms.begin(), syms.end());
+        for (int i = 5; i < argc; ++i) {
+            const uint32_t target = static_cast<uint32_t>(std::stoul(argv[i], nullptr, 16));
+            auto it = std::upper_bound(syms.begin(), syms.end(), std::make_pair(target, std::string("~")));
+            if (it != syms.begin()) {
+                --it;
+                std::cout << "  0x" << std::hex << target << " -> " << it->second
+                          << " (+0x" << (target - it->first) << ")" << std::dec << "\n";
+            }
+            // Also disassemble 20 instructions ending at target if inside a section
+            for (const auto& sec : mod.value->sections) {
+                if (target >= sec.vaddr && target < sec.vaddr + sec.data.size()) {
+                    const uint32_t start = (target >= sec.vaddr + 80) ? (target - 80) : sec.vaddr;
+                    for (uint32_t va = start; va <= target + 16 && va + 4 <= sec.vaddr + sec.data.size(); va += 4) {
+                        const size_t off = va - sec.vaddr;
+                        const uint32_t raw = (uint32_t(sec.data[off]) << 24) | (uint32_t(sec.data[off+1]) << 16) |
+                                             (uint32_t(sec.data[off+2]) << 8) | uint32_t(sec.data[off+3]);
+                        const auto in = unative::decode_ppc(raw, va);
+                        char buf[200];
+                        std::snprintf(buf, sizeof(buf), "    0x%08X: %08X  %s", va, raw, unative::format_ppc_insn(in).c_str());
+                        std::cout << buf << "\n";
+                    }
+                    break;
+                }
+            }
+        }
+        return 0;
+    }
+
+    if (cmd == "readslice") {
+        if (argc < 6) return 1;
+        const std::string vp = argv[3];
+        const uint64_t off = std::stoull(argv[4], nullptr, 16);
+        const size_t len = static_cast<size_t>(std::stoull(argv[5]));
+        std::vector<uint8_t> buf(len);
+        const size_t got = session.archive().read_virtual_slice(vp, off, len, buf.data());
+        std::cout.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(got));
+        return 0;
+    }
+
+    if (cmd == "readstr") {
+        if (argc < 4) return 1;
+        for (int i = 3; i < argc; ++i) {
+            const uint32_t va = static_cast<uint32_t>(std::stoul(argv[i], nullptr, 16));
+            std::cout << "  [0x" << std::hex << va << std::dec << "] = \""
+                      << session.memory().read_cstring(va, 256) << "\"\n";
+        }
+        return 0;
+    }
+
     if (cmd == "disasm") {
         if (argc < 4) {
             std::cerr << "[ERROR] Usage: unative-cli disasm <game.wua> <hex_addr> [count]\n";
@@ -250,10 +310,20 @@ int main(int argc, char** argv) {
             const uint32_t va = start + i * 4;
             const uint32_t raw = session.memory().read32(va);
             const auto in = unative::decode_ppc(raw, va);
+            std::string extra;
+            if (auto it = session.rpx().import_by_vaddr.find(va); it != session.rpx().import_by_vaddr.end()) {
+                const auto& imp = session.rpx().imports[it->second];
+                extra = "  ; IMPORT " + imp.module_name + "::" + imp.symbol_name;
+            } else if (in.op == unative::PpcOpcode::B && in.branch_target != 0) {
+                if (auto it2 = session.rpx().import_by_vaddr.find(in.branch_target); it2 != session.rpx().import_by_vaddr.end()) {
+                    const auto& imp = session.rpx().imports[it2->second];
+                    extra = "  ; -> " + imp.module_name + "::" + imp.symbol_name;
+                }
+            }
             char buf[200];
             std::snprintf(buf, sizeof(buf), "  0x%08X: %08X  %s",
                           va, raw, unative::format_ppc_insn(in).c_str());
-            std::cout << buf << "\n";
+            std::cout << buf << extra << "\n";
         }
         return 0;
     }
@@ -281,6 +351,7 @@ int main(int argc, char** argv) {
         std::filesystem::create_directories(out_dir);
 
         session.cafe_os_mut().set_profile_hle(true);
+        session.cafe_os_mut().set_virtual_clock(true);
         session.gx2_mut().set_trace_draws(true);
 
         unative::VulkanConfig vk_cfg{};
