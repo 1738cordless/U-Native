@@ -661,6 +661,12 @@ bool CafeOsRuntime::is_import_implemented(const std::string& module_name,
     return handlers_.contains(module_name + "::" + symbol_name);
 }
 
+const CafeOsRuntime::HleHandler* CafeOsRuntime::resolve_hle_handler(const std::string& module_name,
+                                                                    const std::string& symbol_name) const {
+    auto it = handlers_.find(module_name + "::" + symbol_name);
+    return (it != handlers_.end()) ? &it->second : nullptr;
+}
+
 void CafeOsRuntime::call_hle(const std::string& module_name, const std::string& symbol_name,
                              PpcCpuState& ctx, GuestMemory& mem) {
     diag_.total_hle_calls++;
@@ -2777,9 +2783,19 @@ void CafeOsRuntime::register_gx2() {
             const uint32_t offset = ctx.gpr[3];
             const uint32_t count = std::min<uint32_t>(ctx.gpr[4], 256u);
             const uint32_t ptr = ctx.gpr[5];
-            std::vector<float> vals(count);
-            for (uint32_t i = 0; i < count; ++i) vals[i] = mem.read_f32(ptr + i * 4);
-            gx2_->set_vertex_uniform_reg(offset, vals);
+            float vals[256];
+            if (const uint8_t* raw = mem.translate(ptr, count * 4u)) [[likely]] {
+                for (uint32_t i = 0; i < count; ++i) {
+                    const uint32_t be = static_cast<uint32_t>(raw[i * 4 + 0]) << 24 |
+                                        static_cast<uint32_t>(raw[i * 4 + 1]) << 16 |
+                                        static_cast<uint32_t>(raw[i * 4 + 2]) << 8 |
+                                        static_cast<uint32_t>(raw[i * 4 + 3]);
+                    std::memcpy(&vals[i], &be, 4);
+                }
+            } else {
+                for (uint32_t i = 0; i < count; ++i) vals[i] = mem.read_f32(ptr + i * 4);
+            }
+            gx2_->set_vertex_uniform_reg(offset, std::span<const float>(vals, count));
         }
     };
     handlers_["gx2::GX2SetPixelUniformReg"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
@@ -2787,9 +2803,19 @@ void CafeOsRuntime::register_gx2() {
             const uint32_t offset = ctx.gpr[3];
             const uint32_t count = std::min<uint32_t>(ctx.gpr[4], 256u);
             const uint32_t ptr = ctx.gpr[5];
-            std::vector<float> vals(count);
-            for (uint32_t i = 0; i < count; ++i) vals[i] = mem.read_f32(ptr + i * 4);
-            gx2_->set_pixel_uniform_reg(offset, vals);
+            float vals[256];
+            if (const uint8_t* raw = mem.translate(ptr, count * 4u)) [[likely]] {
+                for (uint32_t i = 0; i < count; ++i) {
+                    const uint32_t be = static_cast<uint32_t>(raw[i * 4 + 0]) << 24 |
+                                        static_cast<uint32_t>(raw[i * 4 + 1]) << 16 |
+                                        static_cast<uint32_t>(raw[i * 4 + 2]) << 8 |
+                                        static_cast<uint32_t>(raw[i * 4 + 3]);
+                    std::memcpy(&vals[i], &be, 4);
+                }
+            } else {
+                for (uint32_t i = 0; i < count; ++i) vals[i] = mem.read_f32(ptr + i * 4);
+            }
+            gx2_->set_pixel_uniform_reg(offset, std::span<const float>(vals, count));
         }
     };
     handlers_["gx2::GX2SetVertexUniformBlock"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
@@ -2798,10 +2824,20 @@ void CafeOsRuntime::register_gx2() {
             const uint32_t sz = std::min<uint32_t>(ctx.gpr[4], 1024u);
             const uint32_t ptr = ctx.gpr[5];
             const uint32_t cnt = sz / 4u;
-            std::vector<float> vals(cnt);
-            for (uint32_t i = 0; i < cnt; ++i) vals[i] = mem.read_f32(ptr + i * 4);
             if (loc == 0 || loc == 1) {
-                gx2_->set_vertex_uniform_reg(loc * 64u, vals);
+                float vals[256];
+                if (const uint8_t* raw = mem.translate(ptr, cnt * 4u)) [[likely]] {
+                    for (uint32_t i = 0; i < cnt; ++i) {
+                        const uint32_t be = static_cast<uint32_t>(raw[i * 4 + 0]) << 24 |
+                                            static_cast<uint32_t>(raw[i * 4 + 1]) << 16 |
+                                            static_cast<uint32_t>(raw[i * 4 + 2]) << 8 |
+                                            static_cast<uint32_t>(raw[i * 4 + 3]);
+                        std::memcpy(&vals[i], &be, 4);
+                    }
+                } else {
+                    for (uint32_t i = 0; i < cnt; ++i) vals[i] = mem.read_f32(ptr + i * 4);
+                }
+                gx2_->set_vertex_uniform_reg(loc * 64u, std::span<const float>(vals, cnt));
             }
         }
     };

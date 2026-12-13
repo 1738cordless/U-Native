@@ -35,12 +35,15 @@ inline uint32_t ppc_mask_only(uint8_t mb, uint8_t me) noexcept {
 }
 
 #if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
-// Clean-room AArch64 AOT Basic-Block Compiler with Inline Fastmem:
-// Signature: uint32_t block(PpcCpuState* ctx, uint8_t* const* page_table)
+// Clean-room Next-Gen AArch64 Superblock AOT Compiler with Inline Fastmem, CR0, NEON Paired-Singles & Native Self-Loops:
+// Signature: uint32_t block(PpcCpuState* ctx, uint8_t* const* page_table, uint32_t max_budget, uint32_t* out_next_pc)
 //   X0 = PpcCpuState* ctx
 //   X1 = uint8_t* const* page_table (1M-entry 4 KiB fastmem table)
-//   W0 (return) = exact number of PowerPC instructions executed before block end or fastmem bailout.
-// Uses only AAPCS64 caller-saved scratch registers W9..W13 (X9..X13) -> zero stack frame, zero callee-save overhead!
+//   W2 = max_budget (instruction budget for self-looping tight loops)
+//   X3 = uint32_t* out_next_pc (written with exact next guest PC on exit or bailout)
+//   W4 = running instruction counter (for self-looping blocks)
+//   W0 (return) = exact number of PowerPC instructions executed before block exit, loop budget, or fastmem bailout.
+// Uses only AAPCS64 caller-saved scratch registers W4, W9..W14 (X9..X14) and V0..V2 -> zero stack frame, zero callee-save overhead!
 inline void emit_u32(std::vector<uint32_t>& buf, uint32_t insn) { buf.push_back(insn); }
 
 inline void emit_ldr_ctx32(std::vector<uint32_t>& buf, uint32_t wt, size_t byte_off) {
@@ -73,6 +76,28 @@ inline void emit_str_fpr(std::vector<uint32_t>& buf, uint32_t dt, uint8_t ppc_f)
     emit_u32(buf, 0xFD000000u | (static_cast<uint32_t>(off >> 3) << 10) | (0u << 5) | (dt & 31u));
 }
 
+inline void emit_ldr_fpr_ps1(std::vector<uint32_t>& buf, uint32_t dt, uint8_t ppc_f) {
+    const size_t off = offsetof(PpcCpuState, fpr) + static_cast<size_t>(ppc_f) * sizeof(PairedSingle) + 8u;
+    emit_u32(buf, 0xFD400000u | (static_cast<uint32_t>(off >> 3) << 10) | (0u << 5) | (dt & 31u));
+}
+
+inline void emit_str_fpr_ps1(std::vector<uint32_t>& buf, uint32_t dt, uint8_t ppc_f) {
+    const size_t off = offsetof(PpcCpuState, fpr) + static_cast<size_t>(ppc_f) * sizeof(PairedSingle) + 8u;
+    emit_u32(buf, 0xFD000000u | (static_cast<uint32_t>(off >> 3) << 10) | (0u << 5) | (dt & 31u));
+}
+
+inline void emit_ldr_ps(std::vector<uint32_t>& buf, uint32_t qt, uint8_t ppc_f) {
+    // LDR Qt, [X0, #(offsetof(PpcCpuState, fpr) + ppc_f * 16)] (16-byte aligned NEON V.2D load)
+    const size_t off = offsetof(PpcCpuState, fpr) + static_cast<size_t>(ppc_f) * sizeof(PairedSingle);
+    emit_u32(buf, 0x3DC00000u | (static_cast<uint32_t>(off >> 4) << 10) | (0u << 5) | (qt & 31u));
+}
+
+inline void emit_str_ps(std::vector<uint32_t>& buf, uint32_t qt, uint8_t ppc_f) {
+    // STR Qt, [X0, #(offsetof(PpcCpuState, fpr) + ppc_f * 16)] (16-byte aligned NEON V.2D store)
+    const size_t off = offsetof(PpcCpuState, fpr) + static_cast<size_t>(ppc_f) * sizeof(PairedSingle);
+    emit_u32(buf, 0x3D800000u | (static_cast<uint32_t>(off >> 4) << 10) | (0u << 5) | (qt & 31u));
+}
+
 inline void emit_mov_imm32(std::vector<uint32_t>& buf, uint32_t wt, uint32_t imm) {
     const uint32_t lo = imm & 0xFFFFu;
     const uint32_t hi = (imm >> 16) & 0xFFFFu;
@@ -84,15 +109,73 @@ inline void emit_mov_imm32(std::vector<uint32_t>& buf, uint32_t wt, uint32_t imm
     }
 }
 
+inline void emit_add_simm32(std::vector<uint32_t>& buf, uint32_t wd, uint32_t wn, int32_t simm) {
+    if (simm == 0) {
+        if (wd != wn) emit_u32(buf, 0x2A0003E0u | ((wn & 31u) << 16) | (wd & 31u)); // MOV Wd, Wn
+        return;
+    }
+    if (simm > 0 && simm <= 4095) {
+        // ADD Wd, Wn, #imm12
+        emit_u32(buf, 0x11000000u | (static_cast<uint32_t>(simm) << 10) | ((wn & 31u) << 5) | (wd & 31u));
+        return;
+    }
+    if (simm < 0 && simm >= -4095) {
+        // SUB Wd, Wn, #(-imm12)
+        emit_u32(buf, 0x51000000u | (static_cast<uint32_t>(-simm) << 10) | ((wn & 31u) << 5) | (wd & 31u));
+        return;
+    }
+    emit_mov_imm32(buf, 10, static_cast<uint32_t>(simm));
+    emit_u32(buf, 0x0B0A0000u | ((wn & 31u) << 5) | (wd & 31u)); // ADD Wd, Wn, W10
+}
+
+// Branchless PowerPC CR field update from current ARM64 NZCV flags (trashes W11, W12)
+inline void emit_set_cr_from_flags(std::vector<uint32_t>& buf, uint32_t cr_field, bool is_unsigned) {
+    constexpr size_t OFF_CR  = offsetof(PpcCpuState, cr);
+    constexpr size_t OFF_XER = offsetof(PpcCpuState, xer);
+    const uint32_t cond_lt = is_unsigned ? 3u : 11u; // LO (3) vs LT (11)
+    const uint32_t cond_gt = is_unsigned ? 8u : 12u; // HI (8) vs GT (12)
+    emit_u32(buf, 0x5280004Bu); // MOVZ W11, #2 (EQ)
+    emit_u32(buf, 0x5280010Cu); // MOVZ W12, #8 (LT)
+    emit_u32(buf, 0x1A8B018Bu | (cond_lt << 12)); // CSEL W11, W12, W11, cond_lt
+    emit_u32(buf, 0x5280008Cu); // MOVZ W12, #4 (GT)
+    emit_u32(buf, 0x1A8B018Bu | (cond_gt << 12)); // CSEL W11, W12, W11, cond_gt
+    emit_ldr_ctx32(buf, 12, OFF_XER);
+    emit_u32(buf, 0x2A4C7D6Bu); // ORR W11, W11, W12, LSR #31 (merge XER.SO)
+    emit_ldr_ctx32(buf, 12, OFF_CR);
+    const uint32_t shift = (7u - (cr_field & 7u)) * 4u;
+    const uint32_t immr = (32u - shift) & 31u;
+    // BFI W12, W11, #shift, #4 -> BFM W12, W11, #immr, #3
+    emit_u32(buf, 0x33000000u | (immr << 16) | (3u << 10) | (11u << 5) | 12u);
+    emit_str_ctx32(buf, 12, OFF_CR);
+}
+
+inline void emit_update_cr0_from_w9(std::vector<uint32_t>& buf) {
+    emit_u32(buf, 0x7100013Fu); // CMP W9, #0
+    emit_set_cr_from_flags(buf, 0u, false);
+}
+
 inline bool is_arm64_block_supported(const PpcInsn& in) noexcept {
-    if (in.rc) return false; // CR0-updating instructions stay on the exact C++ path
     switch (in.op) {
         case PpcOpcode::ADDI:
         case PpcOpcode::ADDIS:
+        case PpcOpcode::MULLI:
+        case PpcOpcode::ORI:
+        case PpcOpcode::ORIS:
+        case PpcOpcode::XORI:
+        case PpcOpcode::XORIS:
+        case PpcOpcode::ANDI_RC:
+        case PpcOpcode::ANDIS_RC:
+        case PpcOpcode::CMP:
+        case PpcOpcode::CMPI:
+        case PpcOpcode::CMPL:
+        case PpcOpcode::CMPLI:
+            return true;
         case PpcOpcode::ADD:
         case PpcOpcode::SUBF:
         case PpcOpcode::MULLW:
-        case PpcOpcode::MULLI:
+        case PpcOpcode::MULHW:
+        case PpcOpcode::MULHWU:
+        case PpcOpcode::DIVWU:
         case PpcOpcode::NEG:
         case PpcOpcode::OR:
         case PpcOpcode::ORC:
@@ -100,14 +183,14 @@ inline bool is_arm64_block_supported(const PpcInsn& in) noexcept {
         case PpcOpcode::AND:
         case PpcOpcode::ANDC:
         case PpcOpcode::NOR:
-        case PpcOpcode::ORI:
-        case PpcOpcode::ORIS:
-        case PpcOpcode::XORI:
-        case PpcOpcode::XORIS:
         case PpcOpcode::EXTSB:
         case PpcOpcode::EXTSH:
         case PpcOpcode::CNTLZW:
+        case PpcOpcode::SLW:
+        case PpcOpcode::SRW:
         case PpcOpcode::RLWINM:
+        case PpcOpcode::RLWIMI:
+            return true; // Both rc=0 and rc=1 (CR0) supported natively!
         case PpcOpcode::MFSPR:
         case PpcOpcode::MTSPR:
             return in.spr == 8u || in.spr == 9u; // LR (8) & CTR (9)
@@ -144,9 +227,11 @@ inline bool is_arm64_block_supported(const PpcInsn& in) noexcept {
         case PpcOpcode::STFD:
         case PpcOpcode::STFDU:
         case PpcOpcode::STFDX:
+            return true;
         case PpcOpcode::FMR:
         case PpcOpcode::FNEG:
         case PpcOpcode::FABS:
+        case PpcOpcode::FRSP:
         case PpcOpcode::FADD:
         case PpcOpcode::FSUB:
         case PpcOpcode::FMUL:
@@ -159,10 +244,34 @@ inline bool is_arm64_block_supported(const PpcInsn& in) noexcept {
         case PpcOpcode::FMSUB:
         case PpcOpcode::FMADDS:
         case PpcOpcode::FMSUBS:
-            return true;
+        case PpcOpcode::PS_MR:
+        case PpcOpcode::PS_NEG:
+        case PpcOpcode::PS_ABS:
+        case PpcOpcode::PS_ADD:
+        case PpcOpcode::PS_SUB:
+        case PpcOpcode::PS_MUL:
+        case PpcOpcode::PS_MADD:
+        case PpcOpcode::PS_MSUB:
+        case PpcOpcode::PS_MADDS0:
+        case PpcOpcode::PS_MADDS1:
+        case PpcOpcode::PS_MERGE00:
+        case PpcOpcode::PS_MERGE01:
+        case PpcOpcode::PS_MERGE10:
+        case PpcOpcode::PS_MERGE11:
+            return !in.rc;
         default:
             return false;
     }
+}
+
+inline bool is_arm64_terminator_supported(const PpcInsn& in, uint32_t min_imp, uint32_t max_imp) noexcept {
+    if (in.op == PpcOpcode::BC && !in.lk) return true;
+    if (in.op == PpcOpcode::B && !in.lk) {
+        if (in.branch_target >= min_imp && in.branch_target <= max_imp) return false;
+        return true;
+    }
+    if (in.op == PpcOpcode::BCLR && !in.lk && (in.bo & 0x14u) == 0x14u) return true; // unconditional BLR
+    return false;
 }
 #endif
 
@@ -200,10 +309,25 @@ void PpcAotEngine::emit_arm64_blocks_for_flat(uint32_t base, uint32_t end,
     CodeSlab slab{slab_mem, slab_bytes, 0};
     arm64_entries.assign(insns.size(), nullptr);
 
+    constexpr size_t OFF_CR  = offsetof(PpcCpuState, cr);
     constexpr size_t OFF_LR  = offsetof(PpcCpuState, lr);
     constexpr size_t OFF_CTR = offsetof(PpcCpuState, ctr);
-    static_assert((OFF_LR & 3u) == 0 && OFF_LR < 16384u);
+    static_assert((OFF_CR  & 3u) == 0 && OFF_CR  < 16384u);
+    static_assert((OFF_LR  & 3u) == 0 && OFF_LR  < 16384u);
     static_assert((OFF_CTR & 3u) == 0 && OFF_CTR < 16384u);
+
+    // Pre-pass: mark all local branch targets inside [base, end) so branch targets ALWAYS begin a native ARM64 block!
+    const size_t n_slots = insns.size();
+    std::vector<uint8_t> is_branch_target(n_slots, 0u);
+    for (size_t s = 0; s < n_slots; ++s) {
+        if (flags[s] != 1u) continue;
+        const auto& in = insns[s];
+        if (in.op == PpcOpcode::B || in.op == PpcOpcode::BC) {
+            if (in.branch_target >= base && in.branch_target < end) {
+                is_branch_target[(in.branch_target - base) >> 2] = 1u;
+            }
+        }
+    }
 
     std::vector<uint32_t> code;
     struct BailPatch {
@@ -212,34 +336,51 @@ void PpcAotEngine::emit_arm64_blocks_for_flat(uint32_t base, uint32_t end,
         bool is_cbz;         // true = CBZ X12, false = B.HI
     };
     std::vector<BailPatch> patches;
-    code.reserve(512);
+    code.reserve(768);
     patches.reserve(64);
 
-    const size_t n_slots = insns.size();
     size_t i = 0;
     while (i < n_slots) {
         if (flags[i] != 1u || !is_arm64_block_supported(insns[i])) {
             ++i;
             continue;
         }
-        // Scan maximal straight-line run of supported instructions (up to 96 insns per block)
-        size_t len = 0;
-        while (i + len < n_slots && len < 96u &&
-               flags[i + len] == 1u &&
-               is_arm64_block_supported(insns[i + len])) {
-            ++len;
+        // Scan maximal straight-line run of supported instructions (up to 96 insns), stopping BEFORE any interior branch target
+        size_t body_len = 0;
+        while (i + body_len < n_slots && body_len < 96u &&
+               flags[i + body_len] == 1u &&
+               (body_len == 0u || !is_branch_target[i + body_len]) &&
+               is_arm64_block_supported(insns[i + body_len])) {
+            ++body_len;
         }
-        if (len < 2u) {
-            i += std::max<size_t>(1u, len);
+        // Check if the immediately following instruction is a supported native branch terminator (BC / B / BLR)
+        bool has_term = false;
+        if (i + body_len < n_slots && flags[i + body_len] == 1u &&
+            !is_branch_target[i + body_len] &&
+            is_arm64_terminator_supported(insns[i + body_len], min_import_va_, max_import_va_)) {
+            has_term = true;
+        }
+        const size_t total_len = body_len + (has_term ? 1u : 0u);
+        if (total_len < 2u) {
+            i += std::max<size_t>(1u, body_len);
             continue;
         }
+
+        const bool is_self_loop = has_term &&
+            insns[i + body_len].op == PpcOpcode::BC &&
+            insns[i + body_len].branch_target == insns[i].addr;
 
         code.clear();
         patches.clear();
 
+        if (is_self_loop) {
+            emit_u32(code, 0x52800004u); // MOVZ W4, #0 (running total_ran counter across loop iterations)
+        }
+        const size_t loop_top_idx = code.size();
+
         auto emit_fastmem_ea_and_lookup = [&](uint8_t ra, bool indexed, uint8_t rb, int32_t simm,
                                               uint32_t access_size, uint32_t done_count) {
-            // Compute 32-bit guest EA into W9
+            // Compute 32-bit guest EA into W9 (uses single-instruction ADD/SUB #imm12 whenever |simm| <= 4095!)
             if (indexed) {
                 if (ra == 0) {
                     emit_ldr_gpr(code, 9, rb);
@@ -253,10 +394,7 @@ void PpcAotEngine::emit_arm64_blocks_for_flat(uint32_t base, uint32_t end,
                     emit_mov_imm32(code, 9, static_cast<uint32_t>(simm));
                 } else {
                     emit_ldr_gpr(code, 9, ra);
-                    if (simm != 0) {
-                        emit_mov_imm32(code, 10, static_cast<uint32_t>(simm));
-                        emit_u32(code, 0x0B0A0129u); // ADD W9, W9, W10
-                    }
+                    emit_add_simm32(code, 9, 9, simm);
                 }
             }
             // W10 = W9 >> 12 (page index, upper 32 bits of X10 guaranteed zero)
@@ -264,29 +402,24 @@ void PpcAotEngine::emit_arm64_blocks_for_flat(uint32_t base, uint32_t end,
             // W11 = W9 & 0xFFF (page offset, upper 32 bits of X11 guaranteed zero)
             emit_u32(code, 0x12002D2Bu); // AND W11, W9, #0xFFF
             if (access_size == 8u) {
-                // CMP W11, #4088 (0xFF8); B.HI bailout
-                emit_u32(code, 0x713FE17Fu);
+                emit_u32(code, 0x713FE17Fu); // CMP W11, #4088
                 patches.push_back({code.size(), done_count, false});
                 emit_u32(code, 0x54000008u); // placeholder B.HI
             } else if (access_size == 4u) {
-                // CMP W11, #4092 (0xFFC); B.HI bailout
-                emit_u32(code, 0x713FF17Fu);
+                emit_u32(code, 0x713FF17Fu); // CMP W11, #4092
                 patches.push_back({code.size(), done_count, false});
                 emit_u32(code, 0x54000008u); // placeholder B.HI
             } else if (access_size == 2u) {
-                // CMP W11, #4094 (0xFFE); B.HI bailout
-                emit_u32(code, 0x713FF97Fu);
+                emit_u32(code, 0x713FF97Fu); // CMP W11, #4094
                 patches.push_back({code.size(), done_count, false});
                 emit_u32(code, 0x54000008u); // placeholder B.HI
             }
-            // X12 = page_table[X10] -> LDR X12, [X1, X10, LSL #3]
-            emit_u32(code, 0xF86A782Cu);
-            // CBZ X12, bailout
+            emit_u32(code, 0xF86A782Cu); // LDR X12, [X1, X10, LSL #3]
             patches.push_back({code.size(), done_count, true});
             emit_u32(code, 0xB400000Cu); // placeholder CBZ X12
         };
 
-        for (size_t k = 0; k < len; ++k) {
+        for (size_t k = 0; k < body_len; ++k) {
             const auto& in = insns[i + k];
             const uint32_t done_k = static_cast<uint32_t>(k);
             switch (in.op) {
@@ -295,10 +428,7 @@ void PpcAotEngine::emit_arm64_blocks_for_flat(uint32_t base, uint32_t end,
                         emit_mov_imm32(code, 9, static_cast<uint32_t>(in.simm));
                     } else {
                         emit_ldr_gpr(code, 9, in.ra);
-                        if (in.simm != 0) {
-                            emit_mov_imm32(code, 10, static_cast<uint32_t>(in.simm));
-                            emit_u32(code, 0x0B0A0129u); // ADD W9, W9, W10
-                        }
+                        emit_add_simm32(code, 9, 9, in.simm);
                     }
                     emit_str_gpr(code, 9, in.rd);
                     break;
@@ -319,18 +449,44 @@ void PpcAotEngine::emit_arm64_blocks_for_flat(uint32_t base, uint32_t end,
                     emit_ldr_gpr(code, 10, in.rb);
                     emit_u32(code, 0x0B0A0129u); // ADD W9, W9, W10
                     emit_str_gpr(code, 9, in.rd);
+                    if (in.rc) emit_update_cr0_from_w9(code);
                     break;
                 case PpcOpcode::SUBF:
                     emit_ldr_gpr(code, 9, in.rb);
                     emit_ldr_gpr(code, 10, in.ra);
                     emit_u32(code, 0x4B0A0129u); // SUB W9, W9, W10
                     emit_str_gpr(code, 9, in.rd);
+                    if (in.rc) emit_update_cr0_from_w9(code);
                     break;
                 case PpcOpcode::MULLW:
                     emit_ldr_gpr(code, 9, in.ra);
                     emit_ldr_gpr(code, 10, in.rb);
                     emit_u32(code, 0x1B0A7D29u); // MUL W9, W9, W10
                     emit_str_gpr(code, 9, in.rd);
+                    if (in.rc) emit_update_cr0_from_w9(code);
+                    break;
+                case PpcOpcode::MULHW:
+                    emit_ldr_gpr(code, 9, in.ra);
+                    emit_ldr_gpr(code, 10, in.rb);
+                    emit_u32(code, 0x9B2A7D29u); // SMULL X9, W9, W10
+                    emit_u32(code, 0xD360FD29u); // LSR X9, X9, #32
+                    emit_str_gpr(code, 9, in.rd);
+                    if (in.rc) emit_update_cr0_from_w9(code);
+                    break;
+                case PpcOpcode::MULHWU:
+                    emit_ldr_gpr(code, 9, in.ra);
+                    emit_ldr_gpr(code, 10, in.rb);
+                    emit_u32(code, 0x9BAA7D29u); // UMULL X9, W9, W10
+                    emit_u32(code, 0xD360FD29u); // LSR X9, X9, #32
+                    emit_str_gpr(code, 9, in.rd);
+                    if (in.rc) emit_update_cr0_from_w9(code);
+                    break;
+                case PpcOpcode::DIVWU:
+                    emit_ldr_gpr(code, 9, in.ra);
+                    emit_ldr_gpr(code, 10, in.rb);
+                    emit_u32(code, 0x1ACA0929u); // UDIV W9, W9, W10 (returns 0 on /0 per ARMv8 spec!)
+                    emit_str_gpr(code, 9, in.rd);
+                    if (in.rc) emit_update_cr0_from_w9(code);
                     break;
                 case PpcOpcode::MULLI:
                     emit_ldr_gpr(code, 9, in.ra);
@@ -340,8 +496,33 @@ void PpcAotEngine::emit_arm64_blocks_for_flat(uint32_t base, uint32_t end,
                     break;
                 case PpcOpcode::NEG:
                     emit_ldr_gpr(code, 9, in.ra);
-                    emit_u32(code, 0x4B0903E9u); // NEG W9, W9 (SUB W9, WZR, W9)
+                    emit_u32(code, 0x4B0903E9u); // NEG W9, W9
                     emit_str_gpr(code, 9, in.rd);
+                    if (in.rc) emit_update_cr0_from_w9(code);
+                    break;
+                case PpcOpcode::CMP:
+                    emit_ldr_gpr(code, 9, in.ra);
+                    emit_ldr_gpr(code, 10, in.rb);
+                    emit_u32(code, 0x6B0A013Fu); // CMP W9, W10
+                    emit_set_cr_from_flags(code, in.crfd, false);
+                    break;
+                case PpcOpcode::CMPI:
+                    emit_ldr_gpr(code, 9, in.ra);
+                    emit_mov_imm32(code, 10, static_cast<uint32_t>(in.simm));
+                    emit_u32(code, 0x6B0A013Fu); // CMP W9, W10
+                    emit_set_cr_from_flags(code, in.crfd, false);
+                    break;
+                case PpcOpcode::CMPL:
+                    emit_ldr_gpr(code, 9, in.ra);
+                    emit_ldr_gpr(code, 10, in.rb);
+                    emit_u32(code, 0x6B0A013Fu); // CMP W9, W10
+                    emit_set_cr_from_flags(code, in.crfd, true);
+                    break;
+                case PpcOpcode::CMPLI:
+                    emit_ldr_gpr(code, 9, in.ra);
+                    emit_mov_imm32(code, 10, in.uimm);
+                    emit_u32(code, 0x6B0A013Fu); // CMP W9, W10
+                    emit_set_cr_from_flags(code, in.crfd, true);
                     break;
                 case PpcOpcode::OR:
                     emit_ldr_gpr(code, 9, in.rd);
@@ -350,18 +531,21 @@ void PpcAotEngine::emit_arm64_blocks_for_flat(uint32_t base, uint32_t end,
                         emit_u32(code, 0x2A0A0129u); // ORR W9, W9, W10
                     }
                     emit_str_gpr(code, 9, in.ra);
+                    if (in.rc) emit_update_cr0_from_w9(code);
                     break;
                 case PpcOpcode::ORC:
                     emit_ldr_gpr(code, 9, in.rd);
                     emit_ldr_gpr(code, 10, in.rb);
                     emit_u32(code, 0x2A2A0129u); // ORN W9, W9, W10
                     emit_str_gpr(code, 9, in.ra);
+                    if (in.rc) emit_update_cr0_from_w9(code);
                     break;
                 case PpcOpcode::XOR:
                     emit_ldr_gpr(code, 9, in.rd);
                     emit_ldr_gpr(code, 10, in.rb);
                     emit_u32(code, 0x4A0A0129u); // EOR W9, W9, W10
                     emit_str_gpr(code, 9, in.ra);
+                    if (in.rc) emit_update_cr0_from_w9(code);
                     break;
                 case PpcOpcode::AND:
                     emit_ldr_gpr(code, 9, in.rd);
@@ -370,12 +554,28 @@ void PpcAotEngine::emit_arm64_blocks_for_flat(uint32_t base, uint32_t end,
                         emit_u32(code, 0x0A0A0129u); // AND W9, W9, W10
                     }
                     emit_str_gpr(code, 9, in.ra);
+                    if (in.rc) emit_update_cr0_from_w9(code);
+                    break;
+                case PpcOpcode::ANDI_RC:
+                    emit_ldr_gpr(code, 9, in.rd);
+                    emit_mov_imm32(code, 10, in.uimm);
+                    emit_u32(code, 0x0A0A0129u); // AND W9, W9, W10
+                    emit_str_gpr(code, 9, in.ra);
+                    emit_update_cr0_from_w9(code);
+                    break;
+                case PpcOpcode::ANDIS_RC:
+                    emit_ldr_gpr(code, 9, in.rd);
+                    emit_mov_imm32(code, 10, in.uimm << 16);
+                    emit_u32(code, 0x0A0A0129u); // AND W9, W9, W10
+                    emit_str_gpr(code, 9, in.ra);
+                    emit_update_cr0_from_w9(code);
                     break;
                 case PpcOpcode::ANDC:
                     emit_ldr_gpr(code, 9, in.rd);
                     emit_ldr_gpr(code, 10, in.rb);
                     emit_u32(code, 0x0A2A0129u); // BIC W9, W9, W10
                     emit_str_gpr(code, 9, in.ra);
+                    if (in.rc) emit_update_cr0_from_w9(code);
                     break;
                 case PpcOpcode::NOR:
                     emit_ldr_gpr(code, 9, in.rd);
@@ -383,8 +583,9 @@ void PpcAotEngine::emit_arm64_blocks_for_flat(uint32_t base, uint32_t end,
                         emit_ldr_gpr(code, 10, in.rb);
                         emit_u32(code, 0x2A0A0129u); // ORR W9, W9, W10
                     }
-                    emit_u32(code, 0x2A2903E9u); // MVN W9, W9 (ORN W9, WZR, W9)
+                    emit_u32(code, 0x2A2903E9u); // MVN W9, W9
                     emit_str_gpr(code, 9, in.ra);
+                    if (in.rc) emit_update_cr0_from_w9(code);
                     break;
                 case PpcOpcode::ORI:
                     if (!(in.rd == 0 && in.ra == 0 && in.uimm == 0)) {
@@ -424,24 +625,42 @@ void PpcAotEngine::emit_arm64_blocks_for_flat(uint32_t base, uint32_t end,
                     emit_ldr_gpr(code, 9, in.rd);
                     emit_u32(code, 0x13001D29u); // SXTB W9, W9
                     emit_str_gpr(code, 9, in.ra);
+                    if (in.rc) emit_update_cr0_from_w9(code);
                     break;
                 case PpcOpcode::EXTSH:
                     emit_ldr_gpr(code, 9, in.rd);
                     emit_u32(code, 0x13003D29u); // SXTH W9, W9
                     emit_str_gpr(code, 9, in.ra);
+                    if (in.rc) emit_update_cr0_from_w9(code);
                     break;
                 case PpcOpcode::CNTLZW:
                     emit_ldr_gpr(code, 9, in.rd);
                     emit_u32(code, 0x5AC01129u); // CLZ W9, W9
                     emit_str_gpr(code, 9, in.ra);
+                    if (in.rc) emit_update_cr0_from_w9(code);
+                    break;
+                case PpcOpcode::SLW:
+                    emit_ldr_gpr(code, 9, in.rd);
+                    emit_ldr_gpr(code, 10, in.rb);
+                    emit_u32(code, 0x1200154Au); // AND W10, W10, #0x3F
+                    emit_u32(code, 0x9ACA2129u); // LSLV X9, X9, X10 (bit-exact PPC 0 for sh>=32!)
+                    emit_str_gpr(code, 9, in.ra);
+                    if (in.rc) emit_update_cr0_from_w9(code);
+                    break;
+                case PpcOpcode::SRW:
+                    emit_ldr_gpr(code, 9, in.rd);
+                    emit_ldr_gpr(code, 10, in.rb);
+                    emit_u32(code, 0x1200154Au); // AND W10, W10, #0x3F
+                    emit_u32(code, 0x9ACA2529u); // LSRV X9, X9, X10 (bit-exact PPC 0 for sh>=32!)
+                    emit_str_gpr(code, 9, in.ra);
+                    if (in.rc) emit_update_cr0_from_w9(code);
                     break;
                 case PpcOpcode::RLWINM: {
                     emit_ldr_gpr(code, 9, in.rd);
                     const uint32_t sh = in.sh & 31u;
                     if (sh != 0u) {
                         const uint32_t ror_amt = 32u - sh;
-                        // EXTR W9, W9, W9, #ror_amt  (ROR W9, W9, #ror_amt)
-                        emit_u32(code, 0x13890129u | (ror_amt << 10));
+                        emit_u32(code, 0x13890129u | (ror_amt << 10)); // ROR W9, W9, #ror_amt
                     }
                     const uint32_t mask = ppc_mask_only(in.mb, in.me);
                     if (mask != 0xFFFFFFFFu) {
@@ -449,6 +668,24 @@ void PpcAotEngine::emit_arm64_blocks_for_flat(uint32_t base, uint32_t end,
                         emit_u32(code, 0x0A0A0129u); // AND W9, W9, W10
                     }
                     emit_str_gpr(code, 9, in.ra);
+                    if (in.rc) emit_update_cr0_from_w9(code);
+                    break;
+                }
+                case PpcOpcode::RLWIMI: {
+                    emit_ldr_gpr(code, 9, in.rd);
+                    const uint32_t sh = in.sh & 31u;
+                    if (sh != 0u) {
+                        const uint32_t ror_amt = 32u - sh;
+                        emit_u32(code, 0x13890129u | (ror_amt << 10)); // ROR W9, W9, #ror_amt
+                    }
+                    const uint32_t mask = ppc_mask_only(in.mb, in.me);
+                    emit_mov_imm32(code, 10, mask);
+                    emit_u32(code, 0x0A0A0129u); // AND W9, W9, W10
+                    emit_ldr_gpr(code, 11, in.ra);
+                    emit_u32(code, 0x0A2A016Bu); // BIC W11, W11, W10
+                    emit_u32(code, 0x2A0B0129u); // ORR W9, W9, W11
+                    emit_str_gpr(code, 9, in.ra);
+                    if (in.rc) emit_update_cr0_from_w9(code);
                     break;
                 }
                 case PpcOpcode::MFSPR:
@@ -578,6 +815,12 @@ void PpcAotEngine::emit_arm64_blocks_for_flat(uint32_t base, uint32_t end,
                     emit_u32(code, 0x1E60C000u); // FABS D0, D0
                     emit_str_fpr(code, 0, in.rd);
                     break;
+                case PpcOpcode::FRSP:
+                    emit_ldr_fpr(code, 0, in.rb);
+                    emit_u32(code, 0x1E624000u); // FCVT S0, D0
+                    emit_u32(code, 0x1E22C000u); // FCVT D0, S0
+                    emit_str_fpr(code, 0, in.rd);
+                    break;
                 case PpcOpcode::FADD:
                 case PpcOpcode::FADDS:
                     emit_ldr_fpr(code, 0, in.ra);
@@ -629,14 +872,181 @@ void PpcAotEngine::emit_arm64_blocks_for_flat(uint32_t base, uint32_t end,
                     if (in.op == PpcOpcode::FMSUBS) { emit_u32(code, 0x1E624000u); emit_u32(code, 0x1E22C000u); }
                     emit_str_fpr(code, 0, in.rd);
                     break;
+                // Native ARM64 NEON 128-bit V.2D Paired-Single SIMD (accelerates MK8 & SM3DW Nintendo sead/agl 3D math!)
+                case PpcOpcode::PS_MR:
+                    emit_ldr_ps(code, 0, in.rb);
+                    emit_str_ps(code, 0, in.rd);
+                    break;
+                case PpcOpcode::PS_NEG:
+                    emit_ldr_ps(code, 0, in.rb);
+                    emit_u32(code, 0x6EE0F800u); // FNEG V0.2D, V0.2D
+                    emit_str_ps(code, 0, in.rd);
+                    break;
+                case PpcOpcode::PS_ABS:
+                    emit_ldr_ps(code, 0, in.rb);
+                    emit_u32(code, 0x4EE0F800u); // FABS V0.2D, V0.2D
+                    emit_str_ps(code, 0, in.rd);
+                    break;
+                case PpcOpcode::PS_ADD:
+                    emit_ldr_ps(code, 0, in.ra);
+                    emit_ldr_ps(code, 1, in.rb);
+                    emit_u32(code, 0x4E61D400u); // FADD V0.2D, V0.2D, V1.2D
+                    emit_str_ps(code, 0, in.rd);
+                    break;
+                case PpcOpcode::PS_SUB:
+                    emit_ldr_ps(code, 0, in.ra);
+                    emit_ldr_ps(code, 1, in.rb);
+                    emit_u32(code, 0x4EE1D400u); // FSUB V0.2D, V0.2D, V1.2D
+                    emit_str_ps(code, 0, in.rd);
+                    break;
+                case PpcOpcode::PS_MUL:
+                    emit_ldr_ps(code, 0, in.ra);
+                    emit_ldr_ps(code, 1, in.rc_reg);
+                    emit_u32(code, 0x6E61DC00u); // FMUL V0.2D, V0.2D, V1.2D
+                    emit_str_ps(code, 0, in.rd);
+                    break;
+                case PpcOpcode::PS_MADD:
+                    emit_ldr_ps(code, 0, in.ra);
+                    emit_ldr_ps(code, 1, in.rc_reg);
+                    emit_ldr_ps(code, 2, in.rb);
+                    emit_u32(code, 0x4E61CC02u); // FMLA V2.2D, V0.2D, V1.2D
+                    emit_str_ps(code, 2, in.rd);
+                    break;
+                case PpcOpcode::PS_MSUB:
+                    emit_ldr_ps(code, 0, in.ra);
+                    emit_ldr_ps(code, 1, in.rc_reg);
+                    emit_ldr_ps(code, 2, in.rb);
+                    emit_u32(code, 0x6EE0F842u); // FNEG V2.2D, V2.2D
+                    emit_u32(code, 0x4E61CC02u); // FMLA V2.2D, V0.2D, V1.2D
+                    emit_str_ps(code, 2, in.rd);
+                    break;
+                case PpcOpcode::PS_MADDS0:
+                    emit_ldr_ps(code, 0, in.ra);
+                    emit_ldr_ps(code, 1, in.rc_reg);
+                    emit_u32(code, 0x4E080421u); // DUP V1.2D, V1.D[0]
+                    emit_ldr_ps(code, 2, in.rb);
+                    emit_u32(code, 0x4E61CC02u); // FMLA V2.2D, V0.2D, V1.2D
+                    emit_str_ps(code, 2, in.rd);
+                    break;
+                case PpcOpcode::PS_MADDS1:
+                    emit_ldr_ps(code, 0, in.ra);
+                    emit_ldr_ps(code, 1, in.rc_reg);
+                    emit_u32(code, 0x4E180421u); // DUP V1.2D, V1.D[1]
+                    emit_ldr_ps(code, 2, in.rb);
+                    emit_u32(code, 0x4E61CC02u); // FMLA V2.2D, V0.2D, V1.2D
+                    emit_str_ps(code, 2, in.rd);
+                    break;
+                case PpcOpcode::PS_MERGE00:
+                    emit_ldr_ps(code, 0, in.ra);
+                    emit_ldr_ps(code, 1, in.rb);
+                    emit_u32(code, 0x4EC13800u); // ZIP1 V0.2D, V0.2D, V1.2D
+                    emit_str_ps(code, 0, in.rd);
+                    break;
+                case PpcOpcode::PS_MERGE11:
+                    emit_ldr_ps(code, 0, in.ra);
+                    emit_ldr_ps(code, 1, in.rb);
+                    emit_u32(code, 0x4EC17800u); // ZIP2 V0.2D, V0.2D, V1.2D
+                    emit_str_ps(code, 0, in.rd);
+                    break;
+                case PpcOpcode::PS_MERGE10:
+                    emit_ldr_ps(code, 0, in.ra);
+                    emit_ldr_ps(code, 1, in.rb);
+                    emit_u32(code, 0x6E014000u); // EXT V0.16B, V0.16B, V1.16B, #8
+                    emit_str_ps(code, 0, in.rd);
+                    break;
+                case PpcOpcode::PS_MERGE01:
+                    emit_ldr_fpr(code, 0, in.ra);
+                    emit_ldr_fpr_ps1(code, 1, in.rb);
+                    emit_str_fpr(code, 0, in.rd);
+                    emit_str_fpr_ps1(code, 1, in.rd);
+                    break;
                 default:
                     break;
             }
         }
 
-        // Normal block exit: return len in W0
-        emit_mov_imm32(code, 0, static_cast<uint32_t>(len));
-        emit_u32(code, 0xD65F03C0u); // RET
+        // Emit native block terminator (Self-Looping BC, regular BC, direct B, BLR, or fall-through!)
+        const uint32_t fallthrough_pc = insns[i].addr + static_cast<uint32_t>(total_len << 2);
+        if (has_term) {
+            const auto& term = insns[i + body_len];
+            if (term.op == PpcOpcode::B) {
+                emit_mov_imm32(code, 9, term.branch_target);
+                emit_u32(code, 0xB9000069u); // STR W9, [X3] (*out_next_pc = target)
+                emit_mov_imm32(code, 0, static_cast<uint32_t>(total_len));
+                emit_u32(code, 0xD65F03C0u); // RET
+            } else if (term.op == PpcOpcode::BCLR) {
+                emit_ldr_ctx32(code, 9, OFF_LR);
+                emit_u32(code, 0x121E7529u); // AND W9, W9, #~3
+                emit_u32(code, 0xB9000069u); // STR W9, [X3]
+                emit_mov_imm32(code, 0, static_cast<uint32_t>(total_len));
+                emit_u32(code, 0xD65F03C0u); // RET
+            } else {
+                // Conditional branch BC (either native self-looping tight loop or direct exit!)
+                size_t ctr_fail_br = SIZE_MAX;
+                size_t cr_fail_br = SIZE_MAX;
+                if ((term.bo & 0x04u) == 0u) {
+                    emit_ldr_ctx32(code, 9, OFF_CTR);
+                    emit_u32(code, 0x51000529u); // SUB W9, W9, #1
+                    emit_str_ctx32(code, 9, OFF_CTR);
+                    ctr_fail_br = code.size();
+                    // If (bo & 2) != 0 -> branch taken if CTR==0 -> fail (not_taken) if CBNZ W9
+                    // Else (BDNZ)      -> branch taken if CTR!=0 -> fail (not_taken) if CBZ W9
+                    emit_u32(code, ((term.bo & 0x02u) != 0u) ? 0x35000009u : 0x34000009u);
+                }
+                if ((term.bo & 0x10u) == 0u) {
+                    const uint32_t bit_pos = 31u - (term.bi & 31u);
+                    emit_ldr_ctx32(code, 10, OFF_CR);
+                    cr_fail_br = code.size();
+                    // If (bo & 8) != 0 -> branch taken if bit==1 -> fail if TBZ (0x36)
+                    // Else             -> branch taken if bit==0 -> fail if TBNZ (0x37)
+                    const uint32_t base_op = ((term.bo & 0x08u) != 0u) ? 0x3600000Au : 0x3700000Au;
+                    emit_u32(code, base_op | (bit_pos << 19));
+                }
+
+                // Taken path!
+                if (is_self_loop) {
+                    emit_add_simm32(code, 4, 4, static_cast<int32_t>(total_len));
+                    emit_u32(code, 0x6B02009Fu); // CMP W4, W2 (compare total_ran vs max_budget)
+                    const int32_t rel_top = static_cast<int32_t>(loop_top_idx) - static_cast<int32_t>(code.size());
+                    emit_u32(code, 0x54000003u | ((static_cast<uint32_t>(rel_top) & 0x7FFFFu) << 5)); // B.LO loop_top
+                    // Budget exhausted -> exit back to C++ at loop_head PC so thread quantum & stop_flag stay responsive
+                    emit_mov_imm32(code, 9, insns[i].addr);
+                    emit_u32(code, 0xB9000069u); // STR W9, [X3]
+                    emit_u32(code, 0x2A0403E0u); // MOV W0, W4
+                    emit_u32(code, 0xD65F03C0u); // RET
+                } else {
+                    emit_mov_imm32(code, 9, term.branch_target);
+                    emit_u32(code, 0xB9000069u); // STR W9, [X3]
+                    emit_mov_imm32(code, 0, static_cast<uint32_t>(total_len));
+                    emit_u32(code, 0xD65F03C0u); // RET
+                }
+
+                // Not-taken path!
+                const size_t not_taken_idx = code.size();
+                if (ctr_fail_br != SIZE_MAX) {
+                    const int32_t rel = static_cast<int32_t>(not_taken_idx) - static_cast<int32_t>(ctr_fail_br);
+                    code[ctr_fail_br] |= (static_cast<uint32_t>(rel) & 0x7FFFFu) << 5;
+                }
+                if (cr_fail_br != SIZE_MAX) {
+                    const int32_t rel = static_cast<int32_t>(not_taken_idx) - static_cast<int32_t>(cr_fail_br);
+                    code[cr_fail_br] |= (static_cast<uint32_t>(rel) & 0x3FFFu) << 5;
+                }
+                emit_mov_imm32(code, 9, fallthrough_pc);
+                emit_u32(code, 0xB9000069u); // STR W9, [X3]
+                if (is_self_loop) {
+                    emit_add_simm32(code, 0, 4, static_cast<int32_t>(total_len)); // W0 = W4 + total_len
+                } else {
+                    emit_mov_imm32(code, 0, static_cast<uint32_t>(total_len));
+                }
+                emit_u32(code, 0xD65F03C0u); // RET
+            }
+        } else {
+            // Normal straight-line block exit: write fallthrough_pc and return total_len in W0
+            emit_mov_imm32(code, 9, fallthrough_pc);
+            emit_u32(code, 0xB9000069u); // STR W9, [X3]
+            emit_mov_imm32(code, 0, static_cast<uint32_t>(total_len));
+            emit_u32(code, 0xD65F03C0u); // RET
+        }
 
         // Emit deduplicated bailout stubs for any fastmem checks
         uint32_t last_done = UINT32_MAX;
@@ -645,7 +1055,13 @@ void PpcAotEngine::emit_arm64_blocks_for_flat(uint32_t base, uint32_t end,
             size_t stub_idx = last_stub_idx;
             if (p.done_count != last_done) {
                 stub_idx = code.size();
-                emit_mov_imm32(code, 0, p.done_count);
+                emit_mov_imm32(code, 9, insns[i].addr + (p.done_count << 2));
+                emit_u32(code, 0xB9000069u); // STR W9, [X3] (*out_next_pc = bailing_pc)
+                if (is_self_loop) {
+                    emit_add_simm32(code, 0, 4, static_cast<int32_t>(p.done_count)); // W0 = W4 + done_count
+                } else {
+                    emit_mov_imm32(code, 0, p.done_count);
+                }
                 emit_u32(code, 0xD65F03C0u); // RET
                 last_done = p.done_count;
                 last_stub_idx = stub_idx;
@@ -672,7 +1088,7 @@ void PpcAotEngine::emit_arm64_blocks_for_flat(uint32_t base, uint32_t end,
         report_.native_arm64_blocks++;
         report_.used_native_arm64_codegen = true;
 
-        i += len;
+        i += total_len;
     }
 
     if (slab.used > 0) {
@@ -707,11 +1123,11 @@ AotCompilationReport PpcAotEngine::compile_module(const RpxModule& mod, const Pp
 
     for (const auto& imp : mod.imports) {
         if (!imp.is_data) {
-            imports_by_addr_[imp.stub_vaddr] = imp;
+            imports_by_addr_[imp.stub_vaddr] = ResolvedImport{imp, nullptr, false};
             min_import_va_ = std::min(min_import_va_, imp.stub_vaddr);
             max_import_va_ = std::max(max_import_va_, imp.stub_vaddr);
             if (imp.original_vaddr != 0) {
-                imports_by_addr_[imp.original_vaddr] = imp;
+                imports_by_addr_[imp.original_vaddr] = ResolvedImport{imp, nullptr, false};
                 min_import_va_ = std::min(min_import_va_, imp.original_vaddr);
                 max_import_va_ = std::max(max_import_va_, imp.original_vaddr);
             }
@@ -727,9 +1143,8 @@ AotCompilationReport PpcAotEngine::compile_module(const RpxModule& mod, const Pp
         cf.start_addr = src_fn.start_addr;
         cf.end_addr = src_fn.end_addr;
         cf.insns = src_fn.instructions;
-        for (size_t i = 0; i < cf.insns.size(); ++i) {
-            cf.addr_to_index[cf.insns[i].addr] = i;
-            if (cf.insns[i].op == PpcOpcode::Unknown) {
+        for (const auto& ins : cf.insns) {
+            if (ins.op == PpcOpcode::Unknown) {
                 report_.unsupported_opcodes++;
             }
         }
@@ -788,11 +1203,11 @@ AotCompilationReport PpcAotEngine::compile_module(const RpxModule& mod, const Pp
 void PpcAotEngine::append_module(const RpxModule& mod, const PpcProgramCfg& cfg) {
     for (const auto& imp : mod.imports) {
         if (!imp.is_data) {
-            imports_by_addr_[imp.stub_vaddr] = imp;
+            imports_by_addr_[imp.stub_vaddr] = ResolvedImport{imp, nullptr, false};
             min_import_va_ = std::min(min_import_va_, imp.stub_vaddr);
             max_import_va_ = std::max(max_import_va_, imp.stub_vaddr);
             if (imp.original_vaddr != 0) {
-                imports_by_addr_[imp.original_vaddr] = imp;
+                imports_by_addr_[imp.original_vaddr] = ResolvedImport{imp, nullptr, false};
                 min_import_va_ = std::min(min_import_va_, imp.original_vaddr);
                 max_import_va_ = std::max(max_import_va_, imp.original_vaddr);
             }
@@ -807,9 +1222,6 @@ void PpcAotEngine::append_module(const RpxModule& mod, const PpcProgramCfg& cfg)
         cf.start_addr = src_fn.start_addr;
         cf.end_addr = src_fn.end_addr;
         cf.insns = src_fn.instructions;
-        for (size_t i = 0; i < cf.insns.size(); ++i) {
-            cf.addr_to_index[cf.insns[i].addr] = i;
-        }
         if (cf.start_addr < cf.end_addr) {
             min_code = std::min(min_code, cf.start_addr);
             max_code = std::max(max_code, cf.end_addr);
@@ -1595,7 +2007,11 @@ void PpcAotEngine::exec_single(const PpcInsn& in, PpcCpuState& ctx, GuestMemory&
         }
         case PpcOpcode::DCBZ: {
             const uint32_t ea = (ra0(in.ra) + ctx.gpr[in.rb]) & ~31u;
-            for (uint32_t i = 0; i < 32; i += 4) mem.write32(ea + i, 0);
+            if (uint8_t* p = mem.translate(ea, 32u)) [[likely]] {
+                std::memset(p, 0, 32u);
+            } else {
+                for (uint32_t i = 0; i < 32; i += 4) mem.write32(ea + i, 0);
+            }
             break;
         }
 
@@ -1605,7 +2021,13 @@ void PpcAotEngine::exec_single(const PpcInsn& in, PpcCpuState& ctx, GuestMemory&
                 ctx.lr = in.addr + 4;
                 if (in.branch_target >= min_import_va_ && in.branch_target <= max_import_va_) {
                     if (auto imp_it = imports_by_addr_.find(in.branch_target); imp_it != imports_by_addr_.end()) {
-                        os.call_hle(imp_it->second.module_name, imp_it->second.symbol_name, ctx, mem);
+                        auto& ri = imp_it->second;
+                        if (!ri.handler_resolved) {
+                            ri.cached_handler = os.resolve_hle_handler(ri.sym.module_name, ri.sym.symbol_name);
+                            ri.handler_resolved = true;
+                        }
+                        os.call_hle_resolved(static_cast<const CafeOsRuntime::HleHandler*>(ri.cached_handler),
+                                             ri.sym.module_name, ri.sym.symbol_name, ctx, mem);
                         next_pc = in.addr + 4;
                         return;
                     }
@@ -1645,7 +2067,13 @@ void PpcAotEngine::exec_single(const PpcInsn& in, PpcCpuState& ctx, GuestMemory&
                     return;
                 }
                 if (auto imp_it = imports_by_addr_.find(target); imp_it != imports_by_addr_.end()) {
-                    os.call_hle(imp_it->second.module_name, imp_it->second.symbol_name, ctx, mem);
+                    auto& ri = imp_it->second;
+                    if (!ri.handler_resolved) {
+                        ri.cached_handler = os.resolve_hle_handler(ri.sym.module_name, ri.sym.symbol_name);
+                        ri.handler_resolved = true;
+                    }
+                    os.call_hle_resolved(static_cast<const CafeOsRuntime::HleHandler*>(ri.cached_handler),
+                                         ri.sym.module_name, ri.sym.symbol_name, ctx, mem);
                     next_pc = ctx.lr;
                     return;
                 }
@@ -1670,7 +2098,7 @@ void PpcAotEngine::register_dynamic_import(uint32_t addr, const std::string& mod
     sym.stub_vaddr = addr;
     sym.original_vaddr = addr;
     sym.is_data = false;
-    imports_by_addr_[addr] = std::move(sym);
+    imports_by_addr_[addr] = ResolvedImport{std::move(sym), nullptr, false};
     min_import_va_ = std::min(min_import_va_, addr);
     max_import_va_ = std::max(max_import_va_, addr);
 }
@@ -1689,7 +2117,7 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
     void* const* flat_arm64_ptr = flat_arm64_entries_.data();
     uint8_t* const* page_tbl = mem.page_table();
     size_t last_rpl_seg = 0;
-    using NativeBlockFn = uint32_t (*)(PpcCpuState*, uint8_t* const*);
+    using NativeBlockFn = uint32_t (*)(PpcCpuState*, uint8_t* const*, uint32_t, uint32_t*);
 
     while (steps < max_steps) {
         if ((steps & 4095u) == 0 && stop_flag && stop_flag->load(std::memory_order_relaxed)) {
@@ -1706,8 +2134,6 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
         }
 
         // Cooperative time-slicing & yield switching between guest Cafe OS threads.
-        // MainThread gets 65K insns; worker threads get 65K normally, or 256K when MainThread is pacing in GX2 swaps
-        // (so SM3DW's SceneInitThread loads fast during blank VSync frames without starving ASA's MainThread during boot!).
         const uint32_t quantum = (os.active_thread_va() == 0xE0001000u)
             ? 65536u
             : ((os.diagnostics().gx2_swaps > 0) ? 262144u : 16384u);
@@ -1722,8 +2148,19 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
         if (pc >= flat_base_ && pc < flat_end_) [[likely]] {
             const size_t slot = static_cast<size_t>((pc - flat_base_) >> 2);
             const uint8_t flag = flat_flags_ptr[slot];
-            if (flag == 1u) [[likely]] {
-                uint32_t next_pc = pc + 4;
+            if (flag == 2u) [[likely]] {
+                auto native_fn = reinterpret_cast<NativeBlockFn>(flat_arm64_ptr[slot]);
+                const uint32_t budget = static_cast<uint32_t>(std::min<uint64_t>(4096u, max_steps - steps));
+                uint32_t next_pc = pc;
+                const uint32_t ran = native_fn(&ctx, page_tbl, budget, &next_pc);
+                if (ran > 0u) [[likely]] {
+                    ctx.pc = next_pc;
+                    ctx.instructions_executed += ran;
+                    steps += ran;
+                    slice_steps += ran;
+                    continue;
+                }
+                // Immediate bailout on first instruction (e.g. unmapped/page-crossing fastmem): fall through to exact C++ path
                 bool returned = false;
                 exec_single(flat_insns_ptr[slot], ctx, mem, os, next_pc, returned);
                 ctx.pc = next_pc;
@@ -1731,17 +2168,7 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
                 steps++;
                 slice_steps++;
                 continue;
-            } else if (flag == 2u) {
-                auto native_fn = reinterpret_cast<NativeBlockFn>(flat_arm64_ptr[slot]);
-                const uint32_t ran = native_fn(&ctx, page_tbl);
-                if (ran > 0u) {
-                    ctx.pc = pc + (ran << 2);
-                    ctx.instructions_executed += ran;
-                    steps += ran;
-                    slice_steps += ran;
-                    continue;
-                }
-                // Immediate bailout on first instruction (e.g. unmapped/page-crossing fastmem): fall through to exact C++ path
+            } else if (flag == 1u) {
                 uint32_t next_pc = pc + 4;
                 bool returned = false;
                 exec_single(flat_insns_ptr[slot], ctx, mem, os, next_pc, returned);
@@ -1773,8 +2200,18 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
                 const auto& seg = rpl_segments_[hit_idx];
                 const size_t slot = static_cast<size_t>((pc - seg.base) >> 2);
                 const uint8_t flag = seg.flags[slot];
-                if (flag == 1u) {
-                    uint32_t next_pc = pc + 4;
+                if (flag == 2u) {
+                    auto native_fn = reinterpret_cast<NativeBlockFn>(seg.arm64_entries[slot]);
+                    const uint32_t budget = static_cast<uint32_t>(std::min<uint64_t>(4096u, max_steps - steps));
+                    uint32_t next_pc = pc;
+                    const uint32_t ran = native_fn(&ctx, page_tbl, budget, &next_pc);
+                    if (ran > 0u) [[likely]] {
+                        ctx.pc = next_pc;
+                        ctx.instructions_executed += ran;
+                        steps += ran;
+                        slice_steps += ran;
+                        continue;
+                    }
                     bool returned = false;
                     exec_single(seg.insns[slot], ctx, mem, os, next_pc, returned);
                     ctx.pc = next_pc;
@@ -1782,16 +2219,7 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
                     steps++;
                     slice_steps++;
                     continue;
-                } else if (flag == 2u) {
-                    auto native_fn = reinterpret_cast<NativeBlockFn>(seg.arm64_entries[slot]);
-                    const uint32_t ran = native_fn(&ctx, page_tbl);
-                    if (ran > 0u) {
-                        ctx.pc = pc + (ran << 2);
-                        ctx.instructions_executed += ran;
-                        steps += ran;
-                        slice_steps += ran;
-                        continue;
-                    }
+                } else if (flag == 1u) {
                     uint32_t next_pc = pc + 4;
                     bool returned = false;
                     exec_single(seg.insns[slot], ctx, mem, os, next_pc, returned);
@@ -1807,7 +2235,13 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
         // Check Cafe OS import trampoline only when PC falls inside the import VA range
         if (pc >= min_import_va_ && pc <= max_import_va_) {
             if (auto imp_it = imports_by_addr_.find(pc); imp_it != imports_by_addr_.end()) {
-                os.call_hle(imp_it->second.module_name, imp_it->second.symbol_name, ctx, mem);
+                auto& ri = imp_it->second;
+                if (!ri.handler_resolved) {
+                    ri.cached_handler = os.resolve_hle_handler(ri.sym.module_name, ri.sym.symbol_name);
+                    ri.handler_resolved = true;
+                }
+                os.call_hle_resolved(static_cast<const CafeOsRuntime::HleHandler*>(ri.cached_handler),
+                                     ri.sym.module_name, ri.sym.symbol_name, ctx, mem);
                 ctx.pc = ctx.lr;
                 steps++;
                 slice_steps++;
@@ -1826,7 +2260,7 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
             return VoidResult::err(msg);
         }
 
-        // Fallback O(log N) lookup for dynamic RPL modules or dynamically generated guest code
+        // Fallback O(log N) lookup for dynamically generated guest code
         PpcInsn in{};
         bool found_compiled = false;
         if (!funcs_.empty()) {
@@ -1838,9 +2272,6 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
                     const size_t direct_idx = static_cast<size_t>((pc - it->start_addr) >> 2);
                     if (direct_idx < it->insns.size() && it->insns[direct_idx].addr == pc) {
                         in = it->insns[direct_idx];
-                        found_compiled = true;
-                    } else if (auto idx_it = it->addr_to_index.find(pc); idx_it != it->addr_to_index.end()) {
-                        in = it->insns[idx_it->second];
                         found_compiled = true;
                     }
                 }
@@ -1888,12 +2319,31 @@ void PpcAotEngine::execute_callback(uint32_t entry_addr, PpcCpuState& sub_ctx, G
     uint64_t steps = 0;
     const PpcInsn* flat_insns_ptr = flat_insns_.data();
     const uint8_t* flat_flags_ptr = flat_flags_.data();
+    void* const* flat_arm64_ptr = flat_arm64_entries_.data();
+    uint8_t* const* page_tbl = mem.page_table();
+    using NativeBlockFn = uint32_t (*)(PpcCpuState*, uint8_t* const*, uint32_t, uint32_t*);
     while (steps < max_steps && !sub_ctx.halted && sub_ctx.pc != RETURN_SENTINEL_LR) {
         if ((steps & 4095u) == 0 && stop_flag && stop_flag->load(std::memory_order_relaxed)) break;
         const uint32_t pc = sub_ctx.pc;
         if (pc >= flat_base_ && pc < flat_end_) [[likely]] {
             const size_t slot = static_cast<size_t>((pc - flat_base_) >> 2);
-            if (flat_flags_ptr[slot] != 0u) [[likely]] {
+            const uint8_t flag = flat_flags_ptr[slot];
+            if (flag == 2u) [[likely]] {
+                auto native_fn = reinterpret_cast<NativeBlockFn>(flat_arm64_ptr[slot]);
+                const uint32_t budget = static_cast<uint32_t>(std::min<uint64_t>(4096u, max_steps - steps));
+                uint32_t next_pc = pc;
+                const uint32_t ran = native_fn(&sub_ctx, page_tbl, budget, &next_pc);
+                if (ran > 0u) [[likely]] {
+                    sub_ctx.pc = next_pc;
+                    steps += ran;
+                    continue;
+                }
+                bool returned = false;
+                exec_single(flat_insns_ptr[slot], sub_ctx, mem, os, next_pc, returned);
+                sub_ctx.pc = next_pc;
+                steps++;
+                continue;
+            } else if (flag == 1u) {
                 uint32_t next_pc = pc + 4;
                 bool returned = false;
                 exec_single(flat_insns_ptr[slot], sub_ctx, mem, os, next_pc, returned);
@@ -1904,7 +2354,13 @@ void PpcAotEngine::execute_callback(uint32_t entry_addr, PpcCpuState& sub_ctx, G
         }
         if (pc >= min_import_va_ && pc <= max_import_va_) {
             if (auto imp_it = imports_by_addr_.find(pc); imp_it != imports_by_addr_.end()) {
-                os.call_hle(imp_it->second.module_name, imp_it->second.symbol_name, sub_ctx, mem);
+                auto& ri = imp_it->second;
+                if (!ri.handler_resolved) {
+                    ri.cached_handler = os.resolve_hle_handler(ri.sym.module_name, ri.sym.symbol_name);
+                    ri.handler_resolved = true;
+                }
+                os.call_hle_resolved(static_cast<const CafeOsRuntime::HleHandler*>(ri.cached_handler),
+                                     ri.sym.module_name, ri.sym.symbol_name, sub_ctx, mem);
                 sub_ctx.pc = sub_ctx.lr;
                 steps++;
                 continue;
@@ -1913,16 +2369,33 @@ void PpcAotEngine::execute_callback(uint32_t entry_addr, PpcCpuState& sub_ctx, G
         if (pc == 0 || pc < 0x01000000u) break;
         PpcInsn in{};
         bool found = false;
+        bool ran_native = false;
         for (const auto& seg : rpl_segments_) {
             if (pc >= seg.base && pc < seg.end) {
                 const size_t slot = static_cast<size_t>((pc - seg.base) >> 2);
-                if (seg.flags[slot] != 0u) {
+                const uint8_t flag = seg.flags[slot];
+                if (flag == 2u) {
+                    auto native_fn = reinterpret_cast<NativeBlockFn>(seg.arm64_entries[slot]);
+                    const uint32_t budget = static_cast<uint32_t>(std::min<uint64_t>(4096u, max_steps - steps));
+                    uint32_t next_pc = pc;
+                    const uint32_t ran = native_fn(&sub_ctx, page_tbl, budget, &next_pc);
+                    if (ran > 0u) {
+                        sub_ctx.pc = next_pc;
+                        steps += ran;
+                        ran_native = true;
+                        break;
+                    }
+                    in = seg.insns[slot];
+                    found = true;
+                    break;
+                } else if (flag == 1u) {
                     in = seg.insns[slot];
                     found = true;
                 }
                 break;
             }
         }
+        if (ran_native) continue;
         if (!found) {
             if (!mem.translate(pc, 4)) break;
             in = decode_ppc(mem.read32(pc), pc);

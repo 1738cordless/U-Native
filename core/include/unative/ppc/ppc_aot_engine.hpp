@@ -65,8 +65,12 @@ private:
         uint32_t start_addr = 0;
         uint32_t end_addr = 0;
         std::vector<PpcInsn> insns;
-        std::unordered_map<uint32_t, size_t> addr_to_index;
-        void* arm64_entry = nullptr; // Native ARM64 JIT/AOT leaf function pointer when available
+    };
+
+    struct ResolvedImport {
+        RpxImportSymbol sym;
+        const void* cached_handler = nullptr;
+        bool handler_resolved = false;
     };
 
     struct FlatSegment {
@@ -85,7 +89,7 @@ private:
 
     std::vector<CompiledFunc> funcs_;
     std::unordered_map<uint32_t, size_t> func_by_addr_;
-    std::unordered_map<uint32_t, RpxImportSymbol> imports_by_addr_;
+    std::unordered_map<uint32_t, ResolvedImport> imports_by_addr_;
     // O(1) flat decoded-instruction lookup table for hot main .text execution (avoids per-insn hash/binary search!)
     uint32_t flat_base_ = 0;
     uint32_t flat_end_ = 0;

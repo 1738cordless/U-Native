@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -63,6 +64,9 @@ struct AndroidVulkanImpl {
     PFN_vkDestroyPipelineLayout destroy_pipeline_layout = nullptr;
     PFN_vkCreateGraphicsPipelines create_graphics_pipelines = nullptr;
     PFN_vkDestroyPipeline destroy_pipeline = nullptr;
+    PFN_vkCreatePipelineCache create_pipeline_cache = nullptr;
+    PFN_vkDestroyPipelineCache destroy_pipeline_cache = nullptr;
+    PFN_vkGetPipelineCacheData get_pipeline_cache_data = nullptr;
     PFN_vkCreateCommandPool create_cmd_pool = nullptr;
     PFN_vkDestroyCommandPool destroy_cmd_pool = nullptr;
     PFN_vkAllocateCommandBuffers alloc_cmd_bufs = nullptr;
@@ -139,12 +143,14 @@ struct AndroidVulkanImpl {
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
     VkSampler linear_sampler = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
+    std::string pipeline_cache_path;
     VkPipeline graphics_pipeline = VK_NULL_HANDLE;
     VkPipeline additive_pipeline = VK_NULL_HANDLE;
     VkBuffer vertex_buffer = VK_NULL_HANDLE;
     VkDeviceMemory vertex_memory = VK_NULL_HANDLE;
     void* vertex_mapped = nullptr;
-    static constexpr size_t MAX_VB_VERTS = 65536;
+    static constexpr size_t MAX_VB_VERTS = 131072;
     VkBuffer staging_buffer = VK_NULL_HANDLE;
     VkDeviceMemory staging_memory = VK_NULL_HANDLE;
     void* staging_mapped = nullptr;
@@ -201,6 +207,9 @@ static bool load_device_dispatch(AndroidVulkanImpl* vk) {
     vk->destroy_pipeline_layout   = reinterpret_cast<PFN_vkDestroyPipelineLayout>(load_dev("vkDestroyPipelineLayout"));
     vk->create_graphics_pipelines = reinterpret_cast<PFN_vkCreateGraphicsPipelines>(load_dev("vkCreateGraphicsPipelines"));
     vk->destroy_pipeline          = reinterpret_cast<PFN_vkDestroyPipeline>(load_dev("vkDestroyPipeline"));
+    vk->create_pipeline_cache     = reinterpret_cast<PFN_vkCreatePipelineCache>(load_dev("vkCreatePipelineCache"));
+    vk->destroy_pipeline_cache    = reinterpret_cast<PFN_vkDestroyPipelineCache>(load_dev("vkDestroyPipelineCache"));
+    vk->get_pipeline_cache_data   = reinterpret_cast<PFN_vkGetPipelineCacheData>(load_dev("vkGetPipelineCacheData"));
     vk->create_cmd_pool           = reinterpret_cast<PFN_vkCreateCommandPool>(load_dev("vkCreateCommandPool"));
     vk->destroy_cmd_pool          = reinterpret_cast<PFN_vkDestroyCommandPool>(load_dev("vkDestroyCommandPool"));
     vk->alloc_cmd_bufs            = reinterpret_cast<PFN_vkAllocateCommandBuffers>(load_dev("vkAllocateCommandBuffers"));
@@ -668,10 +677,31 @@ static void build_render_pass_and_pipeline(AndroidVulkanImpl* vk) {
             gp_ci.renderPass = vk->render_pass;
             gp_ci.subpass = 0;
 
-            if (vk->create_graphics_pipelines(vk->device, VK_NULL_HANDLE, 1, &gp_ci, nullptr,
+            // Load or create persistent VkPipelineCache for instant Adreno/Turnip pipeline warm-up
+            if (vk->create_pipeline_cache) {
+                std::vector<uint8_t> cached_blob;
+                if (!vk->pipeline_cache_path.empty()) {
+                    std::ifstream in(vk->pipeline_cache_path, std::ios::binary | std::ios::ate);
+                    if (in.is_open()) {
+                        const std::streamoff sz = in.tellg();
+                        if (sz > 0 && sz <= 16 * 1024 * 1024) {
+                            cached_blob.resize(static_cast<size_t>(sz));
+                            in.seekg(0, std::ios::beg);
+                            in.read(reinterpret_cast<char*>(cached_blob.data()), sz);
+                        }
+                    }
+                }
+                VkPipelineCacheCreateInfo pcci{};
+                pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+                pcci.initialDataSize = cached_blob.size();
+                pcci.pInitialData = cached_blob.empty() ? nullptr : cached_blob.data();
+                vk->create_pipeline_cache(vk->device, &pcci, nullptr, &vk->pipeline_cache);
+            }
+
+            if (vk->create_graphics_pipelines(vk->device, vk->pipeline_cache, 1, &gp_ci, nullptr,
                                               &vk->graphics_pipeline) == VK_SUCCESS) {
                 Logger::info("Vulkan", has_depth
-                    ? "Created GX2->Vulkan graphics pipeline & TBDR RenderPass (with D32_SFLOAT Z-buffer)"
+                    ? "Created GX2->Vulkan graphics pipeline & TBDR RenderPass (with D32_SFLOAT Z-buffer + VkPipelineCache)"
                     : "Created GX2->Vulkan graphics pipeline & TBDR RenderPass");
             }
             // Secondary additive-blending pipeline for GX2 lens flares, bloom, and glow sprites (depth test on, depth write off)
@@ -680,7 +710,7 @@ static void build_render_pass_and_pipeline(AndroidVulkanImpl* vk) {
             cb_att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
             cb_att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
             cb_att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-            vk->create_graphics_pipelines(vk->device, VK_NULL_HANDLE, 1, &gp_ci, nullptr,
+            vk->create_graphics_pipelines(vk->device, vk->pipeline_cache, 1, &gp_ci, nullptr,
                                           &vk->additive_pipeline);
         }
     }
@@ -1014,6 +1044,9 @@ VoidResult VulkanBackend::initialize(void* native_window, const VulkanConfig& co
     vk->images.resize(img_count);
     vk->get_swapchain_images(vk->device, vk->swapchain, &img_count, vk->images.data());
 
+    if (!config.cache_dir.empty()) {
+        vk->pipeline_cache_path = config.cache_dir + "/unative_vk_pipeline.cache";
+    }
     build_render_pass_and_pipeline(vk);
 
     VkCommandPoolCreateInfo cp_ci{};
@@ -1418,6 +1451,20 @@ void VulkanBackend::shutdown() {
             }
             if (vk->vertex_buffer && vk->destroy_buffer) vk->destroy_buffer(vk->device, vk->vertex_buffer, nullptr);
             if (vk->vertex_memory && vk->free_mem) vk->free_mem(vk->device, vk->vertex_memory, nullptr);
+            if (vk->pipeline_cache && vk->get_pipeline_cache_data && !vk->pipeline_cache_path.empty()) {
+                size_t blob_sz = 0;
+                if (vk->get_pipeline_cache_data(vk->device, vk->pipeline_cache, &blob_sz, nullptr) == VK_SUCCESS &&
+                    blob_sz > 0 && blob_sz <= 16u * 1024u * 1024u) {
+                    std::vector<uint8_t> blob(blob_sz);
+                    if (vk->get_pipeline_cache_data(vk->device, vk->pipeline_cache, &blob_sz, blob.data()) == VK_SUCCESS) {
+                        std::ofstream out(vk->pipeline_cache_path, std::ios::binary | std::ios::trunc);
+                        if (out.is_open()) {
+                            out.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob_sz));
+                        }
+                    }
+                }
+            }
+            if (vk->pipeline_cache && vk->destroy_pipeline_cache) vk->destroy_pipeline_cache(vk->device, vk->pipeline_cache, nullptr);
             if (vk->additive_pipeline && vk->destroy_pipeline) vk->destroy_pipeline(vk->device, vk->additive_pipeline, nullptr);
             if (vk->graphics_pipeline && vk->destroy_pipeline) vk->destroy_pipeline(vk->device, vk->graphics_pipeline, nullptr);
             if (vk->pipeline_layout && vk->destroy_pipeline_layout) vk->destroy_pipeline_layout(vk->device, vk->pipeline_layout, nullptr);

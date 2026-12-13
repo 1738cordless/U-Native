@@ -93,9 +93,26 @@ public:
     void set_save_directory(std::string dir) { save_dir_ = std::move(dir); }
     void set_vpad_input(const VpadInputState& input);
 
+    using HleHandler = std::function<void(PpcCpuState&, GuestMemory&)>;
+
     // Invokes a Cafe OS HLE function by module & symbol name (e.g., "coreinit", "OSReport").
     void call_hle(const std::string& module_name, const std::string& symbol_name,
                   PpcCpuState& ctx, GuestMemory& mem);
+
+    // Resolves a stable pointer to an implemented HLE handler once at bind time for zero-alloc O(1) calls.
+    [[nodiscard]] const HleHandler* resolve_hle_handler(const std::string& module_name,
+                                                        const std::string& symbol_name) const;
+
+    // Fast-path O(1) invocation when handler was pre-resolved (zero std::string allocs, zero hash lookup!).
+    inline void call_hle_resolved(const HleHandler* handler, const std::string& module_name,
+                                  const std::string& symbol_name, PpcCpuState& ctx, GuestMemory& mem) {
+        if (handler && !trace_hle_ && !profile_hle_) [[likely]] {
+            diag_.total_hle_calls++;
+            (*handler)(ctx, mem);
+            return;
+        }
+        call_hle(module_name, symbol_name, ctx, mem);
+    }
 
     [[nodiscard]] bool is_import_implemented(const std::string& module_name,
                                              const std::string& symbol_name) const;
@@ -120,8 +137,6 @@ public:
     [[nodiscard]] std::vector<std::string> debug_thread_states() const;
 
 private:
-    using HleHandler = std::function<void(PpcCpuState&, GuestMemory&)>;
-
     struct OpenFileHandle {
         std::shared_ptr<const std::vector<uint8_t>> data; // populated for small files (<= 16 MiB)
         std::string stream_virt_path;                     // populated for large streaming files (> 16 MiB)
