@@ -209,18 +209,31 @@ AotCompilationReport PpcAotEngine::compile_module(const RpxModule& mod, const Pp
     funcs_.clear();
     func_by_addr_.clear();
     imports_by_addr_.clear();
+    flat_base_ = 0;
+    flat_end_ = 0;
+    flat_insns_.clear();
+    flat_flags_.clear();
+    min_import_va_ = UINT32_MAX;
+    max_import_va_ = 0;
+    null_bctrl_recoveries_ = 0;
     report_ = {};
 
     for (const auto& imp : mod.imports) {
         if (!imp.is_data) {
             imports_by_addr_[imp.stub_vaddr] = imp;
+            min_import_va_ = std::min(min_import_va_, imp.stub_vaddr);
+            max_import_va_ = std::max(max_import_va_, imp.stub_vaddr);
             if (imp.original_vaddr != 0) {
                 imports_by_addr_[imp.original_vaddr] = imp;
+                min_import_va_ = std::min(min_import_va_, imp.original_vaddr);
+                max_import_va_ = std::max(max_import_va_, imp.original_vaddr);
             }
         }
     }
     report_.hle_trampolines = imports_by_addr_.size();
 
+    uint32_t min_code = UINT32_MAX;
+    uint32_t max_code = 0;
     funcs_.reserve(cfg.functions.size());
     for (const auto& src_fn : cfg.functions) {
         CompiledFunc cf;
@@ -236,9 +249,35 @@ AotCompilationReport PpcAotEngine::compile_module(const RpxModule& mod, const Pp
         report_.instructions_compiled += cf.insns.size();
         try_emit_arm64_leaf(cf);
 
+        if (cf.start_addr < cf.end_addr && cf.start_addr >= 0x02000000u && cf.end_addr <= 0x10000000u) {
+            min_code = std::min(min_code, cf.start_addr);
+            max_code = std::max(max_code, cf.end_addr);
+        }
+
         const size_t idx = funcs_.size();
         func_by_addr_[cf.start_addr] = idx;
         funcs_.push_back(std::move(cf));
+    }
+
+    // Build contiguous O(1) flat decoded-instruction table for main .text (up to 64 MiB span)
+    if (min_code < max_code && (max_code - min_code) <= (64u * 1024u * 1024u)) {
+        flat_base_ = min_code;
+        flat_end_ = max_code;
+        const size_t n_slots = static_cast<size_t>((flat_end_ - flat_base_) >> 2);
+        flat_insns_.resize(n_slots);
+        flat_flags_.assign(n_slots, 0u);
+        for (const auto& cf : funcs_) {
+            for (const auto& in : cf.insns) {
+                if (in.addr >= flat_base_ && in.addr < flat_end_) {
+                    const size_t slot = static_cast<size_t>((in.addr - flat_base_) >> 2);
+                    flat_insns_[slot] = in;
+                    flat_flags_[slot] = 1u;
+                }
+            }
+            if (cf.arm64_entry != nullptr && cf.start_addr >= flat_base_ && cf.start_addr < flat_end_) {
+                flat_flags_[static_cast<size_t>((cf.start_addr - flat_base_) >> 2)] = 2u;
+            }
+        }
     }
 
 #if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
@@ -253,11 +292,50 @@ AotCompilationReport PpcAotEngine::compile_module(const RpxModule& mod, const Pp
     const auto t1 = std::chrono::steady_clock::now();
     report_.compile_time_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
+    // Keep functions sorted by start_addr for fallback binary search (e.g. dynamic RPLs outside flat_base_)
+    std::sort(funcs_.begin(), funcs_.end(),
+              [](const CompiledFunc& a, const CompiledFunc& b) { return a.start_addr < b.start_addr; });
+    func_by_addr_.clear();
+    for (size_t i = 0; i < funcs_.size(); ++i) {
+        func_by_addr_[funcs_[i].start_addr] = i;
+    }
+
     Logger::info("AOT", "Compiled " + std::to_string(report_.functions_compiled) + " functions (" +
                         std::to_string(report_.instructions_compiled) + " insns, " +
                         std::to_string(report_.native_arm64_blocks) + " native ARM64 blocks) in " +
                         std::to_string(report_.compile_time_ms) + " ms");
     return report_;
+}
+
+void PpcAotEngine::append_module(const RpxModule& mod, const PpcProgramCfg& cfg) {
+    for (const auto& imp : mod.imports) {
+        if (!imp.is_data) {
+            imports_by_addr_[imp.stub_vaddr] = imp;
+            min_import_va_ = std::min(min_import_va_, imp.stub_vaddr);
+            max_import_va_ = std::max(max_import_va_, imp.stub_vaddr);
+            if (imp.original_vaddr != 0) {
+                imports_by_addr_[imp.original_vaddr] = imp;
+                min_import_va_ = std::min(min_import_va_, imp.original_vaddr);
+                max_import_va_ = std::max(max_import_va_, imp.original_vaddr);
+            }
+        }
+    }
+    for (const auto& src_fn : cfg.functions) {
+        CompiledFunc cf;
+        cf.start_addr = src_fn.start_addr;
+        cf.end_addr = src_fn.end_addr;
+        cf.insns = src_fn.instructions;
+        for (size_t i = 0; i < cf.insns.size(); ++i) {
+            cf.addr_to_index[cf.insns[i].addr] = i;
+        }
+        funcs_.push_back(std::move(cf));
+    }
+    std::sort(funcs_.begin(), funcs_.end(),
+              [](const CompiledFunc& a, const CompiledFunc& b) { return a.start_addr < b.start_addr; });
+    func_by_addr_.clear();
+    for (size_t i = 0; i < funcs_.size(); ++i) {
+        func_by_addr_[funcs_[i].start_addr] = i;
+    }
 }
 
 bool PpcAotEngine::eval_branch_cond(const PpcInsn& in, PpcCpuState& ctx) noexcept {
@@ -1039,6 +1117,19 @@ void PpcAotEngine::exec_single(const PpcInsn& in, PpcCpuState& ctx, GuestMemory&
             if (eval_branch_cond(in, ctx)) {
                 if (in.lk) ctx.lr = in.addr + 4;
                 const uint32_t target = ctx.ctr & ~3u;
+                if (target == 0 && in.lk && null_bctrl_recoveries_ < 64u) {
+                    null_bctrl_recoveries_++;
+                    if (null_bctrl_recoveries_ <= 8u) {
+                        char wbuf[128];
+                        std::snprintf(wbuf, sizeof(wbuf),
+                                      "Null indirect bctrl at PC=0x%08X (r3=0x%08X, r4=0x%08X) -> returning 0",
+                                      in.addr, ctx.gpr[3], ctx.gpr[4]);
+                        Logger::warn("AOT", wbuf);
+                    }
+                    ctx.gpr[3] = 0;
+                    next_pc = ctx.lr;
+                    return;
+                }
                 if (auto imp_it = imports_by_addr_.find(target); imp_it != imports_by_addr_.end()) {
                     os.call_hle(imp_it->second.module_name, imp_it->second.symbol_name, ctx, mem);
                     next_pc = ctx.lr;
@@ -1066,6 +1157,8 @@ void PpcAotEngine::register_dynamic_import(uint32_t addr, const std::string& mod
     sym.original_vaddr = addr;
     sym.is_data = false;
     imports_by_addr_[addr] = std::move(sym);
+    min_import_va_ = std::min(min_import_va_, addr);
+    max_import_va_ = std::max(max_import_va_, addr);
 }
 
 VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMemory& mem, CafeOsRuntime& os,
@@ -1077,8 +1170,11 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
 
     uint64_t steps = 0;
     uint32_t slice_steps = 0;
+    const PpcInsn* flat_insns_ptr = flat_insns_.data();
+    const uint8_t* flat_flags_ptr = flat_flags_.data();
+
     while (steps < max_steps) {
-        if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+        if ((steps & 255u) == 0 && stop_flag && stop_flag->load(std::memory_order_relaxed)) {
             ctx.halted = true;
             return VoidResult::ok();
         }
@@ -1092,59 +1188,78 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
         }
 
         // Cooperative time-slicing & yield switching between guest Cafe OS threads
-        if (os.has_other_runnable_threads() && (os.consume_yield_request() || slice_steps >= 4096u)) {
+        if ((slice_steps >= 4096u || os.consume_yield_request()) && os.has_other_runnable_threads()) {
             os.schedule_next_thread(ctx, false);
             slice_steps = 0;
         }
 
-        // Fast path: check if PC is the start of a native ARM64 AOT leaf function
-        auto fn_it = func_by_addr_.find(ctx.pc);
-        if (fn_it != func_by_addr_.end()) {
-            const CompiledFunc& cf = funcs_[fn_it->second];
-            if (cf.arm64_entry != nullptr) {
-                using NativeLeafFn = void (*)(PpcCpuState*);
-                auto native_fn = reinterpret_cast<NativeLeafFn>(cf.arm64_entry);
-                native_fn(&ctx);
-                ctx.instructions_executed += cf.insns.size();
-                steps += cf.insns.size();
-                slice_steps += static_cast<uint32_t>(cf.insns.size());
+        const uint32_t pc = ctx.pc;
+
+        // Ultra-fast O(1) flat path for 99.9% of main .text instructions (zero hash/binary searches!)
+        if (pc >= flat_base_ && pc < flat_end_) [[likely]] {
+            const size_t slot = static_cast<size_t>((pc - flat_base_) >> 2);
+            const uint8_t flag = flat_flags_ptr[slot];
+            if (flag == 1u) [[likely]] {
+                uint32_t next_pc = pc + 4;
+                bool returned = false;
+                exec_single(flat_insns_ptr[slot], ctx, mem, os, next_pc, returned);
+                ctx.pc = next_pc;
+                ctx.instructions_executed++;
+                steps++;
+                slice_steps++;
+                continue;
+            } else if (flag == 2u) {
+                auto fn_it = func_by_addr_.find(pc);
+                if (fn_it != func_by_addr_.end()) {
+                    const CompiledFunc& cf = funcs_[fn_it->second];
+                    if (cf.arm64_entry != nullptr) {
+                        using NativeLeafFn = void (*)(PpcCpuState*);
+                        auto native_fn = reinterpret_cast<NativeLeafFn>(cf.arm64_entry);
+                        native_fn(&ctx);
+                        ctx.instructions_executed += cf.insns.size();
+                        steps += cf.insns.size();
+                        slice_steps += static_cast<uint32_t>(cf.insns.size());
+                        ctx.pc = ctx.lr;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Check Cafe OS import trampoline only when PC falls inside the import VA range
+        if (pc >= min_import_va_ && pc <= max_import_va_) {
+            if (auto imp_it = imports_by_addr_.find(pc); imp_it != imports_by_addr_.end()) {
+                os.call_hle(imp_it->second.module_name, imp_it->second.symbol_name, ctx, mem);
                 ctx.pc = ctx.lr;
                 continue;
             }
         }
 
-        // Check Cafe OS import trampoline directly (e.g., via tail call / indirect jump)
-        if (auto imp_it = imports_by_addr_.find(ctx.pc); imp_it != imports_by_addr_.end()) {
-            os.call_hle(imp_it->second.module_name, imp_it->second.symbol_name, ctx, mem);
-            ctx.pc = ctx.lr;
-            continue;
-        }
-
         // Guard against jumping to NULL or unmapped guest memory
-        if (ctx.pc == 0 || ctx.pc < 0x01000000u) {
+        if (pc == 0 || pc < 0x01000000u) {
             char msg[160];
             std::snprintf(msg, sizeof(msg),
                           "Halted: invalid branch target PC=0x%08X (LR=0x%08X, CTR=0x%08X, r3=0x%08X, r4=0x%08X)",
-                          ctx.pc, ctx.lr, ctx.ctr, ctx.gpr[3], ctx.gpr[4]);
+                          pc, ctx.lr, ctx.ctr, ctx.gpr[3], ctx.gpr[4]);
             Logger::error("AOT", msg);
             ctx.halted = true;
             return VoidResult::err(msg);
         }
 
-        // Fast O(log N) binary search over compiled function table with O(1) offset fetch
+        // Fallback O(log N) lookup for dynamic RPL modules or dynamically generated guest code
         PpcInsn in{};
         bool found_compiled = false;
         if (!funcs_.empty()) {
-            auto it = std::upper_bound(funcs_.begin(), funcs_.end(), ctx.pc,
+            auto it = std::upper_bound(funcs_.begin(), funcs_.end(), pc,
                                        [](uint32_t pc_val, const CompiledFunc& f) { return pc_val < f.start_addr; });
             if (it != funcs_.begin()) {
                 --it;
-                if (ctx.pc >= it->start_addr && ctx.pc < it->end_addr) {
-                    const size_t direct_idx = static_cast<size_t>((ctx.pc - it->start_addr) >> 2);
-                    if (direct_idx < it->insns.size() && it->insns[direct_idx].addr == ctx.pc) {
+                if (pc >= it->start_addr && pc < it->end_addr) {
+                    const size_t direct_idx = static_cast<size_t>((pc - it->start_addr) >> 2);
+                    if (direct_idx < it->insns.size() && it->insns[direct_idx].addr == pc) {
                         in = it->insns[direct_idx];
                         found_compiled = true;
-                    } else if (auto idx_it = it->addr_to_index.find(ctx.pc); idx_it != it->addr_to_index.end()) {
+                    } else if (auto idx_it = it->addr_to_index.find(pc); idx_it != it->addr_to_index.end()) {
                         in = it->insns[idx_it->second];
                         found_compiled = true;
                     }
@@ -1152,20 +1267,20 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
             }
         }
         if (!found_compiled) {
-            if (!mem.translate(ctx.pc, 4)) {
+            if (!mem.translate(pc, 4)) {
                 char msg[160];
                 std::snprintf(msg, sizeof(msg),
                               "Halted: unmapped code fetch at PC=0x%08X (LR=0x%08X, CTR=0x%08X, r3=0x%08X)",
-                              ctx.pc, ctx.lr, ctx.ctr, ctx.gpr[3]);
+                              pc, ctx.lr, ctx.ctr, ctx.gpr[3]);
                 Logger::error("AOT", msg);
                 ctx.halted = true;
                 return VoidResult::err(msg);
             }
-            const uint32_t raw = mem.read32(ctx.pc);
-            in = decode_ppc(raw, ctx.pc);
+            const uint32_t raw = mem.read32(pc);
+            in = decode_ppc(raw, pc);
         }
 
-        uint32_t next_pc = ctx.pc + 4;
+        uint32_t next_pc = pc + 4;
         bool returned = false;
         exec_single(in, ctx, mem, os, next_pc, returned);
         ctx.pc = next_pc;

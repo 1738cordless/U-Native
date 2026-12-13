@@ -72,6 +72,9 @@ private const val FOCUS_THEME_LIGHT = 200
 private const val FOCUS_THEME_DARK = 201
 private const val FOCUS_THEME_SYSTEM = 202
 private const val FOCUS_PICK_FOLDER = 300
+private const val FOCUS_TOGGLE_SAME = 305
+private const val FOCUS_PICK_BUILDS = 306
+private const val FOCUS_PICK_SAVES = 307
 private const val FOCUS_VOL_0 = 310
 private const val FOCUS_VOL_1 = 311
 
@@ -82,6 +85,9 @@ fun SetupWizardScreen(
     discoveredGameCount: Int,
     storageVolumes: List<StorageVolumeOption>,
     selectedStorageVolumeId: String,
+    sameBuildsAndSaves: Boolean = true,
+    buildsLocationDisplay: String = "",
+    savesLocationDisplay: String = "",
     controllerConnected: Boolean,
     showControllerHints: Boolean = false,
     navEvent: SetupNavEvent? = null,
@@ -89,6 +95,9 @@ fun SetupWizardScreen(
     onSelectGameFolder: () -> Unit,
     onRemoveGameFolder: (String) -> Unit,
     onSelectStorageVolume: (String) -> Unit,
+    onSameBuildsAndSavesChanged: (Boolean) -> Unit = {},
+    onPickBuildsFolder: () -> Unit = {},
+    onPickSavesFolder: () -> Unit = {},
     onCompleteSetup: () -> Unit,
     onBackAtFirstStep: () -> Unit = {}
 ) {
@@ -115,6 +124,7 @@ fun SetupWizardScreen(
 
     val curStep by rememberUpdatedState(currentStep)
     val curVolumes by rememberUpdatedState(storageVolumes)
+    val curSameFolders by rememberUpdatedState(sameBuildsAndSaves)
 
     // Deterministic controller handling for all Setup steps
     LaunchedEffect(navEvent?.seq) {
@@ -128,6 +138,7 @@ fun SetupWizardScreen(
                 focusTarget = when (focusTarget) {
                     FOCUS_FOOTER_RIGHT -> FOCUS_FOOTER_LEFT
                     FOCUS_THEME_DARK -> FOCUS_THEME_LIGHT
+                    FOCUS_PICK_SAVES -> FOCUS_PICK_BUILDS
                     FOCUS_VOL_1 -> FOCUS_VOL_0
                     else -> focusTarget
                 }
@@ -136,6 +147,7 @@ fun SetupWizardScreen(
                 focusTarget = when (focusTarget) {
                     FOCUS_FOOTER_LEFT -> FOCUS_FOOTER_RIGHT
                     FOCUS_THEME_LIGHT -> FOCUS_THEME_DARK
+                    FOCUS_PICK_BUILDS -> if (!curSameFolders) FOCUS_PICK_SAVES else FOCUS_PICK_BUILDS
                     FOCUS_VOL_0 -> if (hasMultiVols) FOCUS_VOL_1 else FOCUS_VOL_0
                     else -> focusTarget
                 }
@@ -150,8 +162,10 @@ fun SetupWizardScreen(
                         else -> focusTarget
                     }
                     SetupStep.GAME_FOLDER -> when (focusTarget) {
-                        FOCUS_FOOTER_LEFT, FOCUS_FOOTER_RIGHT -> if (hasMultiVols) FOCUS_VOL_0 else FOCUS_PICK_FOLDER
-                        FOCUS_VOL_0, FOCUS_VOL_1 -> FOCUS_PICK_FOLDER
+                        FOCUS_FOOTER_LEFT, FOCUS_FOOTER_RIGHT -> if (hasMultiVols) FOCUS_VOL_0 else FOCUS_PICK_BUILDS
+                        FOCUS_VOL_0, FOCUS_VOL_1 -> FOCUS_PICK_BUILDS
+                        FOCUS_PICK_BUILDS, FOCUS_PICK_SAVES -> FOCUS_TOGGLE_SAME
+                        FOCUS_TOGGLE_SAME -> FOCUS_PICK_FOLDER
                         else -> focusTarget
                     }
                 }
@@ -165,7 +179,9 @@ fun SetupWizardScreen(
                         else -> focusTarget
                     }
                     SetupStep.GAME_FOLDER -> when (focusTarget) {
-                        FOCUS_PICK_FOLDER -> if (hasMultiVols) FOCUS_VOL_0 else FOCUS_FOOTER_RIGHT
+                        FOCUS_PICK_FOLDER -> FOCUS_TOGGLE_SAME
+                        FOCUS_TOGGLE_SAME -> FOCUS_PICK_BUILDS
+                        FOCUS_PICK_BUILDS, FOCUS_PICK_SAVES -> if (hasMultiVols) FOCUS_VOL_0 else FOCUS_FOOTER_RIGHT
                         FOCUS_VOL_0, FOCUS_VOL_1 -> FOCUS_FOOTER_RIGHT
                         else -> focusTarget
                     }
@@ -192,6 +208,9 @@ fun SetupWizardScreen(
                         focusTarget = FOCUS_FOOTER_RIGHT
                     }
                     FOCUS_PICK_FOLDER -> onSelectGameFolder()
+                    FOCUS_TOGGLE_SAME -> onSameBuildsAndSavesChanged(!curSameFolders)
+                    FOCUS_PICK_BUILDS -> onPickBuildsFolder()
+                    FOCUS_PICK_SAVES -> onPickSavesFolder()
                     FOCUS_VOL_0 -> curVolumes.getOrNull(0)?.let { onSelectStorageVolume(it.id) }
                     FOCUS_VOL_1 -> curVolumes.getOrNull(1)?.let { onSelectStorageVolume(it.id) }
                 }
@@ -301,12 +320,27 @@ fun SetupWizardScreen(
                             discoveredGameCount = discoveredGameCount,
                             storageVolumes = storageVolumes,
                             selectedStorageVolumeId = selectedStorageVolumeId,
+                            sameBuildsAndSaves = sameBuildsAndSaves,
+                            buildsLocationDisplay = buildsLocationDisplay,
+                            savesLocationDisplay = savesLocationDisplay,
                             focusTarget = focusTarget,
                             onSelectGameFolder = {
                                 focusTarget = FOCUS_PICK_FOLDER
                                 onSelectGameFolder()
                             },
                             onRemoveGameFolder = onRemoveGameFolder,
+                            onSameBuildsAndSavesChanged = { same ->
+                                focusTarget = FOCUS_TOGGLE_SAME
+                                onSameBuildsAndSavesChanged(same)
+                            },
+                            onPickBuildsFolder = {
+                                focusTarget = FOCUS_PICK_BUILDS
+                                onPickBuildsFolder()
+                            },
+                            onPickSavesFolder = {
+                                focusTarget = FOCUS_PICK_SAVES
+                                onPickSavesFolder()
+                            },
                             onSelectStorageVolume = { idx, volId ->
                                 focusTarget = if (idx == 0) FOCUS_VOL_0 else FOCUS_VOL_1
                                 onSelectStorageVolume(volId)
@@ -553,9 +587,15 @@ private fun GameFolderStepContent(
     discoveredGameCount: Int,
     storageVolumes: List<StorageVolumeOption>,
     selectedStorageVolumeId: String,
+    sameBuildsAndSaves: Boolean,
+    buildsLocationDisplay: String,
+    savesLocationDisplay: String,
     focusTarget: Int,
     onSelectGameFolder: () -> Unit,
     onRemoveGameFolder: (String) -> Unit,
+    onSameBuildsAndSavesChanged: (Boolean) -> Unit,
+    onPickBuildsFolder: () -> Unit,
+    onPickSavesFolder: () -> Unit,
     onSelectStorageVolume: (Int, String) -> Unit
 ) {
     val palette = LocalUNativeColors.current
@@ -661,15 +701,20 @@ private fun GameFolderStepContent(
             }
         }
 
-        if (storageVolumes.size > 1) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(palette.glassCard)
-                    .border(1.dp, palette.glassBorder, RoundedCornerShape(14.dp))
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+        // Builds & Saves Folder Configuration (same folder or two separate folders)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(palette.glassCard)
+                .border(1.dp, palette.glassBorder, RoundedCornerShape(12.dp))
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -677,12 +722,67 @@ private fun GameFolderStepContent(
                 ) {
                     Icon(Icons.Rounded.SdStorage, null, tint = palette.accentPrimary, modifier = Modifier.size(15.dp))
                     Text(
-                        text = "Build & Save Storage",
-                        fontSize = 12.sp,
+                        text = "Builds & Saves Folders",
+                        fontSize = 12.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = palette.textPrimary
                     )
                 }
+                SetupPillButton(
+                    text = if (sameBuildsAndSaves) "Same Folder" else "Separate Folders",
+                    isPrimary = false,
+                    selected = sameBuildsAndSaves,
+                    focused = focusTarget == FOCUS_TOGGLE_SAME,
+                    onClick = { onSameBuildsAndSavesChanged(!sameBuildsAndSaves) }
+                )
+            }
+
+            if (sameBuildsAndSaves) {
+                Text(
+                    text = "Shared root: ${buildsLocationDisplay.ifBlank { "Default App Storage" }} (each game saved under its game name)",
+                    fontSize = 11.sp,
+                    color = palette.textSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                SetupPillButton(
+                    text = "Choose Builds & Saves Folder",
+                    isPrimary = false,
+                    focused = focusTarget == FOCUS_PICK_BUILDS,
+                    onClick = onPickBuildsFolder,
+                    modifier = Modifier.fillMaxWidth(),
+                    leadingIcon = { Icon(Icons.Rounded.FolderOpen, null, tint = palette.textPrimary, modifier = Modifier.size(15.dp)) }
+                )
+            } else {
+                Text(
+                    text = "Builds: ${buildsLocationDisplay.ifBlank { "Default" }}\nSaves: ${savesLocationDisplay.ifBlank { "Default" }}",
+                    fontSize = 11.sp,
+                    color = palette.textSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SetupPillButton(
+                        text = "Builds Folder",
+                        isPrimary = false,
+                        focused = focusTarget == FOCUS_PICK_BUILDS,
+                        onClick = onPickBuildsFolder,
+                        modifier = Modifier.weight(1f)
+                    )
+                    SetupPillButton(
+                        text = "Saves Folder",
+                        isPrimary = false,
+                        focused = focusTarget == FOCUS_PICK_SAVES,
+                        onClick = onPickSavesFolder,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            if (storageVolumes.size > 1) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)

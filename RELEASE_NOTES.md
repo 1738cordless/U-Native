@@ -1,17 +1,22 @@
-# U Native v0.10 Alpha
+# U Native v0.11 Alpha
 
-Major **Console UI Overhaul**, **Per-Game Pages**, and initial **Frame Generation** UI + Vulkan runtime integration for **U Native** (Android ARM64).
+Major **standalone game builds, CPU speedup, graphics accuracy, compatibility, and UI polish** update for **U Native** (Android ARM64).
 
 ## What's Changed
-* **Full Console UI Overhaul & Dedicated Game Pages:**
-  * Selecting any `.wua` game in the 5×3 paged Library now opens a full-screen Wii/Wii U-inspired **Game Page** with color-extracted artwork banners, framed cover art, playtime & session stats, and 3 controller-navigable tabs (**Overview**, **Per-Game Settings**, and **Drivers & Storage**).
-  * **Per-Game Profiles & Overrides:** Configure Resolution Scale, Frame Generation, FPS Cap, V-Sync, Async Shaders, Adreno BCn patching, Screen Mode, Performance HUD, touch/gyro/controller options, custom Turnip GPU driver selection, and per-game shader cache clearing independently for every title.
-  * **Pure-Vector App Icon:** Replaced Android adaptive icon layers and multi-density launcher assets with a crisp, pure geometric `U` monogram icon.
-  * **In-Game Quick Menu & HUD Badges:** The right-side pull-out menu and Performance HUD now indicate active **Frame Generation** modes and custom per-game profiles.
-* **Frame Generation (v1) & Frame Pacing Wired End-to-End:**
-  * Wired the new **Frame Generation** controls (**Off**, **2x**, **Adaptive 60 FPS**, **Adaptive 120 FPS**), **FPS Cap** (**Native / 30 / 60 / Unlocked**), and **Async Shaders** flag from Per-Game Profiles through `GameActivity` and JNI straight into `VulkanBackend`.
-  * Implemented clean-room v1 temporal midpoint frame synthesis in `VulkanBackend` with scene-cut clamping and adaptive native-cadence detection.
-  * Exposed atomic **Live FPS** (`fps`) and **Generated Frames** (`generatedFrames`) telemetry via `UNativeBridge.getRuntimeStatus()` and the diagnostic log exporter.
+* **Real Standalone Game Builds (Delete `.wua` After Building!):**
+  * Building a game now genuinely unpacks and packages the full overlaid title (`Base + Update + DLC` into `code/`, `content/`, `meta/`) into a self-contained game-named folder inside your **Builds** directory (`<Builds>/<Game Name>/`) with **live file & MB progress** in the Build screen.
+  * Built games stay in your Library and launch directly from disk via fast native POSIX I/O even if you delete the original `.wua` archive.
+* **Massive Execution Speedup (`PpcAotEngine` O(1) Flat Dispatch):**
+  * Replaced per-instruction hash-map and binary-search lookups with a contiguous O(1) flat decoded-instruction table, dramatically slashing boot times and op latency across all titles.
+* **Graphics, Compatibility & Crash Fixes Across Tested Titles:**
+  * **BADLAND Distortion Fix:** Auto-detects row-major vs column-major GX2 vertex uniform MVP matrices (fixing warped/keystone-distorted 2D quads) and adds BC1/BC3 software texture decoding fallback.
+  * **Mario Kart 8 Now Renders Live Frames:** Implemented real **GX2 Display List** recording/replay (`GX2BeginDisplayListEx` / `GX2DirectCallDisplayList`), coalescing free-list **ExpHeap** reuse (`MEMFreeToExpHeap`), real `0x60` ExpHeap header sizing, `OSGetSharedData`, Locked Cache DMA (`LCAlloc`), and `OSWaitEventWithTimeout` — clearing the `105.7M`-op crash and reaching live GX2 rendering (`2,100+` draws verified).
+  * **Super Mario 3D World OOM / `OSPanic` Fixed:** Coalescing free-list heap reuse, 16 MiB MEM2 system headroom, `0x60` ExpHeap header fix, and `FSGetVolumeState` eliminate `seadAssertCafe.cpp:23` crashes.
+  * **Affordable Space Adventures Real `.rpl` Dynamic Loader:** `OSDynLoad_Acquire` / `OSDynLoad_FindExport` now load, rebase, and link real game `.rpl` modules (`mscorlib_dll.rpl` with 25,224 exports, `UnityEngine_dll.rpl` with 8,404 exports, `mw_shamo.rpl`, etc.) instead of returning stub handles.
+* **UI Overhaul, Fluid Cursor & Back-Button Fixes:**
+  * Integrated the zero-bloom Switch-style flowing cyan focus border, pre-baked GPU micro-dot backdrop, pure geometric **U** launcher icon, game-named Builds & Saves folders, and live FPS in the in-game Performance HUD.
+  * Fixed controller **`B` / Back** dismissal on Game Pages and all dialogs (`BuildLocationDialog`, `LibraryFilterSortDialog`, `DriverDownloaderDialog`) so you can never get stuck in a menu.
+  * Simplified build labels everywhere to clean **Build** / **Rebuild** / **Built** / **Needs Build**.
 
 ## Download
-Install **`U Native 0.10.apk`** from the Assets section below.
+Install **`U Native 0.11.apk`** from the Assets section below.

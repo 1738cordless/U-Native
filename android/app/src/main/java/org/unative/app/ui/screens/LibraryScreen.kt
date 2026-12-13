@@ -33,7 +33,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -41,6 +40,11 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
@@ -55,7 +59,6 @@ import org.unative.app.model.WuaGameEntry
 import org.unative.app.ui.components.ConsoleGlassCard
 import org.unative.app.ui.components.ConsolePrimaryButton
 import org.unative.app.ui.components.ConsoleSecondaryButton
-import org.unative.app.ui.components.ConsoleStatusPill
 import org.unative.app.ui.components.consoleFocusable
 import org.unative.app.ui.components.explicitBreathingCursor
 import org.unative.app.ui.state.PerGameProfile
@@ -65,7 +68,6 @@ import org.unative.app.ui.theme.LocalUNativeColors
 import org.unative.app.ui.theme.UNativeAccentGreen
 import org.unative.app.ui.theme.UNativeCyan
 import org.unative.app.ui.theme.UNativeCyanGlow
-import org.unative.app.ui.theme.UNativeViolet
 import kotlin.math.abs
 
 /**
@@ -83,8 +85,8 @@ data class HomeNavEvent(
 
 private enum class LibraryViewFilter(val label: String) {
     ALL("All Titles"),
-    COMPILED("Compiled"),
-    PENDING("Not Compiled")
+    COMPILED("Built"),
+    PENDING("Needs Build")
 }
 
 private enum class LibrarySortOrder(val label: String) {
@@ -312,7 +314,7 @@ fun LibraryScreen(
         }
 
         if (games.isEmpty()) {
-            // Clean, calm empty state centered over the soft dot canvas
+            // Clean, restrained console empty state (zero AI icon boxes)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -322,50 +324,31 @@ fun LibraryScreen(
             ) {
                 ConsoleGlassCard(
                     modifier = Modifier.widthIn(max = 460.dp),
-                    cornerRadius = 22.dp,
+                    cornerRadius = 16.dp,
                     elevated = true,
-                    contentPadding = PaddingValues(26.dp)
+                    contentPadding = PaddingValues(24.dp)
                 ) {
                     Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
+                        horizontalAlignment = Alignment.Start,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(54.dp)
-                                .clip(RoundedCornerShape(15.dp))
-                                .background(palette.accentPrimary.copy(alpha = 0.12f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.FolderOpen,
-                                contentDescription = null,
-                                tint = palette.accentPrimary,
-                                modifier = Modifier.size(28.dp)
-                            )
-                        }
-
-                        Spacer(Modifier.height(14.dp))
-
                         Text(
-                            text = "Select Your Game Folder",
+                            text = "No Games Linked Yet",
                             fontWeight = FontWeight.Bold,
-                            fontSize = 19.sp,
-                            color = palette.textPrimary,
-                            textAlign = TextAlign.Center
+                            fontSize = 18.sp,
+                            color = palette.textPrimary
                         )
 
                         Spacer(Modifier.height(6.dp))
 
                         Text(
-                            text = "Point U Native to the folder holding your .wua files on internal storage or microSD.",
+                            text = "Select the folder containing your .wua game files on internal storage or microSD. U Native reads directly from your folder without copying.",
                             color = palette.textSecondary,
                             fontSize = 13.sp,
-                            textAlign = TextAlign.Center,
                             lineHeight = 19.sp
                         )
 
-                        Spacer(Modifier.height(20.dp))
+                        Spacer(Modifier.height(18.dp))
 
                         ConsolePrimaryButton(
                             text = "Select Game Folder",
@@ -374,31 +357,38 @@ fun LibraryScreen(
                                 emptyStateFocus = 0
                                 onSelectGameFolderClick()
                             },
-                            modifier = Modifier.explicitBreathingCursor(
-                                active = isGridFocused && emptyStateFocus == 0,
-                                cornerRadius = 12.dp,
-                                scaleWhenActive = 1.035f
-                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .explicitBreathingCursor(
+                                    active = isGridFocused && emptyStateFocus == 0,
+                                    cornerRadius = 10.dp,
+                                    scaleWhenActive = 1.02f
+                                ),
                             leadingIcon = {
                                 Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
                             }
                         )
 
-                        Spacer(Modifier.height(10.dp))
+                        Spacer(Modifier.height(9.dp))
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             ConsoleSecondaryButton(
-                                text = "Import Single .wua",
+                                text = "Import .wua",
                                 onClick = {
                                     onRequestFocusGrid()
                                     emptyStateFocus = 1
                                     onImportWuaClick()
                                 },
-                                modifier = Modifier.explicitBreathingCursor(
-                                    active = isGridFocused && emptyStateFocus == 1,
-                                    cornerRadius = 12.dp,
-                                    scaleWhenActive = 1.035f
-                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .explicitBreathingCursor(
+                                        active = isGridFocused && emptyStateFocus == 1,
+                                        cornerRadius = 10.dp,
+                                        scaleWhenActive = 1.02f
+                                    ),
                                 leadingIcon = { Icon(Icons.Rounded.Add, null, Modifier.size(15.dp)) }
                             )
                             ConsoleSecondaryButton(
@@ -408,11 +398,13 @@ fun LibraryScreen(
                                     emptyStateFocus = 2
                                     onShareLogsClick()
                                 },
-                                modifier = Modifier.explicitBreathingCursor(
-                                    active = isGridFocused && emptyStateFocus == 2,
-                                    cornerRadius = 12.dp,
-                                    scaleWhenActive = 1.035f
-                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .explicitBreathingCursor(
+                                        active = isGridFocused && emptyStateFocus == 2,
+                                        cornerRadius = 10.dp,
+                                        scaleWhenActive = 1.02f
+                                    ),
                                 leadingIcon = { Icon(Icons.Rounded.Share, null, Modifier.size(15.dp)) }
                             )
                         }
@@ -586,26 +578,21 @@ private fun MainRefGameTile(
     onClick: () -> Unit
 ) {
     val palette = LocalUNativeColors.current
-    val outerShape = RoundedCornerShape(14.dp)
-    val innerShape = RoundedCornerShape(10.dp)
+    val outerShape = RoundedCornerShape(13.dp)
+    val innerShape = RoundedCornerShape(9.dp)
     val framePadding = (size * 0.062f).coerceIn(5.dp, 8.dp)
     val playtimeLabel = PlaytimeStore.formatCompactPlaytime(playtimeStats?.totalSeconds ?: 0L)
+    val cachedBitmap = remember(game.titleId, game.icon) { game.icon?.asImageBitmap() }
 
+    // Crisp zero-shadow-lag recessed ceramic tile frame matching main reference
     Box(
         modifier = Modifier
             .size(size)
             .explicitBreathingCursor(
                 active = isFocused,
-                cornerRadius = 14.dp,
-                scaleWhenActive = 1.045f,
+                cornerRadius = 13.dp,
+                scaleWhenActive = 1.035f,
                 subtleSelectedOutline = isSelected && !isFocused
-            )
-            .shadow(
-                elevation = if (isFocused) 9.dp else 4.dp,
-                shape = outerShape,
-                clip = false,
-                ambientColor = Color.Black.copy(alpha = if (palette.isDark) 0.42f else 0.14f),
-                spotColor = Color.Black.copy(alpha = if (palette.isDark) 0.42f else 0.14f)
             )
             .background(palette.tileFrame, outerShape)
             .border(1.dp, palette.glassBorder, outerShape)
@@ -622,9 +609,9 @@ private fun MainRefGameTile(
                 .clip(innerShape)
                 .background(palette.tileSurface)
         ) {
-            if (game.icon != null) {
+            if (cachedBitmap != null) {
                 Image(
-                    bitmap = game.icon.asImageBitmap(),
+                    bitmap = cachedBitmap,
                     contentDescription = game.titleName,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -727,12 +714,11 @@ private fun BottomTitleAndDotsBar(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {
-        // Sleek compact bottom title & quick action bar
+        // Clean, calm bottom title bar matching console home screens (zero shadow lag, zero badge spam)
         Row(
             modifier = Modifier
-                .widthIn(max = 580.dp)
+                .widthIn(max = 540.dp)
                 .fillMaxWidth()
-                .shadow(4.dp, pillShape, ambientColor = Color.Black.copy(alpha = 0.08f))
                 .clip(pillShape)
                 .background(palette.pillBackground)
                 .border(1.dp, palette.glassBorder, pillShape)
@@ -747,7 +733,7 @@ private fun BottomTitleAndDotsBar(
         ) {
             AnimatedContent(
                 targetState = game,
-                transitionSpec = { fadeIn(tween(130)) togetherWith fadeOut(tween(90)) },
+                transitionSpec = { fadeIn(tween(110)) togetherWith fadeOut(tween(80)) },
                 label = "bottomTitleFade",
                 modifier = Modifier.weight(1f).padding(end = 10.dp)
             ) { target ->
@@ -764,15 +750,28 @@ private fun BottomTitleAndDotsBar(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
-                    Text(
-                        text = "•  $playtimeText",
-                        fontSize = 11.5.sp,
-                        color = palette.textSecondary,
-                        maxLines = 1
-                    )
-                    if (hasCustomProfile && target.isBuilt) ConsoleStatusPill("Profile", palette.accentPrimary)
-                    if (target.hasUpdate) ConsoleStatusPill("Update", UNativeCyan)
-                    if (target.hasDlc) ConsoleStatusPill("DLC", UNativeViolet)
+                    if (playtimeStats != null && playtimeStats.totalSeconds > 0L) {
+                        Text(
+                            text = "•  $playtimeText",
+                            fontSize = 11.5.sp,
+                            color = palette.textSecondary,
+                            maxLines = 1
+                        )
+                    } else if (!target.isBuilt) {
+                        Text(
+                            text = "•  Needs Build",
+                            fontSize = 11.5.sp,
+                            color = palette.textSecondary,
+                            maxLines = 1
+                        )
+                    } else if (hasCustomProfile) {
+                        Text(
+                            text = "•  Custom Profile",
+                            fontSize = 11.5.sp,
+                            color = palette.accentPrimary,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
 
@@ -935,7 +934,16 @@ private fun LibraryFilterSortDialog(
     }
     Dialog(onDismissRequest = onDismiss) {
         ConsoleGlassCard(
-            modifier = Modifier.widthIn(min = 310.dp, max = 460.dp),
+            modifier = Modifier
+                .widthIn(min = 310.dp, max = 460.dp)
+                .onPreviewKeyEvent { ev ->
+                    if (ev.type == KeyEventType.KeyDown &&
+                        (ev.key == Key.ButtonB || ev.key == Key.Escape || ev.key == Key.Back)
+                    ) {
+                        onDismiss()
+                        true
+                    } else false
+                },
             cornerRadius = 20.dp,
             elevated = true,
             contentPadding = PaddingValues(20.dp)

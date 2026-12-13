@@ -66,7 +66,15 @@ void parse_file_info_section(const RpxSection& sec, RpxFileInfo& info) {
 
 } // namespace
 
-Result<RpxModule> parse_rpx_module(std::span<const uint8_t> raw_bytes, const std::string& module_name) {
+Result<RpxModule> parse_rpx_module(std::span<const uint8_t> raw_bytes,
+                                   const std::string& module_name,
+                                   uint32_t text_rebase,
+                                   uint32_t data_rebase) {
+    auto rebase_va = [&](uint32_t va) -> uint32_t {
+        if (va >= 0x02000000u && va < 0x10000000u) return va + text_rebase;
+        if (va >= 0x10000000u && va < 0xC0000000u) return va + data_rebase;
+        return va;
+    };
     if (raw_bytes.size() < 52) {
         return Result<RpxModule>::err("RPX binary smaller than 52-byte ELF32 header");
     }
@@ -95,7 +103,7 @@ Result<RpxModule> parse_rpx_module(std::span<const uint8_t> raw_bytes, const std
 
     RpxModule mod;
     mod.name = module_name;
-    mod.entry_point = e_entry;
+    mod.entry_point = e_entry ? rebase_va(e_entry) : 0u;
     mod.sections.resize(e_shnum);
 
     // 1. Load & decompress all sections
@@ -105,7 +113,8 @@ Result<RpxModule> parse_rpx_module(std::span<const uint8_t> raw_bytes, const std
         sec.index   = i;
         sec.type    = read_be32(sh + 4);
         sec.flags   = read_be32(sh + 8);
-        sec.vaddr   = read_be32(sh + 12);
+        const uint32_t raw_vaddr = read_be32(sh + 12);
+        sec.vaddr   = raw_vaddr ? rebase_va(raw_vaddr) : 0u;
         const uint32_t sh_offset = read_be32(sh + 16);
         const uint32_t sh_size   = read_be32(sh + 20);
         sec.link    = read_be32(sh + 24);
@@ -183,7 +192,7 @@ Result<RpxModule> parse_rpx_module(std::span<const uint8_t> raw_bytes, const std
                 const uint32_t addr = read_be32(sec.data.data() + off);
                 const uint32_t name_off = read_be32(sec.data.data() + off + 4) & 0x7FFFFFFFu;
                 RpxExportSymbol exp;
-                exp.vaddr = addr;
+                exp.vaddr = addr ? rebase_va(addr) : 0u;
                 exp.symbol_name = read_cstr_safe(sec.data, name_off);
                 exp.is_data = is_data;
                 mod.exports.push_back(std::move(exp));
@@ -250,19 +259,22 @@ Result<RpxModule> parse_rpx_module(std::span<const uint8_t> raw_bytes, const std
 
                 const uint32_t sym_idx  = r_info >> 8;
                 const uint8_t  rel_type = static_cast<uint8_t>(r_info & 0xFFu);
-                if (sym_idx >= num_syms || r_offset < target.vaddr) continue;
+                const uint32_t r_off_rebased = rebase_va(r_offset);
+                if (sym_idx >= num_syms || r_off_rebased < target.vaddr) continue;
 
-                const uint32_t local_off = r_offset - target.vaddr;
+                const uint32_t local_off = r_off_rebased - target.vaddr;
                 if (local_off + 4 > target.data.size()) continue;
 
                 const uint8_t* sym = symtab_sec->data.data() + sym_idx * symtab_sec->entsize;
                 uint32_t sym_val = read_be32(sym + 4);
                 if (auto rm = import_remap.find(sym_val); rm != import_remap.end()) {
                     sym_val = rm->second;
+                } else if (sym_val != 0) {
+                    sym_val = rebase_va(sym_val);
                 }
                 const uint32_t S = sym_val;
                 const int32_t  A = r_addend;
-                const uint32_t P = r_offset;
+                const uint32_t P = r_off_rebased;
                 const uint32_t val = static_cast<uint32_t>(static_cast<int32_t>(S) + A);
 
                 switch (rel_type) {

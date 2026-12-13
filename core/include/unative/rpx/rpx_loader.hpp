@@ -87,6 +87,10 @@ struct RpxModule {
 
 // Parses a raw Wii U .rpx or .rpl binary, decompressing SHF_RPL_ZLIB sections
 // and resolving SHT_RPL_IMPORTS / SHT_RPL_EXPORTS / SHT_RPL_FILEINFO / SHT_RELA.
-Result<RpxModule> parse_rpx_module(std::span<const uint8_t> raw_bytes, const std::string& module_name = "main.rpx");
+// Optional text_rebase / data_rebase shifts .rpl sections into non-overlapping guest VA ranges.
+Result<RpxModule> parse_rpx_module(std::span<const uint8_t> raw_bytes,
+                                   const std::string& module_name = "main.rpx",
+                                   uint32_t text_rebase = 0,
+                                   uint32_t data_rebase = 0);
 
 } // namespace unative

@@ -93,6 +93,10 @@ fun SettingsScreen(
     settings: UNativeSettings,
     installedDrivers: List<InstalledGpuDriver>,
     storageVolumes: List<StorageVolumeOption>,
+    sameBuildsAndSaves: Boolean = true,
+    buildsLocationDisplay: String = "",
+    savesLocationDisplay: String = "",
+    hasCustomStorageFolders: Boolean = false,
     gameFolderUris: List<String>,
     cacheSizeBytes: Long,
     controllerConnected: Boolean = false,
@@ -103,6 +107,10 @@ fun SettingsScreen(
     onShowControllerHintsChanged: (Boolean) -> Unit = {},
     onGlobalFrameGenChanged: (FrameGenMode) -> Unit = {},
     onGlobalAsyncShadersChanged: (Boolean) -> Unit = {},
+    onSameBuildsAndSavesChanged: (Boolean) -> Unit = {},
+    onPickBuildsFolderClick: () -> Unit = {},
+    onPickSavesFolderClick: () -> Unit = {},
+    onResetCustomStorageFoldersClick: () -> Unit = {},
     onSettingsChanged: (UNativeSettings) -> Unit,
     onInstallDriverZipClick: () -> Unit,
     onDriverDownloadedAndInstalled: (InstalledGpuDriver) -> Unit = {},
@@ -218,6 +226,10 @@ fun SettingsScreen(
                     settings = settings,
                     installedDrivers = installedDrivers,
                     storageVolumes = storageVolumes,
+                    sameBuildsAndSaves = sameBuildsAndSaves,
+                    buildsLocationDisplay = buildsLocationDisplay,
+                    savesLocationDisplay = savesLocationDisplay,
+                    hasCustomStorageFolders = hasCustomStorageFolders,
                     gameFolderUris = gameFolderUris,
                     cacheSizeBytes = cacheSizeBytes,
                     controllerConnected = controllerConnected,
@@ -228,6 +240,10 @@ fun SettingsScreen(
                     onShowControllerHintsChanged = onShowControllerHintsChanged,
                     onGlobalFrameGenChanged = onGlobalFrameGenChanged,
                     onGlobalAsyncShadersChanged = onGlobalAsyncShadersChanged,
+                    onSameBuildsAndSavesChanged = onSameBuildsAndSavesChanged,
+                    onPickBuildsFolderClick = onPickBuildsFolderClick,
+                    onPickSavesFolderClick = onPickSavesFolderClick,
+                    onResetCustomStorageFoldersClick = onResetCustomStorageFoldersClick,
                     onSettingsChanged = onSettingsChanged,
                     onInstallDriverZipClick = onInstallDriverZipClick,
                     onOpenDriverDownloaderClick = { showDriverDownloader = true },
@@ -281,6 +297,10 @@ fun SettingsScreen(
                     settings = settings,
                     installedDrivers = installedDrivers,
                     storageVolumes = storageVolumes,
+                    sameBuildsAndSaves = sameBuildsAndSaves,
+                    buildsLocationDisplay = buildsLocationDisplay,
+                    savesLocationDisplay = savesLocationDisplay,
+                    hasCustomStorageFolders = hasCustomStorageFolders,
                     gameFolderUris = gameFolderUris,
                     cacheSizeBytes = cacheSizeBytes,
                     controllerConnected = controllerConnected,
@@ -291,6 +311,10 @@ fun SettingsScreen(
                     onShowControllerHintsChanged = onShowControllerHintsChanged,
                     onGlobalFrameGenChanged = onGlobalFrameGenChanged,
                     onGlobalAsyncShadersChanged = onGlobalAsyncShadersChanged,
+                    onSameBuildsAndSavesChanged = onSameBuildsAndSavesChanged,
+                    onPickBuildsFolderClick = onPickBuildsFolderClick,
+                    onPickSavesFolderClick = onPickSavesFolderClick,
+                    onResetCustomStorageFoldersClick = onResetCustomStorageFoldersClick,
                     onSettingsChanged = onSettingsChanged,
                     onInstallDriverZipClick = onInstallDriverZipClick,
                     onOpenDriverDownloaderClick = { showDriverDownloader = true },
@@ -366,7 +390,15 @@ internal fun DriverDownloaderDialog(
         ConsoleGlassCard(
             modifier = Modifier
                 .widthIn(min = 340.dp, max = 580.dp)
-                .heightIn(max = 520.dp),
+                .heightIn(max = 520.dp)
+                .onPreviewKeyEvent { ev ->
+                    if (ev.type == KeyEventType.KeyDown &&
+                        (ev.key == Key.ButtonB || ev.key == Key.Escape || ev.key == Key.Back)
+                    ) {
+                        if (downloadingAsset == null) onDismiss()
+                        true
+                    } else false
+                },
             cornerRadius = 22.dp,
             elevated = true,
             contentPadding = PaddingValues(20.dp)
@@ -560,6 +592,10 @@ private fun SettingsCategoryBody(
     settings: UNativeSettings,
     installedDrivers: List<InstalledGpuDriver>,
     storageVolumes: List<StorageVolumeOption>,
+    sameBuildsAndSaves: Boolean,
+    buildsLocationDisplay: String,
+    savesLocationDisplay: String,
+    hasCustomStorageFolders: Boolean,
     gameFolderUris: List<String>,
     cacheSizeBytes: Long,
     controllerConnected: Boolean,
@@ -570,6 +606,10 @@ private fun SettingsCategoryBody(
     onShowControllerHintsChanged: (Boolean) -> Unit,
     onGlobalFrameGenChanged: (FrameGenMode) -> Unit,
     onGlobalAsyncShadersChanged: (Boolean) -> Unit,
+    onSameBuildsAndSavesChanged: (Boolean) -> Unit,
+    onPickBuildsFolderClick: () -> Unit,
+    onPickSavesFolderClick: () -> Unit,
+    onResetCustomStorageFoldersClick: () -> Unit,
     onSettingsChanged: (UNativeSettings) -> Unit,
     onInstallDriverZipClick: () -> Unit,
     onOpenDriverDownloaderClick: () -> Unit,
@@ -653,14 +693,77 @@ private fun SettingsCategoryBody(
             }
 
             // Build & Data Storage Location Card
-            ConsoleGlassCard(cornerRadius = 22.dp, contentPadding = PaddingValues(18.dp)) {
-                Text("Build Output, Shader Cache & Saves", fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+            ConsoleGlassCard(cornerRadius = 16.dp, contentPadding = PaddingValues(18.dp)) {
+                Text("Builds & Saves Folders", fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "Choose where compiled game builds and caches live to minimize internal storage usage.",
+                    "Choose one shared folder or separate folders for Builds and Saves. Every game is saved in a subfolder named after the game.",
                     fontSize = 12.sp,
                     color = palette.textSecondary
                 )
+                Spacer(Modifier.height(10.dp))
+
+                ConsoleToggleRow(
+                    title = "Use Same Folder for Builds & Saves",
+                    subtitle = if (sameBuildsAndSaves) "Creates Builds/<Game Name> and Saves/<Game Name> together" else "Choose independent Builds and Saves folders below",
+                    checked = sameBuildsAndSaves,
+                    onCheckedChange = onSameBuildsAndSavesChanged
+                )
+
+                Spacer(Modifier.height(8.dp))
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(palette.glassCardSubtle)
+                        .border(1.dp, palette.glassBorder, RoundedCornerShape(12.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = if (sameBuildsAndSaves) {
+                            "Folder: ${buildsLocationDisplay.ifBlank { "Default App Storage" }}"
+                        } else {
+                            "Builds: ${buildsLocationDisplay.ifBlank { "Default App Storage" }}\nSaves: ${savesLocationDisplay.ifBlank { "Default App Storage" }}"
+                        },
+                        fontSize = 11.5.sp,
+                        color = palette.textPrimary,
+                        lineHeight = 17.sp
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (sameBuildsAndSaves) {
+                            ConsolePrimaryButton(
+                                text = "Choose Folder",
+                                onClick = onPickBuildsFolderClick,
+                                leadingIcon = { Icon(Icons.Rounded.FolderOpen, null, Modifier.size(16.dp)) }
+                            )
+                        } else {
+                            ConsolePrimaryButton(
+                                text = "Choose Builds Folder",
+                                onClick = onPickBuildsFolderClick,
+                                leadingIcon = { Icon(Icons.Rounded.FolderOpen, null, Modifier.size(15.dp)) }
+                            )
+                            ConsoleSecondaryButton(
+                                text = "Choose Saves Folder",
+                                onClick = onPickSavesFolderClick,
+                                leadingIcon = { Icon(Icons.Rounded.FolderOpen, null, Modifier.size(15.dp)) }
+                            )
+                        }
+                        if (hasCustomStorageFolders) {
+                            ConsoleSecondaryButton(
+                                text = "Use Default",
+                                onClick = onResetCustomStorageFoldersClick
+                            )
+                        }
+                    }
+                }
+
                 Spacer(Modifier.height(12.dp))
 
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -742,7 +845,7 @@ private fun SettingsCategoryBody(
                 Text("Frame Generation (Global Default)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                 Spacer(Modifier.height(3.dp))
                 Text(
-                    text = "${globalFrameGen.description} • Engine hook ready for Core backend (overridable per game)",
+                    text = "${globalFrameGen.description} (overridable per game)",
                     fontSize = 11.5.sp,
                     color = palette.textSecondary
                 )
@@ -858,34 +961,24 @@ private fun SettingsCategoryBody(
         }
 
         SettingsCategory.CONTROLS -> {
-            // Live Controller Status Card
-            ConsoleGlassCard(cornerRadius = 22.dp, contentPadding = PaddingValues(18.dp)) {
+            // Live Controller Status Card (clean console row, zero AI tinted icon box)
+            ConsoleGlassCard(cornerRadius = 16.dp, contentPadding = PaddingValues(16.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Row(
+                        modifier = Modifier.weight(1f).padding(end = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(
-                                    if (controllerConnected) UNativeAccentGreen.copy(alpha = 0.16f)
-                                    else palette.accentPrimary.copy(alpha = 0.14f)
-                                ),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                Icons.Rounded.SportsEsports,
-                                contentDescription = null,
-                                tint = if (controllerConnected) UNativeAccentGreen else palette.accentPrimary,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
+                        Icon(
+                            Icons.Rounded.SportsEsports,
+                            contentDescription = null,
+                            tint = if (controllerConnected) UNativeAccentGreen else palette.textSecondary,
+                            modifier = Modifier.size(21.dp)
+                        )
                         Column {
                             Text(
                                 text = if (controllerConnected) (controllerName ?: "Controller Connected") else "No Hardware Controller Detected",
@@ -906,7 +999,7 @@ private fun SettingsCategoryBody(
                     }
                     ConsoleStatusPill(
                         text = if (controllerConnected) "Active" else "Touch",
-                        accentColor = if (controllerConnected) UNativeAccentGreen else palette.accentPrimary
+                        accentColor = if (controllerConnected) UNativeAccentGreen else palette.textSecondary
                     )
                 }
             }

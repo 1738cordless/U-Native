@@ -152,6 +152,15 @@ public:
     void submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32_t count,
                      uint32_t first_vertex, bool indexed, uint32_t index_type, uint32_t indices_va);
     void swap_scan_buffers();
+
+    // GX2 Display List recording & replay (used heavily by SM3DW, Mario Kart 8, and Nintendo agl/sead titles)
+    void begin_display_list(uint32_t dl_va, uint32_t max_bytes);
+    uint32_t end_display_list(uint32_t dl_va);
+    void call_display_list(const GuestMemory& mem, uint32_t dl_va);
+    [[nodiscard]] bool is_recording_display_list() const noexcept { return recording_dl_va_ != 0; }
+    [[nodiscard]] uint32_t current_display_list_va() const noexcept { return recording_dl_va_; }
+    [[nodiscard]] uint32_t current_display_list_size() const noexcept { return recording_dl_size_; }
+
     void set_swap_callback(SwapCallback cb) { on_swap_ = std::move(cb); }
     void set_trace_draws(bool enable) { trace_draws_ = enable; }
 
@@ -196,6 +205,20 @@ private:
     Gx2Stats stats_{};
     SwapCallback on_swap_;
     bool trace_draws_ = false;
+
+    struct DisplayListOp {
+        enum class Kind : uint8_t {
+            ClearColor, Viewport, Scissor, ColorBuffer, AttribBuffer,
+            FetchShader, VertexUniformReg, PixelTexture, Draw
+        } kind = Kind::Draw;
+        uint32_t u0 = 0, u1 = 0, u2 = 0, u3 = 0, u4 = 0, u5 = 0;
+        float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
+        std::vector<float> uniforms;
+    };
+    uint32_t recording_dl_va_ = 0;
+    uint32_t recording_dl_size_ = 0;
+    bool replaying_dl_ = false;
+    std::unordered_map<uint32_t, std::vector<DisplayListOp>> display_lists_;
 };
 
 } // namespace unative

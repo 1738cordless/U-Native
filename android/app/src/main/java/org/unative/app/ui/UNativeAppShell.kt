@@ -15,13 +15,19 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ExitToApp
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.SdStorage
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -37,6 +43,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -94,6 +101,10 @@ fun UNativeAppShell(
     diagnosticsText: String,
     statusBanner: String?,
     buildLocationPath: String,
+    savesLocationPath: String,
+    sameBuildsAndSaves: Boolean,
+    hasCustomStorageFolders: Boolean,
+    pendingBuildGameName: String?,
     installedDrivers: List<InstalledGpuDriver>,
     storageVolumes: List<StorageVolumeOption>,
     gameFolderUris: List<String>,
@@ -140,6 +151,10 @@ fun UNativeAppShell(
     onDriverDownloadedAndInstalled: (InstalledGpuDriver) -> Unit,
     onDeleteDriverClick: (InstalledGpuDriver) -> Unit,
     onClearCacheClick: () -> Unit,
+    onSameBuildsAndSavesChanged: (Boolean) -> Unit,
+    onPickBuildsFolderClick: () -> Unit,
+    onPickSavesFolderClick: () -> Unit,
+    onResetCustomStorageFoldersClick: () -> Unit,
     onSelectStorageVolumeInDialog: (String) -> Unit,
     onConfirmBuildLocationDialog: () -> Unit,
     onDismissBuildLocationDialog: () -> Unit
@@ -179,6 +194,9 @@ fun UNativeAppShell(
                         discoveredGameCount = games.size,
                         storageVolumes = storageVolumes,
                         selectedStorageVolumeId = settings.dataStorageVolumeId,
+                        sameBuildsAndSaves = sameBuildsAndSaves,
+                        buildsLocationDisplay = buildLocationPath,
+                        savesLocationDisplay = savesLocationPath,
                         controllerConnected = controllerConnected,
                         showControllerHints = showControllerHints,
                         navEvent = setupNavEvent,
@@ -188,6 +206,9 @@ fun UNativeAppShell(
                         onSelectStorageVolume = { volId ->
                             onSettingsChanged(settings.copy(dataStorageVolumeId = volId))
                         },
+                        onSameBuildsAndSavesChanged = onSameBuildsAndSavesChanged,
+                        onPickBuildsFolder = onPickBuildsFolderClick,
+                        onPickSavesFolder = onPickSavesFolderClick,
                         onCompleteSetup = onCompleteSetup,
                         onBackAtFirstStep = onBackAtFirstSetupStep
                     )
@@ -207,6 +228,7 @@ fun UNativeAppShell(
                         latestBuildEntry = latestBuildForGame,
                         installedDrivers = installedDrivers,
                         buildLocationPath = buildLocationPath,
+                        savesLocationPath = savesLocationPath,
                         isBuilding = isBuilding,
                         onBackClick = onCloseGamePage,
                         onPlayClick = { onPlayClick(openGamePage) },
@@ -275,6 +297,7 @@ fun UNativeAppShell(
                                     1 -> BuildScreen(
                                         activeBuildGame = activeBuildGame,
                                         buildLocationPath = buildLocationPath,
+                                        savesLocationPath = savesLocationPath,
                                         isBuilding = isBuilding,
                                         lastResult = lastBuildResult,
                                         diagnosticsText = diagnosticsText,
@@ -293,6 +316,10 @@ fun UNativeAppShell(
                                         settings = settings,
                                         installedDrivers = installedDrivers,
                                         storageVolumes = storageVolumes,
+                                        sameBuildsAndSaves = sameBuildsAndSaves,
+                                        buildsLocationDisplay = buildLocationPath,
+                                        savesLocationDisplay = savesLocationPath,
+                                        hasCustomStorageFolders = hasCustomStorageFolders,
                                         gameFolderUris = gameFolderUris,
                                         cacheSizeBytes = cacheSizeBytes,
                                         controllerConnected = controllerConnected,
@@ -303,6 +330,10 @@ fun UNativeAppShell(
                                         onShowControllerHintsChanged = onShowControllerHintsChanged,
                                         onGlobalFrameGenChanged = onGlobalFrameGenChanged,
                                         onGlobalAsyncShadersChanged = onGlobalAsyncShadersChanged,
+                                        onSameBuildsAndSavesChanged = onSameBuildsAndSavesChanged,
+                                        onPickBuildsFolderClick = onPickBuildsFolderClick,
+                                        onPickSavesFolderClick = onPickSavesFolderClick,
+                                        onResetCustomStorageFoldersClick = onResetCustomStorageFoldersClick,
                                         onSettingsChanged = onSettingsChanged,
                                         onInstallDriverZipClick = onInstallDriverZipClick,
                                         onDriverDownloadedAndInstalled = onDriverDownloadedAndInstalled,
@@ -352,7 +383,16 @@ fun UNativeAppShell(
                     BuildLocationDialog(
                         volumes = storageVolumes,
                         selectedVolumeId = settings.dataStorageVolumeId,
+                        sameBuildsAndSaves = sameBuildsAndSaves,
+                        buildsLocationDisplay = buildLocationPath,
+                        savesLocationDisplay = savesLocationPath,
+                        hasCustomStorageFolders = hasCustomStorageFolders,
+                        sampleGameName = pendingBuildGameName ?: "Game Name",
                         hasPendingBuild = hasPendingBuildGame,
+                        onSameBuildsAndSavesChanged = onSameBuildsAndSavesChanged,
+                        onPickBuildsFolderClick = onPickBuildsFolderClick,
+                        onPickSavesFolderClick = onPickSavesFolderClick,
+                        onResetCustomStorageFoldersClick = onResetCustomStorageFoldersClick,
                         onSelectVolume = onSelectStorageVolumeInDialog,
                         onConfirm = onConfirmBuildLocationDialog,
                         onDismiss = onDismissBuildLocationDialog
@@ -442,109 +482,238 @@ private fun ExitConfirmPillOverlay(
 private fun BuildLocationDialog(
     volumes: List<StorageVolumeOption>,
     selectedVolumeId: String,
+    sameBuildsAndSaves: Boolean,
+    buildsLocationDisplay: String,
+    savesLocationDisplay: String,
+    hasCustomStorageFolders: Boolean,
+    sampleGameName: String,
     hasPendingBuild: Boolean,
+    onSameBuildsAndSavesChanged: (Boolean) -> Unit,
+    onPickBuildsFolderClick: () -> Unit,
+    onPickSavesFolderClick: () -> Unit,
+    onResetCustomStorageFoldersClick: () -> Unit,
     onSelectVolume: (String) -> Unit,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val palette = LocalUNativeColors.current
-    val firstVolFocus = remember { FocusRequester() }
+    val firstFocus = remember { FocusRequester() }
+    val sampleFolder = remember(sampleGameName) {
+        StorageManager.sanitizeGameFolderName(sampleGameName, "Game")
+    }
     LaunchedEffect(Unit) {
         withFrameNanos {}
-        runCatching { firstVolFocus.requestFocus() }
+        runCatching { firstFocus.requestFocus() }
     }
     Dialog(onDismissRequest = onDismiss) {
         ConsoleGlassCard(
-            modifier = Modifier.widthIn(min = 310.dp, max = 480.dp),
-            cornerRadius = 20.dp,
+            modifier = Modifier
+                .widthIn(min = 320.dp, max = 520.dp)
+                .heightIn(max = 560.dp)
+                .onPreviewKeyEvent { ev ->
+                    if (ev.type == KeyEventType.KeyDown &&
+                        (ev.key == Key.ButtonB || ev.key == Key.Escape || ev.key == Key.Back)
+                    ) {
+                        onDismiss()
+                        true
+                    } else false
+                },
+            cornerRadius = 16.dp,
             elevated = true,
             contentPadding = PaddingValues(20.dp)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Icon(Icons.Rounded.SdStorage, null, tint = palette.accentPrimary, modifier = Modifier.size(22.dp))
-                Text(
-                    text = "Choose Build Storage",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = palette.textPrimary
-                )
-            }
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = "Select where U Native saves compiled ARM64 builds, shader caches, and game saves.",
-                fontSize = 12.5.sp,
-                color = palette.textSecondary
-            )
-            Spacer(Modifier.height(14.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Rounded.SdStorage, null, tint = palette.accentPrimary, modifier = Modifier.size(21.dp))
+                    Text(
+                        text = "Builds & Saves Folders",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+                }
 
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                volumes.forEachIndexed { idx, vol ->
-                    val isSelected = selectedVolumeId == vol.id ||
-                        (selectedVolumeId.isBlank() && vol.isRemovableSdCard) ||
-                        (selectedVolumeId.isBlank() && volumes.size == 1)
-                    val shape = RoundedCornerShape(14.dp)
+                Text(
+                    text = "Keep Builds and Saves in the same folder or choose two separate folders. Each game is saved inside its own folder named after the game.",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary,
+                    lineHeight = 17.5.sp
+                )
+
+                // Same vs Separate Folder Toggle
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(firstFocus)
+                        .consoleFocusable(
+                            cornerRadius = 12.dp,
+                            scaleOnFocus = 1.015f,
+                            onClick = { onSameBuildsAndSavesChanged(!sameBuildsAndSaves) }
+                        )
+                        .background(palette.glassCardSubtle, RoundedCornerShape(12.dp))
+                        .border(1.dp, palette.glassBorder, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text(
+                            text = "Use Same Folder for Builds & Saves",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary
+                        )
+                        Text(
+                            text = if (sameBuildsAndSaves) "Both live under one shared root folder" else "Pick independent folders for Builds and Saves",
+                            fontSize = 11.sp,
+                            color = palette.textSecondary
+                        )
+                    }
+                    Switch(
+                        checked = sameBuildsAndSaves,
+                        onCheckedChange = onSameBuildsAndSavesChanged,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = palette.accentPrimary
+                        )
+                    )
+                }
+
+                // Custom Folder Pickers + Game-Named Preview
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(palette.glassCardSubtle)
+                        .border(1.dp, palette.glassBorder, RoundedCornerShape(12.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Builds → $buildsLocationDisplay/$sampleFolder",
+                        fontSize = 11.5.sp,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "Saves  → $savesLocationDisplay/$sampleFolder",
+                        fontSize = 11.5.sp,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .then(if (idx == 0) Modifier.focusRequester(firstVolFocus) else Modifier)
-                            .consoleFocusable(
-                                cornerRadius = 14.dp,
-                                scaleOnFocus = 1.02f,
-                                isSelected = isSelected,
-                                onClick = { onSelectVolume(vol.id) }
-                            )
-                            .background(
-                                if (isSelected) palette.accentPrimary.copy(alpha = if (palette.isDark) 0.18f else 0.10f)
-                                else palette.glassCardSubtle,
-                                shape
-                            )
-                            .border(
-                                width = if (isSelected) 1.4.dp else 1.dp,
-                                color = if (isSelected) palette.accentPrimary.copy(alpha = 0.7f) else palette.glassBorder,
-                                shape = shape
-                            )
-                            .padding(horizontal = 13.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(20.dp)
-                                .clip(CircleShape)
-                                .border(2.dp, if (isSelected) palette.accentPrimary else palette.textMuted, CircleShape),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (isSelected) {
-                                Icon(Icons.Rounded.CheckCircle, null, tint = palette.accentPrimary, modifier = Modifier.size(18.dp))
-                            }
+                        if (sameBuildsAndSaves) {
+                            ConsoleSecondaryButton(
+                                text = "Choose Folder",
+                                onClick = onPickBuildsFolderClick,
+                                modifier = Modifier.weight(1f),
+                                leadingIcon = { Icon(Icons.Rounded.FolderOpen, null, Modifier.size(15.dp)) }
+                            )
+                        } else {
+                            ConsoleSecondaryButton(
+                                text = "Builds Folder",
+                                onClick = onPickBuildsFolderClick,
+                                modifier = Modifier.weight(1f),
+                                leadingIcon = { Icon(Icons.Rounded.FolderOpen, null, Modifier.size(15.dp)) }
+                            )
+                            ConsoleSecondaryButton(
+                                text = "Saves Folder",
+                                onClick = onPickSavesFolderClick,
+                                modifier = Modifier.weight(1f),
+                                leadingIcon = { Icon(Icons.Rounded.FolderOpen, null, Modifier.size(15.dp)) }
+                            )
                         }
-                        Spacer(Modifier.width(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(vol.label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-                            Text(
-                                "${StorageManager.formatBytes(vol.freeBytes)} free",
-                                fontSize = 11.5.sp,
-                                color = palette.textSecondary
+                        if (hasCustomStorageFolders) {
+                            ConsoleSecondaryButton(
+                                text = "Default",
+                                onClick = onResetCustomStorageFoldersClick
                             )
                         }
                     }
                 }
-            }
 
-            Spacer(Modifier.height(18.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                ConsoleSecondaryButton(text = "Cancel", onClick = onDismiss)
-                Spacer(Modifier.width(8.dp))
-                ConsolePrimaryButton(
-                    text = if (hasPendingBuild) "Save & Build" else "Save Location",
-                    onClick = onConfirm
-                )
+                if (volumes.isNotEmpty()) {
+                    HorizontalDivider(color = palette.divider)
+                    Text("Storage Volume", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
+                    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        volumes.forEach { vol ->
+                            val isSelected = selectedVolumeId == vol.id ||
+                                (selectedVolumeId.isBlank() && vol.isRemovableSdCard) ||
+                                (selectedVolumeId.isBlank() && volumes.size == 1)
+                            val shape = RoundedCornerShape(12.dp)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .consoleFocusable(
+                                        cornerRadius = 12.dp,
+                                        scaleOnFocus = 1.015f,
+                                        isSelected = isSelected,
+                                        onClick = { onSelectVolume(vol.id) }
+                                    )
+                                    .background(
+                                        if (isSelected) palette.accentPrimary.copy(alpha = if (palette.isDark) 0.18f else 0.10f)
+                                        else palette.glassCardSubtle,
+                                        shape
+                                    )
+                                    .border(
+                                        width = if (isSelected) 1.4.dp else 1.dp,
+                                        color = if (isSelected) palette.accentPrimary.copy(alpha = 0.7f) else palette.glassBorder,
+                                        shape = shape
+                                    )
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(18.dp)
+                                        .clip(CircleShape)
+                                        .border(2.dp, if (isSelected) palette.accentPrimary else palette.textMuted, CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (isSelected) {
+                                        Icon(Icons.Rounded.CheckCircle, null, tint = palette.accentPrimary, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(vol.label, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                                    Text(
+                                        "${StorageManager.formatBytes(vol.freeBytes)} free",
+                                        fontSize = 11.sp,
+                                        color = palette.textSecondary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ConsoleSecondaryButton(text = "Cancel", onClick = onDismiss)
+                    Spacer(Modifier.width(8.dp))
+                    ConsolePrimaryButton(
+                        text = if (hasPendingBuild) "Save & Build" else "Save Folders",
+                        onClick = onConfirm
+                    )
+                }
             }
         }
     }

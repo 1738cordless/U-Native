@@ -41,6 +41,9 @@ public:
     // Compiles all functions in the RPX module ahead of time.
     AotCompilationReport compile_module(const RpxModule& mod, const PpcProgramCfg& cfg);
 
+    // Appends a dynamically loaded .rpl module's imports & compiled functions without resetting main RPX.
+    void append_module(const RpxModule& mod, const PpcProgramCfg& cfg);
+
     // Registers a dynamically resolved import trampoline (used by OSDynLoad_FindExport).
     void register_dynamic_import(uint32_t addr, const std::string& module_name,
                                  const std::string& symbol_name);
@@ -69,6 +72,14 @@ private:
     std::vector<CompiledFunc> funcs_;
     std::unordered_map<uint32_t, size_t> func_by_addr_;
     std::unordered_map<uint32_t, RpxImportSymbol> imports_by_addr_;
+    // O(1) flat decoded-instruction lookup table for hot main .text execution (avoids per-insn hash/binary search!)
+    uint32_t flat_base_ = 0;
+    uint32_t flat_end_ = 0;
+    std::vector<PpcInsn> flat_insns_;
+    std::vector<uint8_t> flat_flags_; // 0=empty, 1=decoded PpcInsn, 2=native ARM64 leaf entry
+    uint32_t min_import_va_ = UINT32_MAX;
+    uint32_t max_import_va_ = 0;
+    uint32_t null_bctrl_recoveries_ = 0;
     AotCompilationReport report_;
 
     // Executable memory slab for native ARM64 AOT codegen on Android ARM64

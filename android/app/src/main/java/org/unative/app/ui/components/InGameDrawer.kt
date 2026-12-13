@@ -5,7 +5,6 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -40,15 +39,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -67,7 +58,6 @@ import org.unative.app.ui.state.PlaytimeStore
 import org.unative.app.ui.theme.LocalUNativeColors
 import org.unative.app.ui.theme.UNativeAccentGreen
 import org.unative.app.ui.theme.UNativeCoral
-import org.unative.app.ui.theme.UNativeCyanGlow
 import kotlin.math.roundToInt
 
 /**
@@ -115,6 +105,7 @@ fun BoxScope.InGameRightDrawerHost(
     gyroEnabled: Boolean,
     showPerfHud: Boolean,
     resScale: Float,
+    liveFps: Float = 0f,
     frameGenMode: FrameGenMode = FrameGenMode.OFF,
     usingCustomProfile: Boolean = false,
     onOpen: () -> Unit,
@@ -236,6 +227,7 @@ fun BoxScope.InGameRightDrawerHost(
                     .background(UNativeAccentGreen)
             )
             val hudParts = buildList {
+                if (liveFps > 0.5f) add("${liveFps.roundToInt()} FPS")
                 add("Vulkan")
                 add(screenMode.shortLabel)
                 add("${"%.2f".format(resScale)}x")
@@ -313,7 +305,7 @@ fun BoxScope.InGameRightDrawerHost(
             .align(Alignment.CenterEnd)
             .fillMaxHeight()
     ) {
-        val drawerShape = RoundedCornerShape(22.dp)
+        val drawerShape = RoundedCornerShape(16.dp)
         val totalSeconds = priorTotalPlaytimeSeconds + sessionSeconds
         var closeDragAccum by remember { mutableFloatStateOf(0f) }
 
@@ -327,7 +319,6 @@ fun BoxScope.InGameRightDrawerHost(
                 modifier = Modifier
                     .width(340.dp)
                     .fillMaxHeight()
-                    .shadow(16.dp, drawerShape, ambientColor = Color.Black.copy(alpha = 0.45f))
                     .clip(drawerShape)
                     .background(palette.glassCardElevated.copy(alpha = 0.98f))
                     .border(1.dp, palette.glassBorder, drawerShape)
@@ -568,51 +559,17 @@ fun BoxScope.InGameRightDrawerHost(
 }
 
 /**
- * Shared GPU-draw-phase breathing cyan focus ring modifier specifically for deterministic cursor rows.
+ * Unified zero-bloom Switch-style fluid cyan focus border for deterministic in-game drawer rows.
  */
 @Composable
 private fun Modifier.drawerBreathingCursor(
     focused: Boolean,
-    cornerRadiusDp: Float = 14f
-): Modifier {
-    val palette = LocalUNativeColors.current
-    val breathState = LocalCursorBreath.current
-    val scale by animateFloatAsState(
-        targetValue = if (focused) 1.022f else 1f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioLowBouncy,
-            stiffness = Spring.StiffnessMedium
-        ),
-        label = "drawerRowScale"
-    )
-
-    return this
-        .graphicsLayer {
-            scaleX = scale
-            scaleY = scale
-        }
-        .drawBehind {
-            if (!focused) return@drawBehind
-            val b = breathState.value
-            val cr = CornerRadius(cornerRadiusDp.dp.toPx(), cornerRadiusDp.dp.toPx())
-            val outerSpread = (3.2f + b * 2.4f).dp.toPx()
-            val strokeColor = lerp(palette.focusRingPrimary, UNativeCyanGlow, b * 0.65f)
-
-            drawRoundRect(
-                color = palette.focusRingPrimary.copy(alpha = 0.20f + b * 0.16f),
-                topLeft = Offset(-outerSpread, -outerSpread),
-                size = Size(size.width + outerSpread * 2f, size.height + outerSpread * 2f),
-                cornerRadius = CornerRadius(cr.x + outerSpread, cr.y + outerSpread)
-            )
-            drawRoundRect(
-                color = strokeColor.copy(alpha = 0.88f + b * 0.12f),
-                topLeft = Offset(-1.2.dp.toPx(), -1.2.dp.toPx()),
-                size = Size(size.width + 2.4.dp.toPx(), size.height + 2.4.dp.toPx()),
-                cornerRadius = CornerRadius(cr.x + 1.2.dp.toPx(), cr.y + 1.2.dp.toPx()),
-                style = Stroke(width = 2.4.dp.toPx())
-            )
-        }
-}
+    cornerRadiusDp: Float = 12f
+): Modifier = this.explicitBreathingCursor(
+    active = focused,
+    cornerRadius = cornerRadiusDp.dp,
+    scaleWhenActive = 1.018f
+)
 
 @Composable
 private fun DrawerActionRow(

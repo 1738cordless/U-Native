@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <istream>
 #include <memory>
 #include <string>
@@ -42,8 +43,20 @@ public:
     VoidResult open_from_stream(std::unique_ptr<std::istream> stream, const std::string& display_name);
     // Takes ownership of a POSIX file descriptor (ideal for zero-copy Android SAF content:// URIs).
     VoidResult open_from_fd(int fd, const std::string& display_name);
+    // Opens an already-unpacked standalone build directory containing code/, content/, meta/.
+    VoidResult open_directory(const std::string& dir_path);
     void close();
-    [[nodiscard]] bool is_open() const noexcept { return reader_ != nullptr; }
+    [[nodiscard]] bool is_open() const noexcept { return reader_ != nullptr || !dir_root_.empty(); }
+    [[nodiscard]] bool is_directory_backed() const noexcept { return !dir_root_.empty(); }
+    [[nodiscard]] const std::string& directory_root() const noexcept { return dir_root_; }
+
+    using ExtractProgressFn = std::function<void(
+        uint64_t files_done, uint64_t files_total,
+        uint64_t bytes_done, uint64_t bytes_total,
+        const std::string& current_file)>;
+
+    // Extracts all overlaid base + update + DLC files from an opened .wua into a standalone build directory.
+    VoidResult extract_to_directory(const std::string& out_dir, const ExtractProgressFn& on_progress = {}) const;
 
     [[nodiscard]] const WuaTitleMetadata& metadata() const noexcept { return metadata_; }
     [[nodiscard]] const std::string& source_path() const noexcept { return source_path_; }
@@ -69,6 +82,7 @@ public:
 
 private:
     std::unique_ptr<ZArchiveReader> reader_;
+    std::string dir_root_;
     std::string source_path_;
     std::string base_root_;
     std::string update_root_;

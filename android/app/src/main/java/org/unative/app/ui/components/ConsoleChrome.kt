@@ -29,7 +29,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -66,8 +65,8 @@ fun rememberSystemStatus(): SystemStatusSnapshot {
     var snapshot by remember { mutableStateOf(readSystemStatus(context)) }
     LaunchedEffect(Unit) {
         while (true) {
+            delay(30_000L)
             snapshot = readSystemStatus(context)
-            delay(15_000L)
         }
     }
     return snapshot
@@ -147,18 +146,13 @@ fun ConsoleMainTopBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Circular U Native Emblem (mirrors reference top-left circular medallion)
+            // Circular U Native Emblem (crisp border, zero heavy shadow lag)
             Box(
                 modifier = Modifier
-                    .size(42.dp)
-                    .shadow(
-                        elevation = if (palette.isDark) 4.dp else 6.dp,
-                        shape = CircleShape,
-                        ambientColor = Color.Black.copy(alpha = 0.14f)
-                    )
+                    .size(40.dp)
                     .clip(CircleShape)
                     .background(palette.glassCard)
-                    .border(2.dp, palette.glassHighlightTop, CircleShape)
+                    .border(1.5.dp, palette.glassBorder, CircleShape)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -268,7 +262,7 @@ private fun TopBarIconItem(
     onClick: () -> Unit
 ) {
     val palette = LocalUNativeColors.current
-    val shape = RoundedCornerShape(13.dp)
+    val shape = RoundedCornerShape(11.dp)
     val isActiveNavTab = isActiveTab && action != TopBarAction.FILTER
 
     Column(
@@ -277,63 +271,50 @@ private fun TopBarIconItem(
     ) {
         Box(
             modifier = Modifier
-                .defaultMinSize(minWidth = 40.dp, minHeight = 40.dp)
+                .size(40.dp)
                 .explicitBreathingCursor(
                     active = isCursorFocused,
-                    cornerRadius = 13.dp,
-                    scaleWhenActive = 1.07f
+                    cornerRadius = 11.dp,
+                    scaleWhenActive = 1.05f
                 )
                 .clip(shape)
                 .background(
                     if (isActiveNavTab) {
-                        tint.copy(alpha = if (palette.isDark) 0.18f else 0.11f)
+                        palette.glassCard.copy(alpha = if (palette.isDark) 0.9f else 0.95f)
                     } else Color.Transparent
+                )
+                .then(
+                    if (isActiveNavTab) Modifier.border(1.dp, palette.glassBorder, shape) else Modifier
                 )
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClick = onClick
-                )
-                .padding(horizontal = if (isActiveNavTab) 11.dp else 7.dp, vertical = 7.dp),
+                ),
             contentAlignment = Alignment.Center
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Icon(
-                    imageVector = action.icon,
-                    contentDescription = action.label,
-                    tint = tint,
-                    modifier = Modifier.size(24.dp)
-                )
-                if (isActiveNavTab) {
-                    Text(
-                        text = action.label,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.textPrimary,
-                        maxLines = 1
-                    )
-                }
-            }
+            Icon(
+                imageVector = action.icon,
+                contentDescription = action.label,
+                tint = tint,
+                modifier = Modifier.size(24.dp)
+            )
             if (showBadgeDot) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .offset(x = 3.dp, y = (-3).dp)
-                        .size(8.dp)
+                        .padding(4.dp)
+                        .size(7.dp)
                         .clip(CircleShape)
                         .background(badgeColor)
-                        .border(1.2.dp, palette.backdropTop, CircleShape)
                 )
             }
         }
 
-        // Subtle active tab bar underneath (clean spatial anchor!)
+        // Crisp razor-thin active tab anchor
         Box(
             modifier = Modifier
-                .width(if (isActiveNavTab) 20.dp else 0.dp)
+                .width(if (isActiveNavTab) 16.dp else 0.dp)
                 .height(2.5.dp)
                 .clip(CircleShape)
                 .background(tint)
@@ -449,21 +430,8 @@ fun ThemePreviewCard(
                 )
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val bg = if (previewDark) Color(0xFF121620) else Color(0xFFF7F8FA)
-                val dotColor = if (previewDark) Color(0xFF1B2130) else Color(0xFFEBEEF2)
+                val bg = if (previewDark) Color(0xFF141820) else Color(0xFFF6F7F9)
                 drawRect(bg)
-
-                // Soft dot backdrop inside preview
-                val dotStep = 8.dp.toPx()
-                var dy = dotStep * 0.5f
-                while (dy < size.height) {
-                    var dx = dotStep * 0.5f
-                    while (dx < size.width) {
-                        drawCircle(dotColor, radius = 1.8.dp.toPx(), center = Offset(dx, dy))
-                        dx += dotStep
-                    }
-                    dy += dotStep
-                }
 
                 // Top-left circular emblem + 4 colored top icons + right clock
                 drawCircle(

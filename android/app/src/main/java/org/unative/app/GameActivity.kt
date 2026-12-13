@@ -402,6 +402,7 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                         gyroEnabled = gyroOn,
                         showPerfHud = showPerfHud,
                         resScale = resScale,
+                        liveFps = runtimeStatus.fps,
                         frameGenMode = frameGenMode,
                         usingCustomProfile = usingCustomProfile,
                         onOpen = { drawerOpenState.value = true },

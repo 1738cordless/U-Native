@@ -20,6 +20,11 @@ object UNativeBridge {
     external fun nativeLoadWuaIconRgbaFd(fd: Int, displayName: String, outDims: IntArray): ByteArray?
     external fun nativeBuildGame(path: String): String
     external fun nativeBuildGameFd(fd: Int, displayName: String): String
+    external fun nativeBuildWuaToDirFd(fd: Int, displayName: String, outDir: String): String
+    external fun nativeLoadBuiltDir(dirPath: String): String
+    external fun nativeInspectBuiltDir(dirPath: String): String
+    external fun nativeLoadBuiltDirIconRgba(dirPath: String, outDims: IntArray): ByteArray?
+    external fun nativeGetBuildProgressJson(): String
     external fun nativeStartWithSurface(
         surface: Surface?,
         width: Int,
@@ -130,15 +135,34 @@ object UNativeBridge {
         )
     }
 
-    // Zero-copy AOT build directly from an Android SAF content:// URI
-    fun buildGameUri(resolver: ContentResolver, uri: Uri, displayName: String): BuildResultInfo {
-        val jsonStr = resolver.openFileDescriptor(uri, "r")?.use { pfd ->
-            nativeBuildGameFd(pfd.detachFd(), displayName)
-        } ?: return BuildResultInfo(
-            success = false,
-            errorMessage = "Could not open file descriptor for $displayName (check storage permissions)"
-        )
+    data class BuildProgressSnapshot(
+        val stageIndex: Int = 0,
+        val progress: Float = 0f,
+        val filesDone: Long = 0L,
+        val filesTotal: Long = 0L,
+        val bytesDone: Long = 0L,
+        val bytesTotal: Long = 0L,
+        val detail: String = ""
+    )
 
+    fun getBuildProgress(): BuildProgressSnapshot {
+        return try {
+            val js = JSONObject(nativeGetBuildProgressJson())
+            BuildProgressSnapshot(
+                stageIndex = js.optInt("stageIndex", 0),
+                progress = js.optDouble("progress", 0.0).toFloat(),
+                filesDone = js.optLong("filesDone", 0L),
+                filesTotal = js.optLong("filesTotal", 0L),
+                bytesDone = js.optLong("bytesDone", 0L),
+                bytesTotal = js.optLong("bytesTotal", 0L),
+                detail = js.optString("detail", "")
+            )
+        } catch (_: Exception) {
+            BuildProgressSnapshot()
+        }
+    }
+
+    private fun parseBuildResultJson(jsonStr: String): BuildResultInfo {
         val json = JSONObject(jsonStr)
         return if (json.optBoolean("ok", false)) {
             BuildResultInfo(
@@ -159,5 +183,67 @@ object UNativeBridge {
                 errorMessage = json.optString("error", "Unknown build error")
             )
         }
+    }
+
+    // Standalone build: unpacks overlaid Base+Update+DLC from .wua URI into outDir and builds it.
+    fun buildWuaToDirectoryUri(
+        resolver: ContentResolver,
+        uri: Uri,
+        displayName: String,
+        outDir: String
+    ): BuildResultInfo {
+        val jsonStr = resolver.openFileDescriptor(uri, "r")?.use { pfd ->
+            nativeBuildWuaToDirFd(pfd.detachFd(), displayName, outDir)
+        } ?: return BuildResultInfo(
+            success = false,
+            errorMessage = "Could not open file descriptor for $displayName (check storage permissions)"
+        )
+        return parseBuildResultJson(jsonStr)
+    }
+
+    // Fast standalone load directly from an unpacked build directory (works even if original .wua was deleted!).
+    fun loadBuiltDirectory(dirPath: String): BuildResultInfo {
+        return parseBuildResultJson(nativeLoadBuiltDir(dirPath))
+    }
+
+    // Inspects a standalone built game directory so built games remain in the Library without the original .wua.
+    fun inspectBuiltDirectory(dirPath: String): WuaGameEntry? {
+        val jsonStr = nativeInspectBuiltDir(dirPath)
+        val json = JSONObject(jsonStr)
+        if (!json.optBoolean("ok", false)) return null
+
+        val dims = IntArray(2)
+        val rgba = nativeLoadBuiltDirIconRgba(dirPath, dims)
+        val iconBitmap = if (rgba != null && dims[0] > 0 && dims[1] > 0) {
+            Bitmap.createBitmap(dims[0], dims[1], Bitmap.Config.ARGB_8888).apply {
+                copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
+            }
+        } else null
+
+        return WuaGameEntry(
+            filePath = dirPath,
+            titleId = json.optString("titleId", "UNKNOWN"),
+            titleName = json.optString("titleName", dirPath.substringAfterLast('/')),
+            shortName = json.optString("shortName", dirPath.substringAfterLast('/')),
+            publisher = json.optString("publisher", ""),
+            productCode = json.optString("productCode", ""),
+            version = json.optInt("version", 0),
+            hasUpdate = json.optBoolean("hasUpdate", false),
+            hasDlc = json.optBoolean("hasDlc", false),
+            mainRpx = json.optString("mainRpx", ""),
+            icon = iconBitmap,
+            isBuilt = true
+        )
+    }
+
+    // Zero-copy AOT build directly from an Android SAF content:// URI
+    fun buildGameUri(resolver: ContentResolver, uri: Uri, displayName: String): BuildResultInfo {
+        val jsonStr = resolver.openFileDescriptor(uri, "r")?.use { pfd ->
+            nativeBuildGameFd(pfd.detachFd(), displayName)
+        } ?: return BuildResultInfo(
+            success = false,
+            errorMessage = "Could not open file descriptor for $displayName (check storage permissions)"
+        )
+        return parseBuildResultJson(jsonStr)
     }
 }

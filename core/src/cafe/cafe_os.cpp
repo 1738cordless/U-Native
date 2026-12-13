@@ -173,9 +173,9 @@ uint32_t gx2_format_bpp(uint32_t fmt) {
 } // namespace
 
 CafeOsRuntime::CafeOsRuntime() {
-    heaps_[MEM1_HEAP_HANDLE] = GuestHeap{0xF4000040u, 0xF6000000u, 0xF4000040u, 0xF6000000u, {}};
-    heaps_[MEM2_HEAP_HANDLE] = GuestHeap{0x18010000u, 0x48000000u, 0x18010000u, 0x48000000u, {}};
-    heaps_[FG_HEAP_HANDLE]   = GuestHeap{0xE0100000u, 0xE4000000u, 0xE0100000u, 0xE4000000u, {}};
+    heaps_[MEM1_HEAP_HANDLE] = GuestHeap{0xF4000040u, 0xF6000000u, 0xF4000040u, 0xF6000000u, {}, {}, {}};
+    heaps_[MEM2_HEAP_HANDLE] = GuestHeap{0x18010000u, 0x48000000u, 0x18010000u, 0x48000000u, {}, {}, {}};
+    heaps_[FG_HEAP_HANDLE]   = GuestHeap{0xE0100000u, 0xE4000000u, 0xE0100000u, 0xE4000000u, {}, {}, {}};
     register_coreinit();
     register_vpad();
     register_gx2();
@@ -193,6 +193,7 @@ CafeOsRuntime::GuestHeap& CafeOsRuntime::get_or_init_heap(uint32_t handle) {
 
 uint32_t CafeOsRuntime::heap_alloc(uint32_t handle, uint32_t size, int32_t align_signed) {
     if (size == 0) size = 4;
+    size = (size + 3u) & ~3u;
     auto& h = get_or_init_heap(handle);
     uint32_t align = (align_signed == 0) ? 16u : static_cast<uint32_t>(std::abs(align_signed));
     if (align < 4) align = 4;
@@ -200,6 +201,23 @@ uint32_t CafeOsRuntime::heap_alloc(uint32_t handle, uint32_t size, int32_t align
     uint32_t p2 = 4;
     while (p2 < align && p2 < 0x100000u) p2 <<= 1;
     align = p2;
+
+    // 1. Try reusing a coalesced freed block first (prevents OOM in long-running titles like SM3DW!)
+    if (!h.free_blocks.empty()) {
+        for (auto it = h.free_blocks.begin(); it != h.free_blocks.end(); ++it) {
+            const uint32_t b_start = it->first;
+            const uint32_t b_end = b_start + it->second;
+            const uint32_t aligned = (b_start + (align - 1u)) & ~(align - 1u);
+            if (aligned >= b_start && static_cast<uint64_t>(aligned) + size <= b_end) {
+                const uint32_t alloc_end = aligned + size;
+                h.free_blocks.erase(it);
+                if (aligned > b_start) h.free_blocks[b_start] = aligned - b_start;
+                if (b_end > alloc_end) h.free_blocks[alloc_end] = b_end - alloc_end;
+                h.alloc_sizes[aligned] = size;
+                return aligned;
+            }
+        }
+    }
 
     if (align_signed < 0) {
         if (h.top < size || h.top - size < h.bot) {
@@ -210,7 +228,9 @@ uint32_t CafeOsRuntime::heap_alloc(uint32_t handle, uint32_t size, int32_t align
         }
         const uint32_t addr = (h.top - size) & ~(align - 1u);
         if (addr < h.bot) return 0;
+        const uint32_t real_sz = h.top - addr;
         h.top = addr;
+        h.alloc_sizes[addr] = real_sz;
         return addr;
     }
     const uint32_t aligned = (h.bot + (align - 1u)) & ~(align - 1u);
@@ -220,8 +240,62 @@ uint32_t CafeOsRuntime::heap_alloc(uint32_t handle, uint32_t size, int32_t align
         Logger::warn("Heap", b);
         return 0;
     }
+    if (aligned > h.bot) {
+        h.free_blocks[h.bot] = aligned - h.bot;
+    }
     h.bot = aligned + size;
+    h.alloc_sizes[aligned] = size;
     return aligned;
+}
+
+void CafeOsRuntime::heap_free(uint32_t handle, uint32_t ptr) {
+    if (!ptr) return;
+    auto& h = get_or_init_heap(handle);
+    auto sz_it = h.alloc_sizes.find(ptr);
+    if (sz_it == h.alloc_sizes.end()) return;
+    uint32_t start = ptr;
+    uint32_t size = sz_it->second;
+    h.alloc_sizes.erase(sz_it);
+
+    // Coalesce with adjacent free blocks
+    auto next = h.free_blocks.lower_bound(start);
+    if (next != h.free_blocks.end() && start + size == next->first) {
+        size += next->second;
+        next = h.free_blocks.erase(next);
+    }
+    if (next != h.free_blocks.begin()) {
+        auto prev = std::prev(next);
+        if (prev->first + prev->second == start) {
+            start = prev->first;
+            size += prev->second;
+            h.free_blocks.erase(prev);
+        }
+    }
+    // Reclaim frontier directly into bot / top when possible
+    if (start + size == h.bot) {
+        h.bot = start;
+    } else if (start == h.top) {
+        h.top = start + size;
+    } else {
+        h.free_blocks[start] = size;
+    }
+}
+
+void CafeOsRuntime::heap_free_any(uint32_t ptr) {
+    if (!ptr) return;
+    for (auto& [handle, h] : heaps_) {
+        if (h.alloc_sizes.contains(ptr)) {
+            heap_free(handle, ptr);
+            return;
+        }
+    }
+}
+
+uint32_t CafeOsRuntime::heap_block_size(uint32_t handle, uint32_t ptr) {
+    if (!ptr) return 0;
+    auto& h = get_or_init_heap(handle);
+    if (auto it = h.alloc_sizes.find(ptr); it != h.alloc_sizes.end()) return it->second;
+    return 4096u;
 }
 
 uint32_t CafeOsRuntime::heap_allocatable(uint32_t handle, uint32_t align) {
@@ -229,10 +303,22 @@ uint32_t CafeOsRuntime::heap_allocatable(uint32_t handle, uint32_t align) {
     if (align < 4) align = 16;
     uint32_t p2 = 4;
     while (p2 < align && p2 < 0x100000u) p2 <<= 1;
+    uint32_t best = 0;
     const uint32_t aligned = (h.bot + (p2 - 1u)) & ~(p2 - 1u);
-    if (aligned + 0x10000u >= h.top) return (aligned < h.top) ? (h.top - aligned) : 0;
-    // Leave 64 KiB alignment headroom so callers passing the returned size with stricter alignment succeed
-    return (h.top - aligned - 0x10000u) & ~0xFFFu;
+    if (aligned < h.top) {
+        const uint32_t gap = h.top - aligned;
+        // Reserve 16 MiB headroom on MEM2 base heap so OSAllocFromSystem / erreula / LCAlloc
+        // still succeed after a game allocates the entire reported MEM2 size into its root sub-heap!
+        const uint32_t reserve = (handle == MEM2_HEAP_HANDLE && gap > 0x2000000u) ? 0x1000000u : 0x10000u;
+        best = (gap > reserve) ? ((gap - reserve) & ~0xFFFu) : gap;
+    }
+    for (const auto& [addr, sz] : h.free_blocks) {
+        const uint32_t a = (addr + (p2 - 1u)) & ~(p2 - 1u);
+        if (a >= addr && a < addr + sz) {
+            best = std::max(best, (addr + sz) - a);
+        }
+    }
+    return best;
 }
 
 void CafeOsRuntime::set_vpad_input(const VpadInputState& input) {
@@ -1031,7 +1117,9 @@ void CafeOsRuntime::register_coreinit() {
     handlers_["coreinit::MEMAllocFromDefaultHeapEx"] = [this](PpcCpuState& ctx, GuestMemory&) {
         ctx.gpr[3] = heap_alloc(MEM2_HEAP_HANDLE, ctx.gpr[3], static_cast<int32_t>(ctx.gpr[4]));
     };
-    handlers_["coreinit::MEMFreeToDefaultHeap"] = noop_void;
+    handlers_["coreinit::MEMFreeToDefaultHeap"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        heap_free_any(ctx.gpr[3]);
+    };
     handlers_["coreinit::MEMGetBaseHeapHandle"] = [](PpcCpuState& ctx, GuestMemory&) {
         if (ctx.gpr[3] == 0) ctx.gpr[3] = MEM1_HEAP_HANDLE;
         else if (ctx.gpr[3] == 1) ctx.gpr[3] = MEM2_HEAP_HANDLE;
@@ -1042,8 +1130,8 @@ void CafeOsRuntime::register_coreinit() {
     };
     handlers_["coreinit::MEMCreateExpHeapEx"] = [this](PpcCpuState& ctx, GuestMemory&) {
         const uint32_t start = ctx.gpr[3], size = ctx.gpr[4];
-        if (start && size > 0x100) {
-            heaps_[start] = GuestHeap{start + 0x100u, start + size, start + 0x100u, start + size, {}};
+        if (start && size > 0x60) {
+            heaps_[start] = GuestHeap{start + 0x60u, start + size, start + 0x60u, start + size, {}, {}, {}};
         }
         ctx.gpr[3] = start;
     };
@@ -1052,7 +1140,7 @@ void CafeOsRuntime::register_coreinit() {
     handlers_["coreinit::MEMInitBlockHeap"] = [this](PpcCpuState& ctx, GuestMemory&) {
         const uint32_t heap = ctx.gpr[3], start = ctx.gpr[4], end = ctx.gpr[5];
         if (heap && end > start) {
-            heaps_[heap] = GuestHeap{start, end, start, end, {}};
+            heaps_[heap] = GuestHeap{start, end, start, end, {}, {}, {}};
         }
         ctx.gpr[3] = heap;
     };
@@ -1070,15 +1158,25 @@ void CafeOsRuntime::register_coreinit() {
     handlers_["coreinit::MEMAllocFromUnitHeap"]    = [this](PpcCpuState& ctx, GuestMemory&) {
         ctx.gpr[3] = heap_alloc(ctx.gpr[3], 256, 16);
     };
-    handlers_["coreinit::MEMFreeToExpHeap"] = noop_void;
+    handlers_["coreinit::MEMFreeToExpHeap"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        heap_free(ctx.gpr[3], ctx.gpr[4]);
+    };
     handlers_["coreinit::MEMFreeToFrmHeap"] = [this](PpcCpuState& ctx, GuestMemory&) {
         auto& h = get_or_init_heap(ctx.gpr[3]);
         const uint32_t mode = ctx.gpr[4];
-        if (mode & 1u) h.bot = h.start;
+        if (mode & 1u) {
+            h.bot = h.start;
+            h.free_blocks.clear();
+            h.alloc_sizes.clear();
+        }
         if (mode & 2u) h.top = h.end;
     };
-    handlers_["coreinit::MEMFreeToBlockHeap"] = noop_void;
-    handlers_["coreinit::MEMFreeToUnitHeap"]  = noop_void;
+    handlers_["coreinit::MEMFreeToBlockHeap"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        heap_free(ctx.gpr[3], ctx.gpr[4]);
+    };
+    handlers_["coreinit::MEMFreeToUnitHeap"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        heap_free(ctx.gpr[3], ctx.gpr[4]);
+    };
     handlers_["coreinit::MEMRecordStateForFrmHeap"] = [this](PpcCpuState& ctx, GuestMemory&) {
         auto& h = get_or_init_heap(ctx.gpr[3]);
         h.states[ctx.gpr[4]] = {h.bot, h.top};
@@ -1114,7 +1212,9 @@ void CafeOsRuntime::register_coreinit() {
     handlers_["coreinit::MEMGetAllocatableSizeForFrmHeapEx"]   = handlers_["coreinit::MEMGetAllocatableSizeForExpHeapEx"];
     handlers_["coreinit::MEMGetAllocatableSizeForBlockHeapEx"] = handlers_["coreinit::MEMGetAllocatableSizeForExpHeapEx"];
     handlers_["coreinit::MEMGetTotalFreeSizeForBlockHeap"]     = handlers_["coreinit::MEMGetTotalFreeSizeForExpHeap"];
-    handlers_["coreinit::MEMGetSizeForMBlockExpHeap"]          = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 4096u; };
+    handlers_["coreinit::MEMGetSizeForMBlockExpHeap"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        ctx.gpr[3] = heap_block_size(MEM2_HEAP_HANDLE, ctx.gpr[3]);
+    };
     handlers_["coreinit::MEMResizeForMBlockExpHeap"]           = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = ctx.gpr[5]; };
     handlers_["coreinit::MEMSetGroupIDForExpHeap"]             = noop_zero;
     handlers_["coreinit::MEMGetGroupIDForExpHeap"]             = noop_zero;
@@ -1123,7 +1223,88 @@ void CafeOsRuntime::register_coreinit() {
     handlers_["coreinit::OSAllocFromSystem"] = [this](PpcCpuState& ctx, GuestMemory&) {
         ctx.gpr[3] = heap_alloc(MEM2_HEAP_HANDLE, ctx.gpr[3], ctx.gpr[4] ? static_cast<int32_t>(ctx.gpr[4]) : 16);
     };
-    handlers_["coreinit::OSFreeToSystem"] = noop_void;
+    handlers_["coreinit::OSFreeToSystem"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        heap_free_any(ctx.gpr[3]);
+    };
+    handlers_["coreinit::MEMInitAllocatorForExpHeap"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t alloc_va = ctx.gpr[3], heap_va = ctx.gpr[4], align = ctx.gpr[5];
+        if (alloc_va) {
+            mem.write32(alloc_va + 0, 0);
+            mem.write32(alloc_va + 4, heap_va);
+            mem.write32(alloc_va + 8, align ? align : 16u);
+            mem.write32(alloc_va + 12, 0);
+        }
+    };
+    handlers_["coreinit::MEMAllocFromAllocator"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t alloc_va = ctx.gpr[3], size = ctx.gpr[4];
+        const uint32_t heap_va = alloc_va ? mem.read32(alloc_va + 4) : MEM2_HEAP_HANDLE;
+        const int32_t align = alloc_va ? static_cast<int32_t>(mem.read32(alloc_va + 8)) : 16;
+        ctx.gpr[3] = heap_alloc(heap_va ? heap_va : MEM2_HEAP_HANDLE, size, align ? align : 16);
+    };
+    handlers_["coreinit::MEMFreeToAllocator"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t alloc_va = ctx.gpr[3], ptr = ctx.gpr[4];
+        const uint32_t heap_va = alloc_va ? mem.read32(alloc_va + 4) : MEM2_HEAP_HANDLE;
+        heap_free(heap_va ? heap_va : MEM2_HEAP_HANDLE, ptr);
+    };
+    // Locked Cache DMA (used by Mario Kart 8 / Nintendo physics & audio DSP)
+    handlers_["coreinit::LCAlloc"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        ctx.gpr[3] = heap_alloc(MEM2_HEAP_HANDLE, ctx.gpr[3] ? ctx.gpr[3] : 0x4000u, 64);
+    };
+    handlers_["coreinit::LCDealloc"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        heap_free(MEM2_HEAP_HANDLE, ctx.gpr[3]);
+    };
+    handlers_["coreinit::LCEnableDMA"]  = noop_one;
+    handlers_["coreinit::LCDisableDMA"] = noop_void;
+    handlers_["coreinit::LCIsDMAEnabled"] = noop_one;
+    handlers_["coreinit::LCGetUnallocated"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 0x4000u; };
+    handlers_["coreinit::LCWaitDMAQueue"] = noop_void;
+    handlers_["coreinit::LCLoadDMABlocks"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t dst = ctx.gpr[3], src = ctx.gpr[4], blocks = ctx.gpr[5];
+        const uint32_t bytes = (blocks == 0 ? 128u : blocks) * 32u;
+        if (const uint8_t* sp = mem.translate(src, bytes)) {
+            if (uint8_t* dp = mem.translate(dst, bytes)) std::memcpy(dp, sp, bytes);
+        }
+        ctx.gpr[3] = 0;
+    };
+    handlers_["coreinit::LCStoreDMABlocks"] = handlers_["coreinit::LCLoadDMABlocks"];
+    // Shared System Data (e.g. Wii U standard font buffer required by Mario Kart 8 & Nintendo UI)
+    handlers_["coreinit::OSGetSharedData"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t out_ptr_va = ctx.gpr[5];
+        const uint32_t out_sz_va  = ctx.gpr[6];
+        constexpr uint32_t SHARED_SZ = 0x40000u; // 256 KiB placeholder buffer
+        const uint32_t buf = heap_alloc(MEM2_HEAP_HANDLE, SHARED_SZ, 64);
+        if (buf) {
+            if (uint8_t* p = mem.translate(buf, SHARED_SZ)) std::memset(p, 0, SHARED_SZ);
+        }
+        if (out_ptr_va) mem.write32(out_ptr_va, buf);
+        if (out_sz_va)  mem.write32(out_sz_va, buf ? SHARED_SZ : 0u);
+        ctx.gpr[3] = buf ? 1u : 0u;
+    };
+    handlers_["coreinit::OSWaitEventWithTimeout"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        const uint32_t ev_va = ctx.gpr[3];
+        auto it = events_.find(ev_va);
+        if (it != events_.end() && it->second.first) {
+            if (it->second.second) it->second.first = false;
+            ctx.gpr[3] = 1;
+            return;
+        }
+        yield_requested_ = true;
+        ctx.gpr[3] = 0; // timed out cleanly without deadlocking
+    };
+    handlers_["coreinit::OSInitRendezvous"] = noop_void;
+    handlers_["coreinit::OSWaitRendezvous"] = noop_one;
+    handlers_["coreinit::OSGetSecurityLevel"] = noop_zero;
+    handlers_["coreinit::OSGetScreenCapturePermission"] = noop_one;
+    handlers_["coreinit::OSSetScreenCapturePermission"] = noop_one;
+    handlers_["coreinit::FSGetVolumeState"] = noop_one; // FS_VOLSTATE_READY = 1
+    handlers_["coreinit::FSGetCwd"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t buf = ctx.gpr[5], sz = ctx.gpr[6];
+        if (buf && sz >= 2) {
+            mem.write8(buf, '/');
+            mem.write8(buf + 1, 0);
+        }
+        ctx.gpr[3] = 0;
+    };
     handlers_["coreinit::DCFlushRange"] = noop_void;
     handlers_["coreinit::DCFlushRangeNoSync"] = noop_void;
     handlers_["coreinit::DCInvalidateRange"] = noop_void;
@@ -1156,12 +1337,27 @@ void CafeOsRuntime::register_coreinit() {
     handlers_["coreinit::OSDynLoad_Acquire"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
         const std::string raw_mod = mem.read_cstring(ctx.gpr[3], 128);
         const std::string mod = strip_rpl_suffix(raw_mod);
+        if (auto existing = dynload_handle_by_name_.find(mod); existing != dynload_handle_by_name_.end()) {
+            if (ctx.gpr[4]) mem.write32(ctx.gpr[4], existing->second);
+            ctx.gpr[3] = 0;
+            return;
+        }
         const uint32_t handle = next_dynload_handle_++;
         dynload_handles_[handle] = mod;
+        dynload_handle_by_name_[mod] = handle;
+
+        RplExportMap rpl_exports;
+        bool loaded_real_rpl = false;
+        if (rpl_loader_ && rpl_loader_(mod, rpl_exports)) {
+            loaded_real_rpl = true;
+            dynload_rpl_exports_[handle] = std::move(rpl_exports);
+        }
+
         if (ctx.gpr[4]) mem.write32(ctx.gpr[4], handle);
-        Logger::info("OSDynLoad", "Acquired module '" + mod + "' -> handle=0x" + [&] {
+        Logger::info("OSDynLoad", std::string(loaded_real_rpl ? "Loaded real RPL '" : "Acquired module '") +
+                                  mod + "' -> handle=0x" + [&] {
             char b[16]; std::snprintf(b, sizeof(b), "%08X", handle); return std::string(b);
-        }());
+        }() + (loaded_real_rpl ? (" (" + std::to_string(dynload_rpl_exports_[handle].size()) + " exports)") : ""));
         ctx.gpr[3] = 0;
     };
     handlers_["coreinit::OSDynLoad_FindExport"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
@@ -1172,6 +1368,17 @@ void CafeOsRuntime::register_coreinit() {
         std::string mod = "dynload";
         if (auto it = dynload_handles_.find(handle); it != dynload_handles_.end()) {
             mod = it->second;
+        }
+        // Check real loaded game RPL exports first (e.g. Unity's mscorlib_dll.rpl, UnityEngine_dll.rpl!)
+        if (auto rit = dynload_rpl_exports_.find(handle); rit != dynload_rpl_exports_.end()) {
+            if (auto eit = rit->second.find(sym); eit != rit->second.end()) {
+                if (out_ptr) mem.write32(out_ptr, eit->second.first);
+                ctx.gpr[3] = 0;
+                return;
+            }
+            if (out_ptr) mem.write32(out_ptr, 0);
+            ctx.gpr[3] = static_cast<uint32_t>(-1);
+            return;
         }
         if (is_data) {
             const uint32_t data_va = mem.alloc_heap(64, 16);
@@ -1652,13 +1859,66 @@ void CafeOsRuntime::register_gx2() {
         if (ctx.gpr[4]) mem.write32(ctx.gpr[4], ctx.gpr[3]);
         if (ctx.gpr[5]) mem.write32(ctx.gpr[5], 0x1000u);
     };
-    handlers_["gx2::GX2BeginDisplayListEx"] = noop;
-    handlers_["gx2::GX2EndDisplayList"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 64u; };
-    handlers_["gx2::GX2GetCurrentDisplayList"] = [](PpcCpuState& ctx, GuestMemory& mem) {
-        if (ctx.gpr[3]) mem.write32(ctx.gpr[3], 0);
-        if (ctx.gpr[4]) mem.write32(ctx.gpr[4], 0);
-        ctx.gpr[3] = 0;
+    handlers_["gx2::GX2BeginDisplayListEx"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        if (gx2_) gx2_->begin_display_list(ctx.gpr[3], ctx.gpr[4]);
     };
+    handlers_["gx2::GX2BeginDisplayList"] = handlers_["gx2::GX2BeginDisplayListEx"];
+    handlers_["gx2::GX2EndDisplayList"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        ctx.gpr[3] = gx2_ ? gx2_->end_display_list(ctx.gpr[3]) : 64u;
+    };
+    handlers_["gx2::GX2DirectCallDisplayList"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        if (gx2_) gx2_->call_display_list(mem, ctx.gpr[3]);
+    };
+    handlers_["gx2::GX2CallDisplayList"] = handlers_["gx2::GX2DirectCallDisplayList"];
+    handlers_["gx2::GX2GetDisplayListWriteStatus"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        ctx.gpr[3] = (gx2_ && gx2_->is_recording_display_list()) ? 1u : 0u;
+    };
+    handlers_["gx2::GX2GetCurrentDisplayList"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t va = gx2_ ? gx2_->current_display_list_va() : 0u;
+        const uint32_t sz = gx2_ ? gx2_->current_display_list_size() : 0u;
+        if (ctx.gpr[3]) mem.write32(ctx.gpr[3], va);
+        if (ctx.gpr[4]) mem.write32(ctx.gpr[4], sz);
+        ctx.gpr[3] = va ? 1u : 0u;
+    };
+    handlers_["gx2::GX2SetClearDepthStencil"] = noop;
+    handlers_["gx2::GX2SetDefaultState"] = noop;
+    handlers_["gx2::GX2SetVertexTexture"] = noop;
+    handlers_["gx2::GX2SetVertexSampler"] = noop;
+    handlers_["gx2::GX2SetGeometryTexture"] = noop;
+    handlers_["gx2::GX2SetGeometrySampler"] = noop;
+    handlers_["gx2::GX2GPUTimeToCPUTime"] = [](PpcCpuState&, GuestMemory&) {
+        // 1:1 tick conversion for clean monotonic profiling timers in SM3DW & MK8
+    };
+    handlers_["gx2::GX2GetSurfaceMipPitch"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t surf_va = ctx.gpr[3];
+        const uint32_t mip = ctx.gpr[4];
+        const uint32_t base_pitch = surf_va ? std::max(64u, mem.read32(surf_va + 0x3C)) : 64u;
+        ctx.gpr[3] = std::max(64u, base_pitch >> mip);
+    };
+    handlers_["gx2::GX2GetLastSubmittedTimeStamp"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        const uint64_t ts = gx2_ ? (gx2_->stats().frame_count + 1u) : 1u;
+        ctx.gpr[3] = static_cast<uint32_t>(ts >> 32);
+        ctx.gpr[4] = static_cast<uint32_t>(ts & 0xFFFFFFFFu);
+    };
+    handlers_["gx2::GX2GetRetiredTimeStamp"] = handlers_["gx2::GX2GetLastSubmittedTimeStamp"];
+    handlers_["gx2::GX2InitBlendControlReg"] = noop;
+    handlers_["gx2::GX2InitTargetChannelMasksReg"] = noop;
+    handlers_["gx2::GX2InitDepthStencilControlReg"] = noop;
+    handlers_["gx2::GX2InitPolygonControlReg"] = noop;
+    handlers_["gx2::GX2InitPolygonOffsetReg"] = noop;
+    handlers_["gx2::GX2SetBlendControlReg"] = noop;
+    handlers_["gx2::GX2SetDepthStencilControlReg"] = noop;
+    handlers_["gx2::GX2SetPolygonOffsetReg"] = noop;
+    handlers_["gx2::GX2SetTargetChannelMasksReg"] = noop;
+    handlers_["gx2::GX2SetAlphaTestReg"] = noop;
+    handlers_["gx2::GX2SetColorControlReg"] = noop;
+    handlers_["gx2::GX2SetStencilMaskReg"] = noop;
+    handlers_["gx2::GX2SetBlendConstantColorReg"] = noop;
+    handlers_["gx2::GX2SetPrimitiveRestartIndex"] = noop;
+    handlers_["gx2::GX2SetTessellation"] = noop;
+    handlers_["gx2::GX2SetMinTessellationLevel"] = noop;
+    handlers_["gx2::GX2SetMaxTessellationLevel"] = noop;
+    handlers_["gx2::GX2SetStreamOutEnable"] = noop;
     handlers_["gx2::GX2SetPolygonControlReg"] = noop;
     handlers_["gx2::GX2GetVertexShaderGPRs"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 16u; };
     handlers_["gx2::GX2GetPixelShaderGPRs"]  = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 16u; };

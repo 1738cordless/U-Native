@@ -24,6 +24,8 @@ ANativeWindow* g_window = nullptr;
 std::atomic<bool> g_runtime_running{false};
 std::mutex g_status_mutex;
 std::string g_runtime_status_msg = "Idle";
+std::mutex g_build_progress_mutex;
+unative::BuildProgressInfo g_build_progress{};
 
 // Must be called with g_session_mutex held!
 // Always stops and joins the game thread BEFORE shutting down Vulkan or destroying g_session.
@@ -219,6 +221,109 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeBuildGameFd(JNIEnv* env, j
         return env->NewStringUTF(err.c_str());
     }
     return env->NewStringUTF(serialize_build_summary_json(*res.value).c_str());
+}
+
+// Standalone build: unpacks overlaid Base + Update + DLC from .wua FD into outDir with live progress,
+// then compiles the standalone folder so the original .wua is no longer required to launch.
+JNIEXPORT jstring JNICALL
+Java_org_unative_app_nativebridge_UNativeBridge_nativeBuildWuaToDirFd(
+    JNIEnv* env, jobject, jint fd, jstring jname, jstring joutDir) {
+    ensure_android_logger();
+    const std::string name = jstring_to_std(env, jname);
+    const std::string out_dir = jstring_to_std(env, joutDir);
+
+    {
+        std::lock_guard<std::mutex> pl(g_build_progress_mutex);
+        g_build_progress = unative::BuildProgressInfo{0, 0.0f, 0, 0, 0, 0, "Preparing build..."};
+    }
+
+    std::lock_guard<std::mutex> lock(g_session_mutex);
+    stop_game_thread_locked();
+
+    g_session.reset();
+    g_session = std::make_shared<unative::UNativeSession>();
+    auto res = g_session->build_wua_to_directory_fd(
+        static_cast<int>(fd), name, out_dir,
+        [](const unative::BuildProgressInfo& info) {
+            std::lock_guard<std::mutex> pl(g_build_progress_mutex);
+            g_build_progress = info;
+        });
+    if (!res) {
+        const std::string err = "{\"ok\":false,\"error\":\"" + escape_json(res.error_message) + "\"}";
+        return env->NewStringUTF(err.c_str());
+    }
+    return env->NewStringUTF(serialize_build_summary_json(*res.value).c_str());
+}
+
+// Fast launch/load directly from a standalone built game directory (no .wua required!).
+JNIEXPORT jstring JNICALL
+Java_org_unative_app_nativebridge_UNativeBridge_nativeLoadBuiltDir(JNIEnv* env, jobject, jstring jdir) {
+    ensure_android_logger();
+    const std::string dir = jstring_to_std(env, jdir);
+
+    std::lock_guard<std::mutex> lock(g_session_mutex);
+    stop_game_thread_locked();
+
+    g_session.reset();
+    g_session = std::make_shared<unative::UNativeSession>();
+    auto res = g_session->load_and_compile_directory(dir);
+    if (!res) {
+        const std::string err = "{\"ok\":false,\"error\":\"" + escape_json(res.error_message) + "\"}";
+        return env->NewStringUTF(err.c_str());
+    }
+    return env->NewStringUTF(serialize_build_summary_json(*res.value).c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_unative_app_nativebridge_UNativeBridge_nativeInspectBuiltDir(JNIEnv* env, jobject, jstring jdir) {
+    ensure_android_logger();
+    unative::WuaArchive archive;
+    auto res = archive.open_directory(jstring_to_std(env, jdir));
+    if (!res) {
+        const std::string err = "{\"ok\":false,\"error\":\"" + escape_json(res.error_message) + "\"}";
+        return env->NewStringUTF(err.c_str());
+    }
+    return env->NewStringUTF(serialize_wua_metadata_json(archive.metadata()).c_str());
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_org_unative_app_nativebridge_UNativeBridge_nativeLoadBuiltDirIconRgba(JNIEnv* env, jobject, jstring jdir, jintArray outDims) {
+    ensure_android_logger();
+    unative::WuaArchive archive;
+    if (!archive.open_directory(jstring_to_std(env, jdir))) return nullptr;
+    auto icon = archive.read_icon_rgba();
+    if (!icon) return nullptr;
+
+    if (outDims && env->GetArrayLength(outDims) >= 2) {
+        jint dims[2] = {static_cast<jint>(icon.value->width), static_cast<jint>(icon.value->height)};
+        env->SetIntArrayRegion(outDims, 0, 2, dims);
+    }
+    jbyteArray arr = env->NewByteArray(static_cast<jsize>(icon.value->pixels.size()));
+    if (arr) {
+        env->SetByteArrayRegion(arr, 0, static_cast<jsize>(icon.value->pixels.size()),
+                                reinterpret_cast<const jbyte*>(icon.value->pixels.data()));
+    }
+    return arr;
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_unative_app_nativebridge_UNativeBridge_nativeGetBuildProgressJson(JNIEnv* env, jobject) {
+    unative::BuildProgressInfo snap{};
+    {
+        std::lock_guard<std::mutex> pl(g_build_progress_mutex);
+        snap = g_build_progress;
+    }
+    std::ostringstream js;
+    js << "{"
+       << "\"stageIndex\":" << snap.stage_index
+       << ",\"progress\":" << std::fixed << std::setprecision(4) << snap.progress
+       << ",\"filesDone\":" << snap.files_done
+       << ",\"filesTotal\":" << snap.files_total
+       << ",\"bytesDone\":" << snap.bytes_done
+       << ",\"bytesTotal\":" << snap.bytes_total
+       << ",\"detail\":\"" << escape_json(snap.detail) << "\""
+       << "}";
+    return env->NewStringUTF(js.str().c_str());
 }
 
 JNIEXPORT jboolean JNICALL

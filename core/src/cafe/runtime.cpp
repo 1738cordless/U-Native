@@ -18,6 +18,57 @@ UNativeSession::UNativeSession() {
         aot_.register_dynamic_import(va, mod, sym);
         return va;
     });
+    cafe_os_.set_rpl_loader([this](const std::string& mod_name, CafeOsRuntime::RplExportMap& out_exports) -> bool {
+        if (!archive_.is_open()) return false;
+        // Case-insensitive search for <mod_name>.rpl inside code/
+        std::string target_lower = mod_name + ".rpl";
+        for (char& c : target_lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        std::string found_path;
+        for (const auto& f : archive_.list_virtual_dir("code")) {
+            std::string fl = f;
+            for (char& c : fl) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (fl == target_lower) {
+                found_path = "code/" + f;
+                break;
+            }
+        }
+        if (found_path.empty()) return false;
+
+        auto rpl_bytes = archive_.read_virtual_file(found_path);
+        if (!rpl_bytes) return false;
+
+        const uint32_t text_rb = next_rpl_text_rebase_;
+        const uint32_t data_rb = next_rpl_data_rebase_;
+        auto rpl_res = parse_rpx_module(*rpl_bytes.value, found_path, text_rb, data_rb);
+        if (!rpl_res) {
+            Logger::warn("OSDynLoad", "Failed to parse RPL '" + found_path + "': " + rpl_res.error_message);
+            return false;
+        }
+        next_rpl_text_rebase_ += 0x01000000u; // 16 MiB stride per loaded RPL code
+        next_rpl_data_rebase_ += 0x00400000u; // 4 MiB stride per loaded RPL data
+
+        const RpxModule& rpl = *rpl_res.value;
+        for (const auto& sec : rpl.sections) {
+            if ((sec.flags & SHF_ALLOC_ELF) && sec.vaddr != 0 && sec.size > 0) {
+                const bool writable = (sec.flags & SHF_WRITE_ELF) != 0 || sec.type == SHT_RPL_IMPORTS;
+                const bool exec = (sec.flags & SHF_EXECINSTR_ELF) != 0;
+                memory_.map_region(sec.vaddr, sec.size, writable, exec, rpl.name + ":" + sec.name);
+                if (!sec.data.empty()) {
+                    memory_.write_bytes(sec.vaddr, sec.data);
+                }
+            }
+        }
+
+        auto rpl_cfg = analyze_rpx_cfg(rpl);
+        aot_.append_module(rpl, rpl_cfg);
+
+        for (const auto& exp : rpl.exports) {
+            if (!exp.symbol_name.empty() && exp.vaddr != 0) {
+                out_exports[exp.symbol_name] = {exp.vaddr, exp.is_data};
+            }
+        }
+        return true;
+    });
     cafe_os_.set_guest_call_runner([this](uint32_t fn_va, uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6) {
         if (!fn_va) return;
         if (!audio_cb_stack_top_) {
@@ -60,6 +111,87 @@ Result<BuildSummary> UNativeSession::load_and_compile_wua_fd(int fd, const std::
         return Result<BuildSummary>::err(open_res.error_message);
     }
     return compile_opened_archive();
+}
+
+Result<BuildSummary> UNativeSession::load_and_compile_directory(const std::string& build_dir) {
+    auto open_res = archive_.open_directory(build_dir);
+    if (!open_res) {
+        return Result<BuildSummary>::err(open_res.error_message);
+    }
+    return compile_opened_archive();
+}
+
+Result<BuildSummary> UNativeSession::build_wua_to_directory(
+    const std::string& wua_path,
+    const std::string& out_dir,
+    const BuildProgressCallback& on_progress) {
+    auto emit = [&](int stage, float prog, uint64_t fd_done, uint64_t fd_tot,
+                    uint64_t b_done, uint64_t b_tot, const std::string& detail) {
+        if (on_progress) {
+            on_progress(BuildProgressInfo{stage, prog, fd_done, fd_tot, b_done, b_tot, detail});
+        }
+    };
+    emit(0, 0.02f, 0, 0, 0, 0, "Opening .wua archive...");
+    auto open_res = archive_.open(wua_path);
+    if (!open_res) return Result<BuildSummary>::err(open_res.error_message);
+
+    emit(1, 0.05f, 0, 0, 0, 0, "Unpacking game files to build folder...");
+    auto ext_res = archive_.extract_to_directory(
+        out_dir,
+        [&](uint64_t f_done, uint64_t f_tot, uint64_t b_done, uint64_t b_tot, const std::string& cur) {
+            const float frac = (b_tot > 0) ? (static_cast<float>(b_done) / static_cast<float>(b_tot))
+                                           : (f_tot > 0 ? static_cast<float>(f_done) / static_cast<float>(f_tot) : 1.0f);
+            emit(1, 0.05f + 0.70f * frac, f_done, f_tot, b_done, b_tot, cur);
+        });
+    if (!ext_res) return Result<BuildSummary>::err(ext_res.error_message);
+
+    emit(2, 0.78f, 0, 0, 0, 0, "Loading standalone package & parsing RPX...");
+    auto dir_res = archive_.open_directory(out_dir);
+    if (!dir_res) return Result<BuildSummary>::err(dir_res.error_message);
+
+    emit(3, 0.86f, 0, 0, 0, 0, "Building native PowerPC -> ARM64 code...");
+    auto build_res = compile_opened_archive();
+    if (build_res) {
+        emit(4, 1.0f, 0, 0, 0, 0, "Build complete");
+    }
+    return build_res;
+}
+
+Result<BuildSummary> UNativeSession::build_wua_to_directory_fd(
+    int fd,
+    const std::string& display_name,
+    const std::string& out_dir,
+    const BuildProgressCallback& on_progress) {
+    auto emit = [&](int stage, float prog, uint64_t fd_done, uint64_t fd_tot,
+                    uint64_t b_done, uint64_t b_tot, const std::string& detail) {
+        if (on_progress) {
+            on_progress(BuildProgressInfo{stage, prog, fd_done, fd_tot, b_done, b_tot, detail});
+        }
+    };
+    emit(0, 0.02f, 0, 0, 0, 0, "Opening " + display_name + "...");
+    auto open_res = archive_.open_from_fd(fd, display_name);
+    if (!open_res) return Result<BuildSummary>::err(open_res.error_message);
+
+    emit(1, 0.05f, 0, 0, 0, 0, "Unpacking game files to build folder...");
+    auto ext_res = archive_.extract_to_directory(
+        out_dir,
+        [&](uint64_t f_done, uint64_t f_tot, uint64_t b_done, uint64_t b_tot, const std::string& cur) {
+            const float frac = (b_tot > 0) ? (static_cast<float>(b_done) / static_cast<float>(b_tot))
+                                           : (f_tot > 0 ? static_cast<float>(f_done) / static_cast<float>(f_tot) : 1.0f);
+            emit(1, 0.05f + 0.70f * frac, f_done, f_tot, b_done, b_tot, cur);
+        });
+    if (!ext_res) return Result<BuildSummary>::err(ext_res.error_message);
+
+    emit(2, 0.78f, 0, 0, 0, 0, "Loading standalone package & parsing RPX...");
+    auto dir_res = archive_.open_directory(out_dir);
+    if (!dir_res) return Result<BuildSummary>::err(dir_res.error_message);
+
+    emit(3, 0.86f, 0, 0, 0, 0, "Building native PowerPC -> ARM64 code...");
+    auto build_res = compile_opened_archive();
+    if (build_res) {
+        emit(4, 1.0f, 0, 0, 0, 0, "Build complete");
+    }
+    return build_res;
 }
 
 Result<BuildSummary> UNativeSession::compile_opened_archive() {
@@ -160,7 +292,7 @@ std::string UNativeSession::generate_full_diagnostic_report() const {
 
     std::ostringstream out;
     out << "============================================================\n";
-    out << " U NATIVE DIAGNOSTIC REPORT (v0.10-alpha)\n";
+    out << " U NATIVE DIAGNOSTIC REPORT (v0.11-alpha)\n";
     out << "============================================================\n\n";
 
     out << "[1] TITLE METADATA (.wua)\n";

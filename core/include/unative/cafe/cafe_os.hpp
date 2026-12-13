@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -80,8 +81,11 @@ public:
     void attach_audio(AudioBackend* audio) { audio_ = audio; }
     void set_trace_hle(bool enable) { trace_hle_ = enable; }
     using DynLoadRegistrar = std::function<uint32_t(const std::string& module_name, const std::string& symbol_name)>;
+    using RplExportMap = std::unordered_map<std::string, std::pair<uint32_t, bool>>; // sym -> {vaddr, is_data}
+    using RplLoaderFn = std::function<bool(const std::string& module_name, RplExportMap& out_exports)>;
     using GuestCallRunner = std::function<void(uint32_t fn_va, uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6)>;
     void set_dynload_registrar(DynLoadRegistrar reg) { dynload_registrar_ = std::move(reg); }
+    void set_rpl_loader(RplLoaderFn loader) { rpl_loader_ = std::move(loader); }
     void set_guest_call_runner(GuestCallRunner runner) { guest_call_runner_ = std::move(runner); }
     void set_save_directory(std::string dir) { save_dir_ = std::move(dir); }
     void set_vpad_input(const VpadInputState& input);
@@ -125,6 +129,8 @@ private:
         uint32_t bot = 0;
         uint32_t top = 0;
         std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> states;
+        std::unordered_map<uint32_t, uint32_t> alloc_sizes; // ptr -> allocated bytes
+        std::map<uint32_t, uint32_t> free_blocks;           // addr -> free size (coalesced)
     };
 
     struct GuestThread {
@@ -145,6 +151,7 @@ private:
     Gx2State* gx2_ = nullptr;
     AudioBackend* audio_ = nullptr;
     DynLoadRegistrar dynload_registrar_;
+    RplLoaderFn rpl_loader_;
     GuestCallRunner guest_call_runner_;
     uint32_t ax_tv_final_mix_cb_ = 0;
     uint32_t ax_mix_struct_va_ = 0;
@@ -164,6 +171,8 @@ private:
     std::unordered_map<uint32_t, OpenFileHandle> open_files_;
     std::deque<std::string> hle_trace_tail_;
     std::unordered_map<uint32_t, std::string> dynload_handles_;
+    std::unordered_map<uint32_t, RplExportMap> dynload_rpl_exports_;
+    std::unordered_map<std::string, uint32_t> dynload_handle_by_name_;
     std::unordered_map<uint32_t, GuestHeap> heaps_;
     std::vector<GuestThread> threads_;
     size_t active_thread_idx_ = 0;
@@ -175,6 +184,9 @@ private:
 
     GuestHeap& get_or_init_heap(uint32_t handle);
     uint32_t heap_alloc(uint32_t handle, uint32_t size, int32_t align_signed);
+    void heap_free(uint32_t handle, uint32_t ptr);
+    void heap_free_any(uint32_t ptr);
+    uint32_t heap_block_size(uint32_t handle, uint32_t ptr);
     uint32_t heap_allocatable(uint32_t handle, uint32_t align);
     std::shared_ptr<const std::vector<uint8_t>> load_virtual_file_cached(const std::string& raw_path, std::string* out_virt = nullptr);
     uint32_t next_fd_ = 1;

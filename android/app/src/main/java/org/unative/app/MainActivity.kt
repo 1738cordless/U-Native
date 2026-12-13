@@ -77,6 +77,9 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private var driversState = mutableStateOf<List<InstalledGpuDriver>>(emptyList())
     private var volumesState = mutableStateOf<List<StorageVolumeOption>>(emptyList())
     private var gameFoldersState = mutableStateOf<List<String>>(emptyList())
+    private var sameBuildsAndSavesState = mutableStateOf(true)
+    private var customBuildsFolderUriState = mutableStateOf("")
+    private var customSavesFolderUriState = mutableStateOf("")
     private var cacheBytesState = mutableLongStateOf(0L)
     private var showBuildLocationDialogState = mutableStateOf(false)
     private var showLibraryFilterDialogState = mutableStateOf(false)
@@ -121,6 +124,18 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         if (uri != null) installTurnipDriverZip(uri)
     }
 
+    private val pickBuildsFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri: Uri? ->
+        if (treeUri != null) setCustomBuildsFolder(treeUri)
+    }
+
+    private val pickSavesFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri: Uri? ->
+        if (treeUri != null) setCustomSavesFolder(treeUri)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enterImmersiveFullscreen()
@@ -129,6 +144,9 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         loadSavedSettings()
         setupCompletedState.value = prefs.getBoolean("setup_completed", false)
         showControllerHintsState.value = prefs.getBoolean("show_controller_hints", false)
+        sameBuildsAndSavesState.value = prefs.getBoolean("same_builds_and_saves", true)
+        customBuildsFolderUriState.value = prefs.getString("custom_builds_folder_uri", "") ?: ""
+        customSavesFolderUriState.value = prefs.getString("custom_saves_folder_uri", "") ?: ""
         buildHistoryState.value = BuildHistoryStore.getHistory(this)
         playtimeState.value = PlaytimeStore.getAll(this)
         perGameProfilesState.value = PerGameProfileStore.getAll(this)
@@ -151,6 +169,21 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
 
         setContent {
             val settings = settingsState.value
+            val sameFolders = sameBuildsAndSavesState.value
+            val customBuildsUri = customBuildsFolderUriState.value
+            val customSavesUri = if (sameFolders) customBuildsUri else customSavesFolderUriState.value
+            val buildsDisplay = if (customBuildsUri.isNotBlank()) {
+                val base = StorageManager.formatTreeUriDisplay(customBuildsUri)
+                if (sameFolders) "$base/Builds" else base
+            } else {
+                StorageManager.buildsRootDir(this@MainActivity, settings.dataStorageVolumeId).absolutePath
+            }
+            val savesDisplay = if (customSavesUri.isNotBlank()) {
+                val base = StorageManager.formatTreeUriDisplay(customSavesUri)
+                if (sameFolders) "$base/Saves" else base
+            } else {
+                StorageManager.savesDir(this@MainActivity, settings.dataStorageVolumeId).absolutePath
+            }
             UNativeAppShell(
                 settings = settings,
                 setupCompleted = setupCompletedState.value,
@@ -173,10 +206,11 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 playtimeByTitleId = playtimeState.value,
                 diagnosticsText = diagnosticsState.value,
                 statusBanner = statusBannerState.value,
-                buildLocationPath = StorageManager.buildsRootDir(
-                    this@MainActivity,
-                    settings.dataStorageVolumeId
-                ).absolutePath,
+                buildLocationPath = buildsDisplay,
+                savesLocationPath = savesDisplay,
+                sameBuildsAndSaves = sameFolders,
+                hasCustomStorageFolders = customBuildsUri.isNotBlank() || customSavesFolderUriState.value.isNotBlank(),
+                pendingBuildGameName = pendingBuildGameState.value?.titleName ?: openGamePageState.value?.titleName,
                 installedDrivers = driversState.value,
                 storageVolumes = volumesState.value,
                 gameFolderUris = gameFoldersState.value,
@@ -311,6 +345,25 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     val freed = StorageManager.clearCaches(this@MainActivity, settingsState.value.dataStorageVolumeId)
                     statusBannerState.value = "Cleared ${StorageManager.formatBytes(freed)} of build & shader cache."
                     refreshStorageAndDrivers()
+                },
+                onSameBuildsAndSavesChanged = { same ->
+                    sameBuildsAndSavesState.value = same
+                    prefs.edit().putBoolean("same_builds_and_saves", same).apply()
+                    if (same && customBuildsFolderUriState.value.isNotBlank()) {
+                        customSavesFolderUriState.value = customBuildsFolderUriState.value
+                        prefs.edit().putString("custom_saves_folder_uri", customBuildsFolderUriState.value).apply()
+                    }
+                },
+                onPickBuildsFolderClick = { pickBuildsFolderLauncher.launch(null) },
+                onPickSavesFolderClick = { pickSavesFolderLauncher.launch(null) },
+                onResetCustomStorageFoldersClick = {
+                    customBuildsFolderUriState.value = ""
+                    customSavesFolderUriState.value = ""
+                    prefs.edit()
+                        .remove("custom_builds_folder_uri")
+                        .remove("custom_saves_folder_uri")
+                        .apply()
+                    statusBannerState.value = "Reset Builds & Saves to default app storage volume."
                 },
                 onSelectStorageVolumeInDialog = { volId ->
                     val upd = settingsState.value.copy(dataStorageVolumeId = volId)
@@ -536,7 +589,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             return super.dispatchKeyEvent(event)
         }
 
-        if (code == KeyEvent.KEYCODE_BUTTON_B) {
+        if (code == KeyEvent.KEYCODE_BUTTON_B || code == KeyEvent.KEYCODE_ESCAPE) {
             if (isDown && event.repeatCount == 0) {
                 handleBackOrBNavigation()
             }
@@ -733,18 +786,40 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private fun reloadSavedWuaLibrary() {
         val savedFiles = prefs.getStringSet("wua_uris", emptySet())?.toList() ?: emptyList()
         val savedFolders = prefs.getStringSet("game_folder_uris", emptySet())?.toList() ?: emptyList()
-        if (savedFiles.isEmpty() && savedFolders.isEmpty()) {
-            gamesState.value = emptyList()
-            return
-        }
+        val volId = settingsState.value.dataStorageVolumeId
 
         lifecycleScope.launch(Dispatchers.IO) {
-            val entries = linkedMapOf<String, WuaGameEntry>()
+            val entriesByTitleId = linkedMapOf<String, WuaGameEntry>()
+            val seenPaths = mutableSetOf<String>()
+
+            // 1. Discover standalone built game folders first (so games stay playable even if the .wua is deleted!)
+            val buildsRoot = StorageManager.buildsRootDir(this@MainActivity, volId)
+            buildsRoot.listFiles()?.filter { it.isDirectory }?.forEach { dir ->
+                val hasPkg = File(dir, "unative_package.ok").exists() ||
+                    File(dir, "code").listFiles()?.any { it.name.endsWith(".rpx", ignoreCase = true) } == true
+                if (hasPkg) {
+                    try {
+                        UNativeBridge.inspectBuiltDirectory(dir.absolutePath)?.let { builtEntry ->
+                            entriesByTitleId[builtEntry.titleId] = builtEntry.copy(isBuilt = true)
+                            seenPaths.add(builtEntry.filePath)
+                        }
+                    } catch (_: Exception) {}
+                }
+            }
+
+            // 2. Discover linked .wua files & folders (merge by titleId without duplicating built titles)
             for (uriStr in savedFiles) {
                 try {
                     val uri = Uri.parse(uriStr)
-                    UNativeBridge.inspectWuaUri(contentResolver, uri, queryDisplayName(uri))?.let {
-                        entries[it.filePath] = it
+                    UNativeBridge.inspectWuaUri(contentResolver, uri, queryDisplayName(uri))?.let { wua ->
+                        val existing = entriesByTitleId[wua.titleId]
+                        if (existing == null) {
+                            entriesByTitleId[wua.titleId] = wua
+                        } else {
+                            // Keep the .wua URI for Rebuild while preserving built status
+                            entriesByTitleId[wua.titleId] = wua.copy(isBuilt = true)
+                        }
+                        seenPaths.add(wua.filePath)
                     }
                 } catch (_: Exception) {}
             }
@@ -752,18 +827,36 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 try {
                     val found = StorageManager.scanWuaFolder(this@MainActivity, Uri.parse(folderStr))
                     for (item in found) {
-                        if (!entries.containsKey(item.uri.toString())) {
-                            UNativeBridge.inspectWuaUri(contentResolver, item.uri, item.displayName)?.let {
-                                entries[it.filePath] = it
+                        if (!seenPaths.contains(item.uri.toString())) {
+                            UNativeBridge.inspectWuaUri(contentResolver, item.uri, item.displayName)?.let { wua ->
+                                val existing = entriesByTitleId[wua.titleId]
+                                if (existing == null) {
+                                    entriesByTitleId[wua.titleId] = wua
+                                } else {
+                                    entriesByTitleId[wua.titleId] = wua.copy(isBuilt = true)
+                                }
+                                seenPaths.add(wua.filePath)
                             }
                         }
                     }
                 } catch (_: Exception) {}
             }
             withContext(Dispatchers.Main) {
-                val volId = settingsState.value.dataStorageVolumeId
-                val loaded = entries.values.map { g ->
-                    g.copy(isBuilt = StorageManager.isGameBuilt(this@MainActivity, volId, g.titleId))
+                val customBuildsUri = customBuildsFolderUriState.value
+                val sameFolders = sameBuildsAndSavesState.value
+                val loaded = entriesByTitleId.values.map { g ->
+                    val builtDir = StorageManager.gameBuildDir(this@MainActivity, volId, g.titleId, g.titleName)
+                    val hasStandalone = File(builtDir, "unative_package.ok").exists()
+                    g.copy(
+                        isBuilt = g.isBuilt || hasStandalone || StorageManager.isGameBuilt(
+                            context = this@MainActivity,
+                            selectedVolumeId = volId,
+                            titleId = g.titleId,
+                            titleName = g.titleName,
+                            customBuildsTreeUri = customBuildsUri,
+                            sameBuildsAndSaves = sameFolders
+                        )
+                    )
                 }
                 gamesState.value = loaded
                 if (selectedGameState.value == null && loaded.isNotEmpty()) {
@@ -773,9 +866,9 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     statusBannerState.value?.startsWith("Rescanning") == true
                 ) {
                     statusBannerState.value = if (loaded.isEmpty()) {
-                        "No .wua archives found in the selected folder(s)."
+                        "No games found in the selected folder(s)."
                     } else {
-                        "Library synced: ${loaded.size} .wua game${if (loaded.size == 1) "" else "s"} ready."
+                        "Library synced: ${loaded.size} game${if (loaded.size == 1) "" else "s"} ready."
                     }
                 }
             }
@@ -801,6 +894,43 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         prefs.edit().putStringSet("game_folder_uris", stored).apply()
         gameFoldersState.value = stored.sorted()
         reloadSavedWuaLibrary()
+    }
+
+    private fun setCustomBuildsFolder(treeUri: Uri) {
+        try {
+            contentResolver.takePersistableUriPermission(
+                treeUri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        } catch (_: SecurityException) {}
+        val uriStr = treeUri.toString()
+        customBuildsFolderUriState.value = uriStr
+        prefs.edit().putString("custom_builds_folder_uri", uriStr).apply()
+        if (sameBuildsAndSavesState.value) {
+            customSavesFolderUriState.value = uriStr
+            prefs.edit().putString("custom_saves_folder_uri", uriStr).apply()
+            statusBannerState.value = "Builds & Saves folder set to ${StorageManager.formatTreeUriDisplay(uriStr)}"
+        } else {
+            statusBannerState.value = "Builds folder set to ${StorageManager.formatTreeUriDisplay(uriStr)}"
+        }
+        reloadSavedWuaLibrary()
+    }
+
+    private fun setCustomSavesFolder(treeUri: Uri) {
+        try {
+            contentResolver.takePersistableUriPermission(
+                treeUri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        } catch (_: SecurityException) {}
+        val uriStr = treeUri.toString()
+        customSavesFolderUriState.value = uriStr
+        sameBuildsAndSavesState.value = false
+        prefs.edit()
+            .putString("custom_saves_folder_uri", uriStr)
+            .putBoolean("same_builds_and_saves", false)
+            .apply()
+        statusBannerState.value = "Saves folder set to ${StorageManager.formatTreeUriDisplay(uriStr)}"
     }
 
     private fun installTurnipDriverZip(uri: Uri) {
@@ -835,7 +965,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
 
     private fun clearGameShaderCache(game: WuaGameEntry) {
         val volId = settingsState.value.dataStorageVolumeId
-        val shadersDir = File(StorageManager.gameBuildDir(this, volId, game.titleId), "shaders")
+        val shadersDir = File(StorageManager.gameBuildDir(this, volId, game.titleId, game.titleName), "shaders")
         val freed = StorageManager.directorySizeBytes(shadersDir)
         shadersDir.deleteRecursively()
         shadersDir.mkdirs()
@@ -866,7 +996,14 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 if (inspected != null) {
                     val volId = settingsState.value.dataStorageVolumeId
                     val entry = inspected.copy(
-                        isBuilt = StorageManager.isGameBuilt(this@MainActivity, volId, inspected.titleId)
+                        isBuilt = StorageManager.isGameBuilt(
+                            context = this@MainActivity,
+                            selectedVolumeId = volId,
+                            titleId = inspected.titleId,
+                            titleName = inspected.titleName,
+                            customBuildsTreeUri = customBuildsFolderUriState.value,
+                            sameBuildsAndSaves = sameBuildsAndSavesState.value
+                        )
                     )
                     val merged = (gamesState.value.filterNot { it.filePath == entry.filePath }) + entry
                     gamesState.value = merged
@@ -902,12 +1039,26 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             launchGameActivity(game)
             return
         }
-        // Warm-load a clean AOT session into memory from the .wua before entering GameActivity
+        val volId = settingsState.value.dataStorageVolumeId
+        val standaloneDir = StorageManager.gameBuildDir(this, volId, game.titleId, game.titleName)
+        val hasStandalonePkg = File(standaloneDir, "unative_package.ok").exists() ||
+            (!game.filePath.startsWith("content://") && File(game.filePath, "code").isDirectory)
+
+        // Load clean session directly from the standalone build folder (fast POSIX I/O, no .wua needed!)
         isBuildingState.value = true
-        statusBannerState.value = "Loading native build for ${game.titleName}..."
+        statusBannerState.value = "Loading ${game.titleName}..."
         lifecycleScope.launch(Dispatchers.IO) {
             val res = try {
-                UNativeBridge.buildGameUri(contentResolver, Uri.parse(game.filePath), game.titleName)
+                if (hasStandalonePkg) {
+                    val dirToLoad = if (!game.filePath.startsWith("content://") && File(game.filePath, "code").isDirectory) {
+                        game.filePath
+                    } else {
+                        standaloneDir.absolutePath
+                    }
+                    UNativeBridge.loadBuiltDirectory(dirToLoad)
+                } else {
+                    UNativeBridge.buildGameUri(contentResolver, Uri.parse(game.filePath), game.titleName)
+                }
             } catch (t: Throwable) {
                 BuildResultInfo(
                     success = false,
@@ -936,10 +1087,39 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         if (isBuildingState.value) return
         activeBuildGameState.value = game
         isBuildingState.value = true
+        val volId = settingsState.value.dataStorageVolumeId
+        val targetBuildDir = StorageManager.gameBuildDir(this, volId, game.titleId, game.titleName).apply { mkdirs() }
+        statusBannerState.value = "Building ${game.titleName}..."
+
+        // Live progress poller so big games (like Mario Kart 8) show real unpacking & build progress!
+        val progressJob = lifecycleScope.launch {
+            while (isBuildingState.value) {
+                delay(200L)
+                val prog = UNativeBridge.getBuildProgress()
+                if (prog.filesTotal > 0L) {
+                    val pct = (prog.progress * 100f).toInt().coerceIn(0, 100)
+                    val doneMb = prog.bytesDone / (1024 * 1024)
+                    val totalMb = prog.bytesTotal / (1024 * 1024)
+                    statusBannerState.value =
+                        "Building ${game.titleName} ($pct%) • ${prog.filesDone}/${prog.filesTotal} files (${doneMb}/${totalMb} MB)"
+                } else if (prog.detail.isNotBlank()) {
+                    statusBannerState.value = "Building ${game.titleName} • ${prog.detail}"
+                }
+            }
+        }
+
         lifecycleScope.launch(Dispatchers.IO) {
-            val uri = Uri.parse(game.filePath)
             val result = try {
-                UNativeBridge.buildGameUri(contentResolver, uri, game.titleName)
+                if (game.filePath.startsWith("content://")) {
+                    UNativeBridge.buildWuaToDirectoryUri(
+                        contentResolver,
+                        Uri.parse(game.filePath),
+                        game.titleName,
+                        targetBuildDir.absolutePath
+                    )
+                } else {
+                    UNativeBridge.loadBuiltDirectory(game.filePath)
+                }
             } catch (t: Throwable) {
                 BuildResultInfo(
                     success = false,
@@ -955,6 +1135,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     put("appVersion", BuildConfig.VERSION_NAME)
                     put("titleId", result.titleId)
                     put("titleName", result.titleName)
+                    put("standalonePackage", true)
                     put("functions", result.functions)
                     put("instructions", result.instructions)
                     put("decodedInstructions", result.decodedInstructions)
@@ -964,11 +1145,16 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     put("builtAtEpochMs", System.currentTimeMillis())
                 }.toString(2)
                 savedPackDir = StorageManager.saveBuildPack(
-                    this@MainActivity,
-                    settingsState.value.dataStorageVolumeId,
-                    result.titleId,
-                    manifest,
-                    diag
+                    context = this@MainActivity,
+                    buildsVolumeId = volId,
+                    savesVolumeId = volId,
+                    titleId = result.titleId.ifBlank { game.titleId },
+                    titleName = result.titleName.ifBlank { game.titleName },
+                    manifestJson = manifest,
+                    diagnosticsReport = diag,
+                    customBuildsTreeUri = customBuildsFolderUriState.value,
+                    customSavesTreeUri = customSavesFolderUriState.value,
+                    sameBuildsAndSaves = sameBuildsAndSavesState.value
                 ).absolutePath
             }
             val updatedHistory = BuildHistoryStore.recordBuild(
@@ -979,6 +1165,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 outputPath = savedPackDir ?: ""
             )
             withContext(Dispatchers.Main) {
+                progressJob.cancel()
                 isBuildingState.value = false
                 activeBuildGameState.value = null
                 lastBuildResultState.value = result
@@ -986,7 +1173,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 diagnosticsState.value = diag
                 if (result.success) {
                     activeCompiledPath = game.filePath
-                    statusBannerState.value = "Built ${game.titleName} to ${savedPackDir ?: "build folder"}"
+                    statusBannerState.value = "Built ${game.titleName} to ${savedPackDir ?: targetBuildDir.absolutePath}"
                     gamesState.value = gamesState.value.map {
                         if (it.filePath == game.filePath) it.copy(isBuilt = true) else it
                     }
@@ -1061,6 +1248,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         val resolved = PerGameProfileStore.resolveLaunchConfig(this, s, game.titleId)
         val activeDriver = GpuDriverManager.findDriverByFolder(this, resolved.driverFolder)
         val cacheDir = StorageManager.shaderCacheDir(this, s.dataStorageVolumeId).absolutePath
+        val gameSaveDir = StorageManager.gameSaveDir(this, s.dataStorageVolumeId, game.titleId, game.titleName).absolutePath
         val intent = Intent(this, GameActivity::class.java).apply {
             putExtra("wua_path", game.filePath)
             putExtra("title_name", game.titleName)
@@ -1081,6 +1269,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             putExtra("driver_dir", activeDriver?.dirPath ?: "")
             putExtra("driver_lib", activeDriver?.libraryName ?: "")
             putExtra("cache_dir", cacheDir)
+            putExtra("game_save_dir", gameSaveDir)
             putExtra("patch_bcn", resolved.patchBcnTextures)
             putExtra("frame_gen_mode", resolved.frameGenMode.id)
             putExtra("frame_gen_target_fps", resolved.frameGenMode.targetFps)

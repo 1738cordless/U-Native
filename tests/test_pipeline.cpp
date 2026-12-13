@@ -426,6 +426,45 @@ int main() {
         std::cout << "[PASS] VulkanBackend v1 Frame Generation (2x) synthesized midpoint frame cleanly\n";
     }
 
+    // 9. Verify standalone build folder extraction + directory loading (works after .wua is deleted!)
+    {
+        const auto tmp_wua2 = std::filesystem::temp_directory_path() / "unative_test_standalone_src.wua";
+        const std::string wua_path2 = create_synthetic_wua(tmp_wua2);
+        const auto build_dir = std::filesystem::temp_directory_path() / "unative_test_standalone_build";
+        std::error_code bec;
+        std::filesystem::remove_all(build_dir, bec);
+
+        {
+            UNativeSession builder_sess;
+            uint64_t last_files = 0;
+            auto b_res = builder_sess.build_wua_to_directory(
+                wua_path2, build_dir.string(),
+                [&](const BuildProgressInfo& info) {
+                    if (info.files_done > last_files) last_files = info.files_done;
+                });
+            UNATIVE_CHECK(b_res.is_ok());
+            UNATIVE_CHECK(last_files >= 4u);
+        }
+        UNATIVE_CHECK(std::filesystem::exists(build_dir / "unative_package.ok"));
+        UNATIVE_CHECK(std::filesystem::exists(build_dir / "code" / "demo.rpx"));
+        UNATIVE_CHECK(std::filesystem::exists(build_dir / "content" / "hello.txt"));
+
+        // Now delete the original .wua and verify the standalone built folder loads & runs independently!
+        std::filesystem::remove(tmp_wua2, bec);
+        UNATIVE_CHECK(!std::filesystem::exists(tmp_wua2));
+
+        UNativeSession dir_sess;
+        auto load_res = dir_sess.load_and_compile_directory(build_dir.string());
+        UNATIVE_CHECK(load_res.is_ok());
+        UNATIVE_CHECK(load_res.value->metadata.title_id == "0005000010999900");
+        VulkanConfig vk_cfg2{};
+        UNATIVE_CHECK(dir_sess.attach_graphics(nullptr, vk_cfg2).is_ok());
+        UNATIVE_CHECK(dir_sess.run(10'000).is_ok());
+        UNATIVE_CHECK(dir_sess.cpu().gpr[3] == 42u);
+        std::filesystem::remove_all(build_dir, bec);
+        std::cout << "[PASS] Standalone build extraction & directory execution (verified after deleting .wua)\n";
+    }
+
     std::error_code ec;
     std::filesystem::remove(tmp_wua, ec);
     std::cout << "[ALL TESTS PASSED] U Native core pipeline is green!\n";

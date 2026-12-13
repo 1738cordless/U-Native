@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import org.unative.app.model.BuildResultInfo
 import org.unative.app.model.WuaGameEntry
+import org.unative.app.nativebridge.UNativeBridge
 import org.unative.app.ui.components.ConsoleGlassCard
 import org.unative.app.ui.components.ConsolePrimaryButton
 import org.unative.app.ui.components.ConsoleSecondaryButton
@@ -57,11 +58,8 @@ import org.unative.app.ui.state.BuildHistoryEntry
 import org.unative.app.ui.state.PlaytimeStore
 import org.unative.app.ui.theme.LocalUNativeColors
 import org.unative.app.ui.theme.UNativeAccentGreen
-import org.unative.app.ui.theme.UNativeAmber
 import org.unative.app.ui.theme.UNativeCoral
 import org.unative.app.ui.theme.UNativeCyan
-import org.unative.app.ui.theme.UNativeCyanGlow
-import org.unative.app.ui.theme.UNativeViolet
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -72,17 +70,18 @@ private enum class BuildTabSection(val label: String) {
 }
 
 private val PipelineStages = listOf(
-    "ZArchive" to "Mount",
-    "RPX / RPL" to "Unpack",
-    "PPC CFG" to "Analyze",
-    "ARM64" to "Compile",
-    "Pack" to "Save"
+    "Archive" to "Open",
+    "Game Data" to "Unpack",
+    "Code & RPL" to "Analyze",
+    "Native" to "Build",
+    "Package" to "Save"
 )
 
 @Composable
 fun BuildScreen(
     activeBuildGame: WuaGameEntry?,
     buildLocationPath: String,
+    savesLocationPath: String = "",
     isBuilding: Boolean,
     lastResult: BuildResultInfo?,
     diagnosticsText: String,
@@ -119,18 +118,21 @@ fun BuildScreen(
     }
 
     var elapsedDeciSeconds by remember { mutableIntStateOf(0) }
+    var buildProgress by remember { mutableStateOf(UNativeBridge.BuildProgressSnapshot()) }
     LaunchedEffect(isBuilding) {
         if (isBuilding) {
             elapsedDeciSeconds = 0
+            buildProgress = UNativeBridge.BuildProgressSnapshot()
             while (true) {
-                delay(100L)
+                buildProgress = UNativeBridge.getBuildProgress()
+                delay(150L)
                 elapsedDeciSeconds += 1
             }
         }
     }
 
-    val activeStageIndex = remember(isBuilding, elapsedDeciSeconds) {
-        if (isBuilding) ((elapsedDeciSeconds / 8) % PipelineStages.size) else -1
+    val activeStageIndex = remember(isBuilding, buildProgress.stageIndex) {
+        if (isBuilding) buildProgress.stageIndex.coerceIn(0, PipelineStages.lastIndex) else -1
     }
 
     Column(
@@ -224,8 +226,10 @@ fun BuildScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Spacer(Modifier.height(6.dp))
+                            val pct = (buildProgress.progress * 100f).toInt().coerceIn(0, 100)
                             ConsoleStatusPill(
-                                text = "Compiling  •  ${"%.1f".format(elapsedDeciSeconds / 10f)}s",
+                                text = if (pct > 0) "Building  •  $pct%  •  ${"%.1f".format(elapsedDeciSeconds * 0.15f)}s"
+                                       else "Building  •  ${"%.1f".format(elapsedDeciSeconds * 0.15f)}s",
                                 accentColor = palette.accentPrimary
                             )
                         }
@@ -237,61 +241,69 @@ fun BuildScreen(
 
                     Spacer(Modifier.height(14.dp))
 
-                    LinearProgressIndicator(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(5.dp)
-                            .clip(RoundedCornerShape(999.dp)),
-                        color = palette.accentPrimary,
-                        trackColor = palette.glassCardSubtle
-                    )
+                    if (buildProgress.progress > 0.01f) {
+                        LinearProgressIndicator(
+                            progress = { buildProgress.progress.coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(999.dp)),
+                            color = palette.accentPrimary,
+                            trackColor = palette.glassCardSubtle
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(999.dp)),
+                            color = palette.accentPrimary,
+                            trackColor = palette.glassCardSubtle
+                        )
+                    }
 
                     Spacer(Modifier.height(8.dp))
 
+                    val progressDetail = if (buildProgress.filesTotal > 0L) {
+                        val doneMb = buildProgress.bytesDone / (1024L * 1024L)
+                        val totalMb = buildProgress.bytesTotal / (1024L * 1024L)
+                        "Unpacking ${buildProgress.filesDone}/${buildProgress.filesTotal} files ($doneMb / $totalMb MB)  •  ${buildProgress.detail}"
+                    } else if (buildProgress.detail.isNotBlank()) {
+                        buildProgress.detail
+                    } else {
+                        "Unpacking game files and building standalone package..."
+                    }
                     Text(
-                        text = "Decompressing RPX, analyzing PowerPC CFG, and emitting native ARM64 code...",
+                        text = progressDetail,
                         fontSize = 12.sp,
-                        color = palette.textSecondary
+                        color = palette.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             } else {
-                // Clean, calm empty Active Build state
+                // Clean, calm empty Active Build state (zero AI icon boxes)
                 ConsoleGlassCard(
-                    cornerRadius = 22.dp,
+                    cornerRadius = 16.dp,
                     elevated = true,
-                    contentPadding = PaddingValues(28.dp)
+                    contentPadding = PaddingValues(24.dp)
                 ) {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalAlignment = Alignment.Start,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(52.dp)
-                                .clip(RoundedCornerShape(15.dp))
-                                .background(palette.accentPrimary.copy(alpha = 0.12f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                Icons.Rounded.Memory,
-                                contentDescription = null,
-                                tint = palette.accentPrimary,
-                                modifier = Modifier.size(28.dp)
-                            )
-                        }
                         Text(
                             text = "No Active Build",
-                            fontSize = 18.sp,
+                            fontSize = 17.sp,
                             fontWeight = FontWeight.Bold,
                             color = palette.textPrimary
                         )
                         Text(
-                            text = "Select any game in your Library and choose Build to compile it here. Completed builds move to History automatically.",
+                            text = "Open any game in your Library and select Build to unpack and build it here. Finished builds move into History automatically.",
                             fontSize = 13.sp,
                             color = palette.textSecondary,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.widthIn(max = 420.dp)
+                            lineHeight = 19.sp
                         )
                         Spacer(Modifier.height(6.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -312,10 +324,10 @@ fun BuildScreen(
                 }
             }
 
-            // Compact Build Output Location Bar
+            // Clean Builds & Saves Storage Directories Row
             ConsoleGlassCard(
-                cornerRadius = 18.dp,
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 11.dp)
+                cornerRadius = 14.dp,
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -327,24 +339,25 @@ fun BuildScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(palette.accentPrimary.copy(alpha = 0.12f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Rounded.SdStorage, null, tint = palette.accentPrimary, modifier = Modifier.size(18.dp))
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Build Output Directory", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                        Icon(Icons.Rounded.SdStorage, null, tint = palette.accentPrimary, modifier = Modifier.size(20.dp))
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Builds & Saves Folders (Named by Game)", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
                             Text(
-                                text = buildLocationPath,
+                                text = "Builds: $buildLocationPath",
                                 fontSize = 11.sp,
                                 color = palette.textSecondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            if (savesLocationPath.isNotBlank()) {
+                                Text(
+                                    text = "Saves: $savesLocationPath",
+                                    fontSize = 11.sp,
+                                    color = palette.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                     ConsoleSecondaryButton(text = "Change", onClick = onChangeBuildLocationClick)
@@ -493,17 +506,21 @@ private fun BuildHistorySection(
     val succeeded = history.count { it.success }
     val failed = history.size - succeeded
 
-    ConsoleGlassCard(cornerRadius = 18.dp, contentPadding = PaddingValues(14.dp)) {
+    ConsoleGlassCard(cornerRadius = 14.dp, contentPadding = PaddingValues(14.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ConsoleStatusPill("${history.size} Total", palette.accentPrimary)
-                ConsoleStatusPill("$succeeded Succeeded", UNativeAccentGreen)
-                if (failed > 0) ConsoleStatusPill("$failed Failed", UNativeCoral)
-            }
+            Text(
+                text = buildString {
+                    append("${history.size} builds  •  $succeeded succeeded")
+                    if (failed > 0) append("  •  $failed failed")
+                },
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = palette.textSecondary
+            )
             if (history.isNotEmpty()) {
                 ConsoleSecondaryButton(
                     text = "Clear",
@@ -579,12 +596,11 @@ private fun BuildHistorySection(
                 Spacer(Modifier.height(10.dp))
 
                 if (entry.success) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        ConsoleStatusPill("${"%.1f".format(entry.decodeCoveragePercent)}% PPC", UNativeCyan)
-                        ConsoleStatusPill("${entry.nativeArm64Blocks} ARM64", UNativeAccentGreen)
-                        ConsoleStatusPill("${entry.functions} fns", UNativeViolet)
-                        ConsoleStatusPill(formatCompileDuration(entry.compileTimeMs), UNativeAmber)
-                    }
+                    Text(
+                        text = "${"%.1f".format(entry.decodeCoveragePercent)}% PPC decoded  •  ${entry.nativeArm64Blocks} ARM64 blocks  •  ${entry.functions} functions  •  ${formatCompileDuration(entry.compileTimeMs)}",
+                        fontSize = 11.5.sp,
+                        color = palette.textSecondary
+                    )
                 } else if (!entry.errorMessage.isNullOrBlank()) {
                     Text(
                         text = entry.errorMessage,

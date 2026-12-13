@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <fstream>
+#include <map>
 #include <streambuf>
 #include <unordered_set>
 #include <zarchive/zarchivereader.h>
@@ -196,8 +198,153 @@ VoidResult WuaArchive::open_from_fd(int fd, const std::string& display_name) {
 #endif
 }
 
+VoidResult WuaArchive::open_directory(const std::string& dir_path) {
+    close();
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path root(dir_path);
+    if (!fs::exists(root, ec) || !fs::is_directory(root, ec)) {
+        return VoidResult::err("Standalone build directory does not exist: " + dir_path);
+    }
+    if (!fs::exists(root / "code", ec) || !fs::is_directory(root / "code", ec)) {
+        return VoidResult::err("Standalone build directory missing code/ folder: " + dir_path);
+    }
+    dir_root_ = root.string();
+    source_path_ = dir_root_;
+    metadata_.has_dlc = fs::exists(root / "aoc", ec);
+
+    parse_meta_xml();
+    discover_binaries();
+    if (metadata_.main_rpx_path.empty()) {
+        close();
+        return VoidResult::err("No .rpx executable found inside standalone build: " + dir_path);
+    }
+
+    Logger::info("WUA", "Opened standalone build '" + metadata_.title_name + "' [" + metadata_.title_id +
+                        "] v" + std::to_string(metadata_.title_version) +
+                        " (RPX: " + metadata_.main_rpx_path + ")");
+    return VoidResult::ok();
+}
+
+VoidResult WuaArchive::extract_to_directory(const std::string& out_dir, const ExtractProgressFn& on_progress) const {
+    if (!reader_) {
+        return VoidResult::err("Cannot extract: no .wua archive is open");
+    }
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path out_root(out_dir);
+    fs::create_directories(out_root, ec);
+    if (ec) {
+        return VoidResult::err("Failed to create build directory '" + out_dir + "': " + ec.message());
+    }
+
+    struct PlannedFile {
+        ZArchiveNodeHandle handle = ZARCHIVE_INVALID_NODE;
+        uint64_t size = 0;
+        std::string rel_out;
+    };
+    // Map lowercase relative output path -> PlannedFile so update files cleanly overwrite base files.
+    std::map<std::string, PlannedFile> plan;
+
+    std::function<void(const std::string&, const std::string&)> collect_tree =
+        [&](const std::string& archive_dir, const std::string& out_prefix) {
+            const ZArchiveNodeHandle dir = reader_->LookUp(archive_dir, false, true);
+            if (dir == ZARCHIVE_INVALID_NODE) return;
+            const uint32_t count = reader_->GetDirEntryCount(dir);
+            for (uint32_t i = 0; i < count; ++i) {
+                ZArchiveReader::DirEntry entry{};
+                if (!reader_->GetDirEntry(dir, i, entry)) continue;
+                const std::string name(entry.name);
+                if (name.empty() || name == "." || name == "..") continue;
+                const std::string child_arch =
+                    (archive_dir == "/") ? ("/" + name) : (archive_dir + "/" + name);
+                const std::string child_out =
+                    out_prefix.empty() ? name : (out_prefix + "/" + name);
+                if (entry.isDirectory) {
+                    collect_tree(child_arch, child_out);
+                } else if (entry.isFile) {
+                    const ZArchiveNodeHandle fh = reader_->LookUp(child_arch, true, false);
+                    if (fh != ZARCHIVE_INVALID_NODE) {
+                        plan[to_lower(child_out)] = PlannedFile{fh, reader_->GetFileSize(fh), child_out};
+                    }
+                }
+            }
+        };
+
+    // 1. Base game files
+    const std::string base_arch = base_root_.empty() ? "/" : ("/" + base_root_);
+    collect_tree(base_arch, "");
+    // 2. Update overlay overwrites base files cleanly
+    if (!update_root_.empty()) {
+        collect_tree("/" + update_root_, "");
+    }
+    // 3. DLC files extracted under aoc/ AND overlaid if needed
+    if (!dlc_root_.empty()) {
+        collect_tree("/" + dlc_root_, "aoc");
+    }
+
+    uint64_t total_files = plan.size();
+    uint64_t total_bytes = 0;
+    for (const auto& [_, pf] : plan) total_bytes += pf.size;
+
+    uint64_t files_done = 0;
+    uint64_t bytes_done = 0;
+    constexpr size_t CHUNK_SIZE = 1024 * 1024; // 1 MiB streaming buffer
+    std::vector<uint8_t> chunk_buf(CHUNK_SIZE);
+
+    // Remove stale completion marker until extraction succeeds completely
+    fs::remove(out_root / "unative_package.ok", ec);
+
+    for (const auto& [_, pf] : plan) {
+        const fs::path dst = out_root / fs::path(pf.rel_out);
+        fs::create_directories(dst.parent_path(), ec);
+        if (ec) {
+            return VoidResult::err("Failed to create folder for '" + pf.rel_out + "': " + ec.message());
+        }
+        std::ofstream ofs(dst, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            return VoidResult::err("Failed to open output file for writing: " + dst.string());
+        }
+        uint64_t offset = 0;
+        while (offset < pf.size) {
+            const uint64_t to_read = std::min<uint64_t>(CHUNK_SIZE, pf.size - offset);
+            const uint64_t got = reader_->ReadFromFile(pf.handle, offset, to_read, chunk_buf.data());
+            if (got == 0) {
+                return VoidResult::err("Short read extracting '" + pf.rel_out + "' from .wua");
+            }
+            ofs.write(reinterpret_cast<const char*>(chunk_buf.data()), static_cast<std::streamsize>(got));
+            if (!ofs.good()) {
+                return VoidResult::err("Disk write error extracting '" + pf.rel_out + "' (check free storage space)");
+            }
+            offset += got;
+            bytes_done += got;
+            if (on_progress && (offset == pf.size || (offset % (4 * CHUNK_SIZE)) == 0)) {
+                on_progress(files_done, total_files, bytes_done, total_bytes, pf.rel_out);
+            }
+        }
+        ofs.close();
+        files_done++;
+        if (on_progress) {
+            on_progress(files_done, total_files, bytes_done, total_bytes, pf.rel_out);
+        }
+    }
+
+    // Write completion marker only after all files are safely unpacked
+    {
+        std::ofstream okf(out_root / "unative_package.ok", std::ios::trunc);
+        okf << "title_id=" << metadata_.title_id << "\n"
+            << "title_name=" << metadata_.title_name << "\n"
+            << "files=" << files_done << "\n"
+            << "bytes=" << bytes_done << "\n";
+    }
+    Logger::info("WUA", "Extracted standalone build (" + std::to_string(files_done) + " files, " +
+                        std::to_string(bytes_done / (1024 * 1024)) + " MiB) to " + out_dir);
+    return VoidResult::ok();
+}
+
 void WuaArchive::close() {
     reader_.reset();
+    dir_root_.clear();
     source_path_.clear();
     base_root_.clear();
     update_root_.clear();
@@ -332,7 +479,7 @@ Result<std::vector<uint8_t>> WuaArchive::read_raw_file(const std::string& archiv
 }
 
 Result<std::vector<uint8_t>> WuaArchive::read_virtual_file(const std::string& relative_path) const {
-    if (!reader_) {
+    if (!reader_ && dir_root_.empty()) {
         return Result<std::vector<uint8_t>>::err("WUA archive is not open");
     }
     std::string clean = relative_path;
@@ -340,6 +487,31 @@ Result<std::vector<uint8_t>> WuaArchive::read_virtual_file(const std::string& re
         clean.erase(clean.begin());
     }
     std::replace(clean.begin(), clean.end(), '\\', '/');
+
+    if (!dir_root_.empty()) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        auto try_read_disk = [&](const fs::path& p) -> Result<std::vector<uint8_t>> {
+            if (!fs::exists(p, ec) || !fs::is_regular_file(p, ec)) {
+                return Result<std::vector<uint8_t>>::err("not found");
+            }
+            std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+            if (!ifs.is_open()) {
+                return Result<std::vector<uint8_t>>::err("Failed to open built file: " + p.string());
+            }
+            const auto sz = ifs.tellg();
+            std::vector<uint8_t> data(sz > 0 ? static_cast<size_t>(sz) : 0);
+            if (sz > 0) {
+                ifs.seekg(0, std::ios::beg);
+                ifs.read(reinterpret_cast<char*>(data.data()), sz);
+            }
+            return Result<std::vector<uint8_t>>::ok(std::move(data));
+        };
+        const fs::path root(dir_root_);
+        if (auto r = try_read_disk(root / fs::path(clean)); r.is_ok()) return r;
+        if (auto r = try_read_disk(root / "aoc" / fs::path(clean)); r.is_ok()) return r;
+        return Result<std::vector<uint8_t>>::err("File not found in built game folder: " + clean);
+    }
 
     // Update overlay takes priority over base files
     if (!update_root_.empty()) {
@@ -365,12 +537,20 @@ Result<std::vector<uint8_t>> WuaArchive::read_virtual_file(const std::string& re
 }
 
 bool WuaArchive::virtual_file_exists(const std::string& relative_path) const {
-    if (!reader_) return false;
+    if (!reader_ && dir_root_.empty()) return false;
     std::string clean = relative_path;
     while (!clean.empty() && (clean.front() == '/' || clean.front() == '\\')) {
         clean.erase(clean.begin());
     }
     std::replace(clean.begin(), clean.end(), '\\', '/');
+
+    if (!dir_root_.empty()) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path root(dir_root_);
+        return fs::is_regular_file(root / fs::path(clean), ec) ||
+               fs::is_regular_file(root / "aoc" / fs::path(clean), ec);
+    }
 
     if (!update_root_.empty() &&
         reader_->LookUp("/" + update_root_ + "/" + clean, true, false) != ZARCHIVE_INVALID_NODE) {
@@ -382,7 +562,21 @@ bool WuaArchive::virtual_file_exists(const std::string& relative_path) const {
 
 std::vector<std::string> WuaArchive::list_virtual_dir(const std::string& relative_dir) const {
     std::vector<std::string> result;
-    if (!reader_) return result;
+    if (!reader_ && dir_root_.empty()) return result;
+
+    if (!dir_root_.empty()) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path target = fs::path(dir_root_) / fs::path(relative_dir);
+        if (!fs::exists(target, ec) || !fs::is_directory(target, ec)) return result;
+        for (const auto& entry : fs::directory_iterator(target, ec)) {
+            if (entry.is_regular_file(ec)) {
+                result.push_back(entry.path().filename().string());
+            }
+        }
+        std::sort(result.begin(), result.end());
+        return result;
+    }
 
     std::unordered_set<std::string> seen;
     auto collect = [&](const std::string& root_prefix) {

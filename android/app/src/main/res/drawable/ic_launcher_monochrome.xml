@@ -1,14 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Clean Android 13+ monochrome themed icon matching the U Native monogram -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Pure monochrome U glyph for Android 13+ themed icons -->
     <path
-        android:fillColor="#FF000000"
-        android:pathData="M34.5,33 C34.5,30.79 36.29,29 38.5,29 L43.5,29 C45.71,29 47.5,30.79 47.5,33 L47.5,55.5 C47.5,60.3 50.25,63.6 54,63.6 C57.75,63.6 60.5,60.3 60.5,55.5 L60.5,33 C60.5,30.79 62.29,29 64.5,29 L69.5,29 C71.71,29 73.5,30.79 73.5,33 L73.5,56.2 C73.5,67.9 65.2,76.5 54,76.5 C42.8,76.5 34.5,67.9 34.5,56.2 Z" />
-    <path
-        android:fillColor="#FF000000"
-        android:pathData="M51.2,40.5 C51.2,39.12 52.32,38 53.7,38 L54.3,38 C55.68,38 56.8,39.12 56.8,40.5 L56.8,52.5 C56.8,53.88 55.68,55 54.3,55 L53.7,55 C52.32,55 51.2,53.88 51.2,52.5 Z" />
+        android:fillColor="#FFFFFF"
+        android:pathData="M36.5,36.2 C36.5,34.71 37.71,33.5 39.2,33.5 L44.0,33.5 C45.49,33.5 46.7,34.71 46.7,36.2 L46.7,56.2 C46.7,61.15 49.90,64.4 54.0,64.4 C58.10,64.4 61.3,61.15 61.3,56.2 L61.3,36.2 C61.3,34.71 62.51,33.5 64.0,33.5 L68.8,33.5 C70.29,33.5 71.5,34.71 71.5,36.2 L71.5,56.2 C71.5,66.65 63.85,74.5 54.0,74.5 C44.15,74.5 36.5,66.65 36.5,56.2 Z" />
 </vector>

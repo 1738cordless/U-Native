@@ -39,7 +39,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -64,6 +63,7 @@ import org.unative.app.model.OverlayVisibilityMode
 import org.unative.app.model.ScreenMode
 import org.unative.app.model.UNativeSettings
 import org.unative.app.model.WuaGameEntry
+import org.unative.app.storage.StorageManager
 import org.unative.app.ui.components.ConsoleGlassCard
 import org.unative.app.ui.components.ConsolePrimaryButton
 import org.unative.app.ui.components.ConsoleSecondaryButton
@@ -104,6 +104,7 @@ fun GamePageScreen(
     latestBuildEntry: BuildHistoryEntry?,
     installedDrivers: List<InstalledGpuDriver>,
     buildLocationPath: String,
+    savesLocationPath: String = "",
     isBuilding: Boolean,
     onBackClick: () -> Unit,
     onPlayClick: () -> Unit,
@@ -178,15 +179,25 @@ fun GamePageScreen(
             .fillMaxSize()
             .displayCutoutPadding()
             .onPreviewKeyEvent { ev ->
-                if (!game.isBuilt || showDriverDownloader) return@onPreviewKeyEvent false
                 if (ev.type == KeyEventType.KeyDown) {
-                    val tabs = GamePageTab.entries
                     when (ev.key) {
+                        Key.ButtonB, Key.Escape, Key.Back -> {
+                            if (showDriverDownloader) {
+                                showDriverDownloader = false
+                            } else {
+                                onBackClick()
+                            }
+                            true
+                        }
                         Key.ButtonL1 -> {
+                            if (!game.isBuilt || showDriverDownloader) return@onPreviewKeyEvent false
+                            val tabs = GamePageTab.entries
                             activeTab = tabs[(activeTab.ordinal - 1 + tabs.size) % tabs.size]
                             true
                         }
                         Key.ButtonR1 -> {
+                            if (!game.isBuilt || showDriverDownloader) return@onPreviewKeyEvent false
+                            val tabs = GamePageTab.entries
                             activeTab = tabs[(activeTab.ordinal + 1) % tabs.size]
                             true
                         }
@@ -230,7 +241,7 @@ fun GamePageScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         ConsoleStatusPill(
-                            text = if (game.isBuilt) "Compiled" else "Needs Build",
+                            text = if (game.isBuilt) "Built" else "Needs Build",
                             accentColor = if (game.isBuilt) UNativeAccentGreen else UNativeAmber
                         )
                         if (game.isBuilt && profile.enabled) {
@@ -313,7 +324,7 @@ fun GamePageScreen(
                                 )
                             } else {
                                 ConsolePrimaryButton(
-                                    text = if (isBuilding) "Building..." else "Build Native AOT",
+                                    text = if (isBuilding) "Building..." else "Build",
                                     enabled = !isBuilding,
                                     onClick = onBuildClick,
                                     modifier = Modifier.focusRequester(primaryCtaFocus),
@@ -380,7 +391,7 @@ fun GamePageScreen(
                                 )
                             } else {
                                 ConsolePrimaryButton(
-                                    text = if (isBuilding) "Building..." else "Build Native AOT",
+                                    text = if (isBuilding) "Building..." else "Build",
                                     enabled = !isBuilding,
                                     onClick = onBuildClick,
                                     modifier = Modifier.weight(1f).focusRequester(primaryCtaFocus),
@@ -429,6 +440,7 @@ fun GamePageScreen(
                 UnbuiltGameBody(
                     game = game,
                     buildLocationPath = buildLocationPath,
+                    savesLocationPath = savesLocationPath,
                     latestBuildEntry = latestBuildEntry,
                     onChangeBuildLocationClick = onChangeBuildLocationClick
                 )
@@ -469,10 +481,12 @@ fun GamePageScreen(
                             )
 
                             GamePageTab.DRIVERS -> PerGameDriversStorageBody(
+                                game = game,
                                 profile = profile,
                                 globalDriverLabel = globalDriverLabel,
                                 installedDrivers = installedDrivers,
                                 buildLocationPath = buildLocationPath,
+                                savesLocationPath = savesLocationPath,
                                 onSelectDriverOverride = { folderOrNull ->
                                     updateProfile { it.copy(driverOverride = folderOrNull) }
                                 },
@@ -510,13 +524,13 @@ private fun GameHeroArtwork(
     sizeDp: Int
 ) {
     val palette = LocalUNativeColors.current
-    val outerShape = RoundedCornerShape(16.dp)
-    val innerShape = RoundedCornerShape(11.dp)
+    val outerShape = RoundedCornerShape(14.dp)
+    val innerShape = RoundedCornerShape(10.dp)
+    val cachedBitmap = remember(game.titleId, game.icon) { game.icon?.asImageBitmap() }
 
     Box(
         modifier = Modifier
             .size(sizeDp.dp)
-            .shadow(6.dp, outerShape, ambientColor = Color.Black.copy(alpha = if (palette.isDark) 0.45f else 0.14f))
             .clip(outerShape)
             .background(palette.tileFrame)
             .border(1.dp, palette.glassBorder, outerShape)
@@ -528,9 +542,9 @@ private fun GameHeroArtwork(
                 .clip(innerShape)
                 .background(palette.tileSurface)
         ) {
-            if (game.icon != null) {
+            if (cachedBitmap != null) {
                 Image(
-                    bitmap = game.icon.asImageBitmap(),
+                    bitmap = cachedBitmap,
                     contentDescription = game.titleName,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -585,22 +599,26 @@ private fun FallbackHeroArtwork(titleName: String) {
 private fun UnbuiltGameBody(
     game: WuaGameEntry,
     buildLocationPath: String,
+    savesLocationPath: String,
     latestBuildEntry: BuildHistoryEntry?,
     onChangeBuildLocationClick: () -> Unit
 ) {
     val palette = LocalUNativeColors.current
+    val folderName = remember(game.titleName, game.titleId) {
+        StorageManager.sanitizeGameFolderName(game.titleName, game.titleId)
+    }
 
-    // AOT Compilation Readiness Card
+    // Standalone Build Readiness Card
     ConsoleGlassCard(cornerRadius = 20.dp, elevated = true, contentPadding = PaddingValues(18.dp)) {
         Text(
-            text = "Ready for Ahead-of-Time Compilation",
+            text = "Ready to Build",
             fontSize = 15.5.sp,
             fontWeight = FontWeight.Bold,
             color = palette.textPrimary
         )
         Spacer(Modifier.height(4.dp))
         Text(
-            text = "U Native compiles this .wua archive once into native ARM64 code directly from its folder with zero file copying. After building, this page unlocks Play, Per-Game Profiles, Frame Generation, and custom GPU drivers.",
+            text = "U Native unpacks and builds this .wua archive into a self-contained game folder in your Builds directory so it launches faster and stays playable even if you remove the original .wua file. After building, this page unlocks Play, Per-Game Settings, Frame Generation, and custom GPU drivers.",
             fontSize = 12.5.sp,
             color = palette.textSecondary,
             lineHeight = 18.5.sp
@@ -649,8 +667,8 @@ private fun UnbuiltGameBody(
         }
     }
 
-    // Build Output Location Card
-    ConsoleGlassCard(cornerRadius = 18.dp, contentPadding = PaddingValues(16.dp)) {
+    // Build & Save Folder Output Card (clean console row, zero AI icon box)
+    ConsoleGlassCard(cornerRadius = 14.dp, contentPadding = PaddingValues(16.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -661,24 +679,25 @@ private fun UnbuiltGameBody(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(palette.accentPrimary.copy(alpha = 0.12f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Rounded.SdStorage, null, tint = palette.accentPrimary, modifier = Modifier.size(18.dp))
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Build Output Storage", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                Icon(Icons.Rounded.SdStorage, null, tint = palette.accentPrimary, modifier = Modifier.size(20.dp))
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Builds & Saves Output", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
                     Text(
-                        text = buildLocationPath,
-                        fontSize = 11.5.sp,
+                        text = "Build: $buildLocationPath/$folderName",
+                        fontSize = 11.sp,
                         color = palette.textSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (savesLocationPath.isNotBlank()) {
+                        Text(
+                            text = "Saves: $savesLocationPath/$folderName",
+                            fontSize = 11.sp,
+                            color = palette.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
             ConsoleSecondaryButton(text = "Change", onClick = onChangeBuildLocationClick)
@@ -880,7 +899,7 @@ private fun PerGameSettingsBody(
         val displayedFg = if (profile.enabled) profile.frameGenMode else globalFrameGen
         GameOptionChipGroup(
             title = "Frame Generation",
-            subtitle = "${displayedFg.description} • Engine hook ready for Core backend",
+            subtitle = displayedFg.description,
             options = FrameGenMode.entries.map { it.shortLabel },
             selectedIndex = displayedFg.ordinal,
             onSelect = { idx ->
@@ -1053,10 +1072,12 @@ private fun PerGameSettingsBody(
 
 @Composable
 private fun PerGameDriversStorageBody(
+    game: WuaGameEntry,
     profile: PerGameProfile,
     globalDriverLabel: String,
     installedDrivers: List<InstalledGpuDriver>,
     buildLocationPath: String,
+    savesLocationPath: String,
     onSelectDriverOverride: (String?) -> Unit,
     onOpenDownloader: () -> Unit,
     onInstallZip: () -> Unit,
@@ -1121,16 +1142,29 @@ private fun PerGameDriversStorageBody(
     }
 
     // Per-Game Storage & Maintenance Card
-    ConsoleGlassCard(cornerRadius = 20.dp, contentPadding = PaddingValues(18.dp)) {
+    val folderName = remember(game.titleName, game.titleId) {
+        StorageManager.sanitizeGameFolderName(game.titleName, game.titleId)
+    }
+    ConsoleGlassCard(cornerRadius = 16.dp, contentPadding = PaddingValues(18.dp)) {
         Text("Storage & Maintenance", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
         Spacer(Modifier.height(4.dp))
         Text(
-            text = "Build directory: $buildLocationPath",
+            text = "Build folder: $buildLocationPath/$folderName",
             fontSize = 11.5.sp,
             color = palette.textSecondary,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )
+        if (savesLocationPath.isNotBlank()) {
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "Saves folder: $savesLocationPath/$folderName",
+                fontSize = 11.5.sp,
+                color = palette.textSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
         Spacer(Modifier.height(12.dp))
 
         Row(

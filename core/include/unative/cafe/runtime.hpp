@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include "unative/audio/audio_backend.hpp"
 #include "unative/cafe/cafe_os.hpp"
@@ -26,8 +27,20 @@ struct BuildSummary {
     size_t rpx_imports = 0;
 };
 
-// High-level orchestrator for loading a .wua game, statically recompiling its RPX/RPL,
-// and running it natively on Cafe OS HLE + GX2 Vulkan.
+struct BuildProgressInfo {
+    int stage_index = 0;         // 0=Open, 1=Unpack, 2=Analyze, 3=Build, 4=Save
+    float progress = 0.0f;       // 0.0 .. 1.0
+    uint64_t files_done = 0;
+    uint64_t files_total = 0;
+    uint64_t bytes_done = 0;
+    uint64_t bytes_total = 0;
+    std::string detail;
+};
+
+using BuildProgressCallback = std::function<void(const BuildProgressInfo&)>;
+
+// High-level orchestrator for loading a .wua game or standalone built folder,
+// statically recompiling its RPX/RPL, and running it natively on Cafe OS HLE + GX2 Vulkan.
 class UNativeSession {
 public:
     UNativeSession();
@@ -38,6 +51,23 @@ public:
 
     // Zero-copy POSIX/Android FD variant (takes ownership of fd).
     Result<BuildSummary> load_and_compile_wua_fd(int fd, const std::string& display_name);
+
+    // Loads & compiles a standalone built game directory (fast native POSIX I/O, no .wua needed).
+    Result<BuildSummary> load_and_compile_directory(const std::string& build_dir);
+
+    // Full standalone build: unpacks overlaid Base+Update+DLC from .wua into out_dir with live progress,
+    // then parses & compiles the standalone directory.
+    Result<BuildSummary> build_wua_to_directory(
+        const std::string& wua_path,
+        const std::string& out_dir,
+        const BuildProgressCallback& on_progress = {});
+
+    // Android SAF FD variant of standalone build (takes ownership of fd).
+    Result<BuildSummary> build_wua_to_directory_fd(
+        int fd,
+        const std::string& display_name,
+        const std::string& out_dir,
+        const BuildProgressCallback& on_progress = {});
 
     // Generates a comprehensive diagnostic report (metadata, RPX import audit,
     // unknown opcodes, CPU state, and chronological logs) for sharing/debugging.
@@ -93,6 +123,8 @@ private:
     AudioBackend audio_;
     CafeOsRuntime cafe_os_;
     uint32_t audio_cb_stack_top_ = 0;
+    uint32_t next_rpl_text_rebase_ = 0x04000000u;
+    uint32_t next_rpl_data_rebase_ = 0x03000000u;
     std::atomic<bool> stop_requested_{false};
 
     Result<BuildSummary> compile_opened_archive();

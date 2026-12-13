@@ -1,22 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Full-bleed hardware-porcelain adaptive background (crops cleanly in square, squircle, and circle masks) -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path android:pathData="M0,0h108v108h-108z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:startX="54"
-                android:startY="0"
-                android:endX="54"
-                android:endY="108"
-                android:type="linear">
-                <item android:color="#FFFFFFFF" android:offset="0.0" />
-                <item android:color="#FFF0F5FA" android:offset="1.0" />
-            </gradient>
-        </aapt:attr>
-    </path>
+    <!-- Clean, solid signature U Native cyan full-bleed square canvas -->
+    <path
+        android:fillColor="#009CE0"
+        android:pathData="M0,0h108v108h-108z" />
 </vector>
