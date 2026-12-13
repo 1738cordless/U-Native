@@ -28,13 +28,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -46,21 +47,25 @@ import org.unative.app.model.UNativeSettings
 import org.unative.app.model.WuaGameEntry
 import org.unative.app.storage.StorageManager
 import org.unative.app.storage.StorageVolumeOption
-import org.unative.app.ui.components.ConsoleBottomNavDock
 import org.unative.app.ui.components.ConsoleGlassCard
+import org.unative.app.ui.components.ConsoleMainTopBar
 import org.unative.app.ui.components.ConsolePrimaryButton
 import org.unative.app.ui.components.ConsoleSecondaryButton
-import org.unative.app.ui.components.ConsoleSideNavRail
-import org.unative.app.ui.components.ConsoleTopStatusRow
 import org.unative.app.ui.components.ControllerHintStrip
 import org.unative.app.ui.components.HorizonBackdrop
 import org.unative.app.ui.components.ProvideCursorBreath
+import org.unative.app.ui.components.TopBarAction
 import org.unative.app.ui.components.consoleFocusable
 import org.unative.app.ui.screens.BuildScreen
+import org.unative.app.ui.screens.GamePageScreen
+import org.unative.app.ui.screens.HomeNavEvent
 import org.unative.app.ui.screens.LibraryScreen
 import org.unative.app.ui.screens.SettingsScreen
+import org.unative.app.ui.screens.SetupNavEvent
 import org.unative.app.ui.screens.SetupWizardScreen
 import org.unative.app.ui.state.BuildHistoryEntry
+import org.unative.app.ui.state.FrameGenMode
+import org.unative.app.ui.state.PerGameProfile
 import org.unative.app.ui.state.PlaytimeStats
 import org.unative.app.ui.theme.LocalUNativeColors
 import org.unative.app.ui.theme.UNativeTheme
@@ -70,7 +75,16 @@ fun UNativeAppShell(
     settings: UNativeSettings,
     setupCompleted: Boolean,
     showControllerHints: Boolean,
+    globalFrameGen: FrameGenMode,
+    globalAsyncShaders: Boolean,
     currentTab: Int,
+    openGamePage: WuaGameEntry?,
+    openGamePageInitialTab: Int,
+    perGameProfiles: Map<String, PerGameProfile>,
+    homeTopBarFocused: Boolean,
+    focusedTopBarIndex: Int,
+    homeNavEvent: HomeNavEvent?,
+    setupNavEvent: SetupNavEvent?,
     games: List<WuaGameEntry>,
     activeBuildGame: WuaGameEntry?,
     isBuilding: Boolean,
@@ -91,23 +105,33 @@ fun UNativeAppShell(
     showLibraryFilterDialog: Boolean,
     showExitPrompt: Boolean,
     exitPromptTick: Int,
+    onTopBarActionClick: (TopBarAction) -> Unit,
+    onRequestFocusTopBar: () -> Unit,
+    onRequestFocusGrid: () -> Unit,
+    onOpenGamePage: (WuaGameEntry, Int) -> Unit,
+    onCloseGamePage: () -> Unit,
+    onUpdatePerGameProfile: (PerGameProfile) -> Unit,
+    onResetPerGameProfile: (String) -> Unit,
+    onClearGameShaderCache: (WuaGameEntry) -> Unit,
+    onDriverDownloadedForGame: (InstalledGpuDriver) -> Unit,
     onSelectTab: (Int) -> Unit,
     onSelectGame: (WuaGameEntry) -> Unit,
     onSelectThemeMode: (AppThemeMode) -> Unit,
     onShowControllerHintsChanged: (Boolean) -> Unit,
+    onGlobalFrameGenChanged: (FrameGenMode) -> Unit,
+    onGlobalAsyncShadersChanged: (Boolean) -> Unit,
     onCompleteSetup: () -> Unit,
+    onBackAtFirstSetupStep: () -> Unit,
     onRerunSetup: () -> Unit,
     onSelectGameFolderClick: () -> Unit,
     onImportWuaClick: () -> Unit,
     onRescanFoldersClick: () -> Unit,
     onRemoveGameFolderClick: (String) -> Unit,
-    onOpenLibraryFilter: () -> Unit,
     onDismissLibraryFilter: () -> Unit,
     onShareLogsClick: (String?) -> Unit,
     onDismissBanner: () -> Unit,
     onBuildClick: (WuaGameEntry) -> Unit,
     onPlayClick: (WuaGameEntry) -> Unit,
-    onOpenBuildTabForGame: (WuaGameEntry) -> Unit,
     onChangeBuildLocationClick: () -> Unit,
     onRefreshDiagnostics: () -> Unit,
     onClearBuildHistory: () -> Unit,
@@ -120,8 +144,6 @@ fun UNativeAppShell(
     onConfirmBuildLocationDialog: () -> Unit,
     onDismissBuildLocationDialog: () -> Unit
 ) {
-    val config = LocalConfiguration.current
-    val isLandscape = config.screenWidthDp >= 640
     var libraryHasActiveFilter by remember { mutableStateOf(false) }
 
     UNativeTheme(themeMode = settings.themeMode) {
@@ -130,7 +152,7 @@ fun UNativeAppShell(
                 modifier = Modifier
                     .fillMaxSize()
                     .onPreviewKeyEvent { ev ->
-                        if (!setupCompleted || showBuildLocationDialog || showLibraryFilterDialog) {
+                        if (!setupCompleted || openGamePage != null || showBuildLocationDialog || showLibraryFilterDialog) {
                             return@onPreviewKeyEvent false
                         }
                         if (ev.type == KeyEventType.KeyDown) {
@@ -159,13 +181,43 @@ fun UNativeAppShell(
                         selectedStorageVolumeId = settings.dataStorageVolumeId,
                         controllerConnected = controllerConnected,
                         showControllerHints = showControllerHints,
+                        navEvent = setupNavEvent,
                         onSelectTheme = onSelectThemeMode,
                         onSelectGameFolder = onSelectGameFolderClick,
                         onRemoveGameFolder = onRemoveGameFolderClick,
                         onSelectStorageVolume = { volId ->
                             onSettingsChanged(settings.copy(dataStorageVolumeId = volId))
                         },
-                        onCompleteSetup = onCompleteSetup
+                        onCompleteSetup = onCompleteSetup,
+                        onBackAtFirstStep = onBackAtFirstSetupStep
+                    )
+                } else if (openGamePage != null) {
+                    val activeProfile = perGameProfiles[openGamePage.titleId] ?: PerGameProfile(openGamePage.titleId)
+                    val latestBuildForGame = remember(buildHistory, openGamePage.titleId) {
+                        buildHistory.firstOrNull { it.titleId == openGamePage.titleId }
+                    }
+                    GamePageScreen(
+                        game = openGamePage,
+                        initialTabIndex = openGamePageInitialTab,
+                        globalSettings = settings,
+                        globalFrameGen = globalFrameGen,
+                        globalAsyncShaders = globalAsyncShaders,
+                        profile = activeProfile,
+                        playtimeStats = playtimeByTitleId[openGamePage.titleId],
+                        latestBuildEntry = latestBuildForGame,
+                        installedDrivers = installedDrivers,
+                        buildLocationPath = buildLocationPath,
+                        isBuilding = isBuilding,
+                        onBackClick = onCloseGamePage,
+                        onPlayClick = { onPlayClick(openGamePage) },
+                        onBuildClick = { onBuildClick(openGamePage) },
+                        onProfileChanged = onUpdatePerGameProfile,
+                        onResetProfile = { onResetPerGameProfile(openGamePage.titleId) },
+                        onInstallDriverZipClick = onInstallDriverZipClick,
+                        onDriverDownloadedForGame = onDriverDownloadedForGame,
+                        onChangeBuildLocationClick = onChangeBuildLocationClick,
+                        onClearGameShaderCacheClick = { onClearGameShaderCache(openGamePage) },
+                        onShareLogsClick = { onShareLogsClick(openGamePage.titleName) }
                     )
                 } else {
                     Column(
@@ -173,117 +225,96 @@ fun UNativeAppShell(
                             .fillMaxSize()
                             .displayCutoutPadding()
                     ) {
-                        // Airy top row: ONLY floating Clock/Date pill (left) + Battery pill (right)
-                        ConsoleTopStatusRow()
+                        // Main-Reference open top icon bar + clock/battery readout
+                        ConsoleMainTopBar(
+                            currentTab = currentTab,
+                            focusedTopBarIndex = if (currentTab == 0 && homeTopBarFocused) focusedTopBarIndex else null,
+                            isBuilding = isBuilding,
+                            hasActiveFilter = libraryHasActiveFilter,
+                            controllerConnected = controllerConnected,
+                            onActionClick = onTopBarActionClick
+                        )
 
-                        // Main Content Area: Left Floating Icon Rail (with Filter button when on Library)
-                        Row(
+                        // Full-width Tab Stage
+                        Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
+                                .fillMaxWidth()
                         ) {
-                            if (isLandscape) {
-                                ConsoleSideNavRail(
-                                    currentTab = currentTab,
-                                    isBuilding = isBuilding,
-                                    showFilterButton = currentTab == 0,
-                                    hasActiveFilter = libraryHasActiveFilter,
-                                    onSelectTab = onSelectTab,
-                                    onFilterClick = onOpenLibraryFilter
-                                )
-                            }
-
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxHeight()
-                            ) {
-                                AnimatedContent(
-                                    targetState = currentTab,
-                                    transitionSpec = {
-                                        val dir = if (targetState >= initialState) 1 else -1
-                                        (fadeIn(tween(180)) + slideInVertically(tween(200)) { dir * it / 28 }) togetherWith
-                                            (fadeOut(tween(120)) + slideOutVertically(tween(140)) { -dir * it / 36 })
-                                    },
-                                    label = "mainTabTransition"
-                                ) { tab ->
-                                    when (tab) {
-                                        0 -> LibraryScreen(
-                                            games = games,
-                                            statusBanner = statusBanner,
-                                            playtimeByTitleId = playtimeByTitleId,
-                                            showFilterDialog = showLibraryFilterDialog,
-                                            onDismissFilterDialog = onDismissLibraryFilter,
-                                            onFilterActiveChanged = { libraryHasActiveFilter = it },
-                                            onSelectGameFolderClick = onSelectGameFolderClick,
-                                            onImportWuaClick = onImportWuaClick,
-                                            onRescanFoldersClick = onRescanFoldersClick,
-                                            onShareLogsClick = { onShareLogsClick(null) },
-                                            onBuildClick = onBuildClick,
-                                            onPlayClick = onPlayClick,
-                                            onOpenBuildTabForGame = onOpenBuildTabForGame,
-                                            onSelectGame = onSelectGame,
-                                            onDismissBanner = onDismissBanner
-                                        )
-                                        1 -> BuildScreen(
-                                            activeBuildGame = activeBuildGame,
-                                            buildLocationPath = buildLocationPath,
-                                            isBuilding = isBuilding,
-                                            lastResult = lastBuildResult,
-                                            diagnosticsText = diagnosticsText,
-                                            allGames = games,
-                                            buildHistory = buildHistory,
-                                            onGoToLibraryClick = { onSelectTab(0) },
-                                            onChangeBuildLocationClick = onChangeBuildLocationClick,
-                                            onRunBuild = onBuildClick,
-                                            onLaunchGame = onPlayClick,
-                                            onRefreshDiagnostics = onRefreshDiagnostics,
-                                            onShareLogsClick = onShareLogsClick,
-                                            onClearHistoryClick = onClearBuildHistory
-                                        )
-                                        else -> SettingsScreen(
-                                            settings = settings,
-                                            installedDrivers = installedDrivers,
-                                            storageVolumes = storageVolumes,
-                                            gameFolderUris = gameFolderUris,
-                                            cacheSizeBytes = cacheSizeBytes,
-                                            controllerConnected = controllerConnected,
-                                            controllerName = controllerName,
-                                            showControllerHints = showControllerHints,
-                                            onShowControllerHintsChanged = onShowControllerHintsChanged,
-                                            onSettingsChanged = onSettingsChanged,
-                                            onInstallDriverZipClick = onInstallDriverZipClick,
-                                            onDriverDownloadedAndInstalled = onDriverDownloadedAndInstalled,
-                                            onDeleteDriverClick = onDeleteDriverClick,
-                                            onAddGameFolderClick = onSelectGameFolderClick,
-                                            onRemoveGameFolderClick = onRemoveGameFolderClick,
-                                            onClearCacheClick = onClearCacheClick,
-                                            onRescanFoldersClick = onRescanFoldersClick,
-                                            onRerunSetupClick = onRerunSetup,
-                                            onShareLogsClick = { onShareLogsClick(null) }
-                                        )
-                                    }
+                            AnimatedContent(
+                                targetState = currentTab,
+                                transitionSpec = {
+                                    val dir = if (targetState >= initialState) 1 else -1
+                                    (fadeIn(tween(180)) + slideInVertically(tween(200)) { dir * it / 32 }) togetherWith
+                                        (fadeOut(tween(120)) + slideOutVertically(tween(140)) { -dir * it / 40 })
+                                },
+                                label = "mainTabTransition"
+                            ) { tab ->
+                                when (tab) {
+                                    0 -> LibraryScreen(
+                                        games = games,
+                                        statusBanner = statusBanner,
+                                        playtimeByTitleId = playtimeByTitleId,
+                                        perGameProfiles = perGameProfiles,
+                                        isGridFocused = !homeTopBarFocused,
+                                        navEvent = homeNavEvent,
+                                        showFilterDialog = showLibraryFilterDialog,
+                                        onRequestFocusTopBar = onRequestFocusTopBar,
+                                        onRequestFocusGrid = onRequestFocusGrid,
+                                        onDismissFilterDialog = onDismissLibraryFilter,
+                                        onFilterActiveChanged = { libraryHasActiveFilter = it },
+                                        onSelectGameFolderClick = onSelectGameFolderClick,
+                                        onImportWuaClick = onImportWuaClick,
+                                        onRescanFoldersClick = onRescanFoldersClick,
+                                        onShareLogsClick = { onShareLogsClick(null) },
+                                        onOpenGamePage = onOpenGamePage,
+                                        onPlayClick = onPlayClick,
+                                        onSelectGame = onSelectGame,
+                                        onDismissBanner = onDismissBanner
+                                    )
+                                    1 -> BuildScreen(
+                                        activeBuildGame = activeBuildGame,
+                                        buildLocationPath = buildLocationPath,
+                                        isBuilding = isBuilding,
+                                        lastResult = lastBuildResult,
+                                        diagnosticsText = diagnosticsText,
+                                        allGames = games,
+                                        buildHistory = buildHistory,
+                                        onGoToLibraryClick = { onSelectTab(0) },
+                                        onChangeBuildLocationClick = onChangeBuildLocationClick,
+                                        onRunBuild = onBuildClick,
+                                        onLaunchGame = onPlayClick,
+                                        onOpenGamePage = { g -> onOpenGamePage(g, 0) },
+                                        onRefreshDiagnostics = onRefreshDiagnostics,
+                                        onShareLogsClick = onShareLogsClick,
+                                        onClearHistoryClick = onClearBuildHistory
+                                    )
+                                    else -> SettingsScreen(
+                                        settings = settings,
+                                        installedDrivers = installedDrivers,
+                                        storageVolumes = storageVolumes,
+                                        gameFolderUris = gameFolderUris,
+                                        cacheSizeBytes = cacheSizeBytes,
+                                        controllerConnected = controllerConnected,
+                                        controllerName = controllerName,
+                                        showControllerHints = showControllerHints,
+                                        globalFrameGen = globalFrameGen,
+                                        globalAsyncShaders = globalAsyncShaders,
+                                        onShowControllerHintsChanged = onShowControllerHintsChanged,
+                                        onGlobalFrameGenChanged = onGlobalFrameGenChanged,
+                                        onGlobalAsyncShadersChanged = onGlobalAsyncShadersChanged,
+                                        onSettingsChanged = onSettingsChanged,
+                                        onInstallDriverZipClick = onInstallDriverZipClick,
+                                        onDriverDownloadedAndInstalled = onDriverDownloadedAndInstalled,
+                                        onDeleteDriverClick = onDeleteDriverClick,
+                                        onAddGameFolderClick = onSelectGameFolderClick,
+                                        onRemoveGameFolderClick = onRemoveGameFolderClick,
+                                        onClearCacheClick = onClearCacheClick,
+                                        onRescanFoldersClick = onRescanFoldersClick,
+                                        onRerunSetupClick = onRerunSetup,
+                                        onShareLogsClick = { onShareLogsClick(null) }
+                                    )
                                 }
-                            }
-                        }
-
-                        // Portrait bottom navigation dock (includes Filter icon when on Library)
-                        if (!isLandscape) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(bottom = 10.dp, top = 4.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                ConsoleBottomNavDock(
-                                    currentTab = currentTab,
-                                    isBuilding = isBuilding,
-                                    showFilterButton = currentTab == 0,
-                                    hasActiveFilter = libraryHasActiveFilter,
-                                    onSelectTab = onSelectTab,
-                                    onFilterClick = onOpenLibraryFilter
-                                )
                             }
                         }
 
@@ -297,7 +328,7 @@ fun UNativeAppShell(
                             ) {
                                 ControllerHintStrip(
                                     hints = when (currentTab) {
-                                        0 -> listOf("D-Pad" to "Browse", "A" to "Play / Build", "X" to "Details", "L1/R1" to "Tabs")
+                                        0 -> listOf("D-Pad" to "Browse", "A" to "Open Game", "X" to "Profile", "L1/R1" to "Tabs")
                                         1 -> listOf("D-Pad" to "Navigate", "A" to "Select", "B" to "Home")
                                         else -> listOf("D-Pad" to "Adjust", "A" to "Toggle", "B" to "Home")
                                     }
@@ -417,10 +448,15 @@ private fun BuildLocationDialog(
     onDismiss: () -> Unit
 ) {
     val palette = LocalUNativeColors.current
+    val firstVolFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        withFrameNanos {}
+        runCatching { firstVolFocus.requestFocus() }
+    }
     Dialog(onDismissRequest = onDismiss) {
         ConsoleGlassCard(
             modifier = Modifier.widthIn(min = 310.dp, max = 480.dp),
-            cornerRadius = 22.dp,
+            cornerRadius = 20.dp,
             elevated = true,
             contentPadding = PaddingValues(20.dp)
         ) {
@@ -445,7 +481,7 @@ private fun BuildLocationDialog(
             Spacer(Modifier.height(14.dp))
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                volumes.forEach { vol ->
+                volumes.forEachIndexed { idx, vol ->
                     val isSelected = selectedVolumeId == vol.id ||
                         (selectedVolumeId.isBlank() && vol.isRemovableSdCard) ||
                         (selectedVolumeId.isBlank() && volumes.size == 1)
@@ -453,6 +489,7 @@ private fun BuildLocationDialog(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .then(if (idx == 0) Modifier.focusRequester(firstVolFocus) else Modifier)
                             .consoleFocusable(
                                 cornerRadius = 14.dp,
                                 scaleOnFocus = 1.02f,

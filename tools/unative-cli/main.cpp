@@ -11,7 +11,7 @@ namespace {
 
 void print_usage() {
     std::cout
-        << "U Native CLI v0.8-alpha - Wii U (.wua) Static Recompiler & Diagnostic Tool\n"
+        << "U Native CLI v0.9-alpha - Wii U (.wua) Static Recompiler & Diagnostic Tool\n"
         << "Usage:\n"
         << "  unative-cli inspect <game.wua>                 Inspect .wua metadata, RPX imports & PPC coverage\n"
         << "  unative-cli audit   <game.wua>                 Print full unknown (op,xo) & missing Cafe OS imports\n"
@@ -145,7 +145,10 @@ int main(int argc, char** argv) {
     if (cmd == "run" || cmd == "trace") {
         uint64_t max_steps = 1'000'000;
         if (argc >= 4) max_steps = std::stoull(argv[3]);
-        if (cmd == "trace") session.cafe_os_mut().set_trace_hle(true);
+        if (cmd == "trace") {
+            session.cafe_os_mut().set_trace_hle(true);
+            session.gx2_mut().set_trace_draws(true);
+        }
         unative::VulkanConfig vk_cfg{};
         session.attach_graphics(nullptr, vk_cfg);
         auto run_res = session.run(max_steps);
@@ -160,7 +163,18 @@ int main(int argc, char** argv) {
                   << "CPU State:             " << regbuf << "\n"
                   << "HLE calls:             " << diag.total_hle_calls << "\n"
                   << "GX2 frames swapped:    " << diag.gx2_swaps << "\n"
+                  << "GX2 draws / verts:     " << session.gx2().stats().draw_calls << " / "
+                  << session.gx2().stats().vertices_submitted << "\n"
+                  << "Audio PCM frames:      " << session.audio().frames_submitted()
+                  << " (non-silent=" << session.audio().nonzero_frames() << ")\n"
                   << "FS reads from .wua:    " << diag.fs_reads << "\n";
+        if (cmd == "trace") {
+            const auto tail = session.cafe_os().recent_hle_trace();
+            std::cout << "\nLast " << tail.size() << " HLE calls:\n";
+            for (const auto& line : tail) {
+                std::cout << "  " << line << "\n";
+            }
+        }
         if (!diag.missing_imports.empty()) {
             std::cout << "Missing Cafe OS imports:\n";
             for (const auto& [sym, cnt] : diag.missing_imports) {

@@ -22,13 +22,17 @@ public:
 
     struct Region {
         uint32_t vaddr = 0;
-        std::vector<uint8_t> bytes;
+        uint8_t* ptr = nullptr;
+        size_t size = 0;
         bool writable = true;
         bool executable = false;
         std::string label;
     };
 
     GuestMemory();
+    ~GuestMemory();
+    GuestMemory(const GuestMemory&) = delete;
+    GuestMemory& operator=(const GuestMemory&) = delete;
 
     void reset();
     VoidResult map_region(uint32_t vaddr, size_t size, bool writable, bool executable, const std::string& label);

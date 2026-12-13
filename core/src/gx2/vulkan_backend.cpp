@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <unordered_map>
 #include <vector>
 
 #if defined(UNATIVE_ENABLE_VULKAN) && defined(__ANDROID__)
@@ -68,15 +69,29 @@ struct AndroidVulkanImpl {
     PFN_vkCmdBeginRenderPass cmd_begin_render_pass = nullptr;
     PFN_vkCmdEndRenderPass cmd_end_render_pass = nullptr;
     PFN_vkCmdBindPipeline cmd_bind_pipeline = nullptr;
+    PFN_vkCmdBindDescriptorSets cmd_bind_desc_sets = nullptr;
     PFN_vkCmdBindVertexBuffers cmd_bind_vertex_buffers = nullptr;
     PFN_vkCmdDraw cmd_draw = nullptr;
     PFN_vkCmdSetViewport cmd_set_viewport = nullptr;
     PFN_vkCmdSetScissor cmd_set_scissor = nullptr;
     PFN_vkCmdPipelineBarrier cmd_barrier = nullptr;
     PFN_vkCmdClearColorImage cmd_clear_color = nullptr;
+    PFN_vkCmdCopyBufferToImage cmd_copy_buf_to_img = nullptr;
     PFN_vkCreateBuffer create_buffer = nullptr;
     PFN_vkDestroyBuffer destroy_buffer = nullptr;
     PFN_vkGetBufferMemoryRequirements get_buf_mem_reqs = nullptr;
+    PFN_vkCreateImage create_image = nullptr;
+    PFN_vkDestroyImage destroy_image = nullptr;
+    PFN_vkGetImageMemoryRequirements get_img_mem_reqs = nullptr;
+    PFN_vkBindImageMemory bind_img_mem = nullptr;
+    PFN_vkCreateSampler create_sampler = nullptr;
+    PFN_vkDestroySampler destroy_sampler = nullptr;
+    PFN_vkCreateDescriptorSetLayout create_desc_layout = nullptr;
+    PFN_vkDestroyDescriptorSetLayout destroy_desc_layout = nullptr;
+    PFN_vkCreateDescriptorPool create_desc_pool = nullptr;
+    PFN_vkDestroyDescriptorPool destroy_desc_pool = nullptr;
+    PFN_vkAllocateDescriptorSets alloc_desc_sets = nullptr;
+    PFN_vkUpdateDescriptorSets update_desc_sets = nullptr;
     PFN_vkAllocateMemory alloc_mem = nullptr;
     PFN_vkFreeMemory free_mem = nullptr;
     PFN_vkBindBufferMemory bind_buf_mem = nullptr;
@@ -89,6 +104,16 @@ struct AndroidVulkanImpl {
     PFN_vkWaitForFences wait_fences = nullptr;
     PFN_vkResetFences reset_fences = nullptr;
     PFN_vkQueueSubmit queue_submit = nullptr;
+
+    struct GpuTexture {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkDescriptorSet desc = VK_NULL_HANDLE;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint64_t hash = 0;
+    };
 
     VkInstance instance = VK_NULL_HANDLE;
     VkSurfaceKHR surface = VK_NULL_HANDLE;
@@ -103,12 +128,22 @@ struct AndroidVulkanImpl {
     std::vector<VkImageView> image_views;
     std::vector<VkFramebuffer> framebuffers;
     VkRenderPass render_pass = VK_NULL_HANDLE;
+    VkDescriptorSetLayout desc_layout = VK_NULL_HANDLE;
+    VkDescriptorPool desc_pool = VK_NULL_HANDLE;
+    VkSampler linear_sampler = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
     VkPipeline graphics_pipeline = VK_NULL_HANDLE;
     VkBuffer vertex_buffer = VK_NULL_HANDLE;
     VkDeviceMemory vertex_memory = VK_NULL_HANDLE;
     void* vertex_mapped = nullptr;
     static constexpr size_t MAX_VB_VERTS = 65536;
+    VkBuffer staging_buffer = VK_NULL_HANDLE;
+    VkDeviceMemory staging_memory = VK_NULL_HANDLE;
+    void* staging_mapped = nullptr;
+    static constexpr size_t STAGING_SIZE = 32u * 1024u * 1024u;
+    GpuTexture white_tex{};
+    bool white_uploaded = false;
+    std::unordered_map<uint32_t, GpuTexture> gpu_textures;
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd_buf = VK_NULL_HANDLE;
     VkSemaphore img_avail = VK_NULL_HANDLE;
@@ -167,15 +202,29 @@ static bool load_device_dispatch(AndroidVulkanImpl* vk) {
     vk->cmd_begin_render_pass     = reinterpret_cast<PFN_vkCmdBeginRenderPass>(load_dev("vkCmdBeginRenderPass"));
     vk->cmd_end_render_pass       = reinterpret_cast<PFN_vkCmdEndRenderPass>(load_dev("vkCmdEndRenderPass"));
     vk->cmd_bind_pipeline         = reinterpret_cast<PFN_vkCmdBindPipeline>(load_dev("vkCmdBindPipeline"));
+    vk->cmd_bind_desc_sets        = reinterpret_cast<PFN_vkCmdBindDescriptorSets>(load_dev("vkCmdBindDescriptorSets"));
     vk->cmd_bind_vertex_buffers   = reinterpret_cast<PFN_vkCmdBindVertexBuffers>(load_dev("vkCmdBindVertexBuffers"));
     vk->cmd_draw                  = reinterpret_cast<PFN_vkCmdDraw>(load_dev("vkCmdDraw"));
     vk->cmd_set_viewport          = reinterpret_cast<PFN_vkCmdSetViewport>(load_dev("vkCmdSetViewport"));
     vk->cmd_set_scissor           = reinterpret_cast<PFN_vkCmdSetScissor>(load_dev("vkCmdSetScissor"));
     vk->cmd_barrier               = reinterpret_cast<PFN_vkCmdPipelineBarrier>(load_dev("vkCmdPipelineBarrier"));
     vk->cmd_clear_color           = reinterpret_cast<PFN_vkCmdClearColorImage>(load_dev("vkCmdClearColorImage"));
+    vk->cmd_copy_buf_to_img       = reinterpret_cast<PFN_vkCmdCopyBufferToImage>(load_dev("vkCmdCopyBufferToImage"));
     vk->create_buffer             = reinterpret_cast<PFN_vkCreateBuffer>(load_dev("vkCreateBuffer"));
     vk->destroy_buffer            = reinterpret_cast<PFN_vkDestroyBuffer>(load_dev("vkDestroyBuffer"));
     vk->get_buf_mem_reqs          = reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(load_dev("vkGetBufferMemoryRequirements"));
+    vk->create_image              = reinterpret_cast<PFN_vkCreateImage>(load_dev("vkCreateImage"));
+    vk->destroy_image             = reinterpret_cast<PFN_vkDestroyImage>(load_dev("vkDestroyImage"));
+    vk->get_img_mem_reqs          = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(load_dev("vkGetImageMemoryRequirements"));
+    vk->bind_img_mem              = reinterpret_cast<PFN_vkBindImageMemory>(load_dev("vkBindImageMemory"));
+    vk->create_sampler            = reinterpret_cast<PFN_vkCreateSampler>(load_dev("vkCreateSampler"));
+    vk->destroy_sampler           = reinterpret_cast<PFN_vkDestroySampler>(load_dev("vkDestroySampler"));
+    vk->create_desc_layout        = reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(load_dev("vkCreateDescriptorSetLayout"));
+    vk->destroy_desc_layout       = reinterpret_cast<PFN_vkDestroyDescriptorSetLayout>(load_dev("vkDestroyDescriptorSetLayout"));
+    vk->create_desc_pool          = reinterpret_cast<PFN_vkCreateDescriptorPool>(load_dev("vkCreateDescriptorPool"));
+    vk->destroy_desc_pool         = reinterpret_cast<PFN_vkDestroyDescriptorPool>(load_dev("vkDestroyDescriptorPool"));
+    vk->alloc_desc_sets           = reinterpret_cast<PFN_vkAllocateDescriptorSets>(load_dev("vkAllocateDescriptorSets"));
+    vk->update_desc_sets          = reinterpret_cast<PFN_vkUpdateDescriptorSets>(load_dev("vkUpdateDescriptorSets"));
     vk->alloc_mem                 = reinterpret_cast<PFN_vkAllocateMemory>(load_dev("vkAllocateMemory"));
     vk->free_mem                  = reinterpret_cast<PFN_vkFreeMemory>(load_dev("vkFreeMemory"));
     vk->bind_buf_mem              = reinterpret_cast<PFN_vkBindBufferMemory>(load_dev("vkBindBufferMemory"));
@@ -189,6 +238,140 @@ static bool load_device_dispatch(AndroidVulkanImpl* vk) {
     vk->reset_fences              = reinterpret_cast<PFN_vkResetFences>(load_dev("vkResetFences"));
     vk->queue_submit              = reinterpret_cast<PFN_vkQueueSubmit>(load_dev("vkQueueSubmit"));
     return vk->create_swapchain && vk->get_queue && vk->queue_submit && vk->queue_present;
+}
+
+static uint32_t find_mem_type(AndroidVulkanImpl* vk, uint32_t type_bits, VkMemoryPropertyFlags want) {
+    VkPhysicalDeviceMemoryProperties mp{};
+    vk->get_mem_props(vk->physical_device, &mp);
+    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+        if ((type_bits & (1u << i)) && ((mp.memoryTypes[i].propertyFlags & want) == want)) {
+            return i;
+        }
+    }
+    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+        if (type_bits & (1u << i)) return i;
+    }
+    return UINT32_MAX;
+}
+
+static void destroy_gpu_texture(AndroidVulkanImpl* vk, AndroidVulkanImpl::GpuTexture& gt) {
+    if (gt.view && vk->destroy_image_view) vk->destroy_image_view(vk->device, gt.view, nullptr);
+    if (gt.image && vk->destroy_image) vk->destroy_image(vk->device, gt.image, nullptr);
+    if (gt.memory && vk->free_mem) vk->free_mem(vk->device, gt.memory, nullptr);
+    gt = {};
+}
+
+static bool create_gpu_texture(AndroidVulkanImpl* vk, uint32_t w, uint32_t h, uint64_t hash,
+                               AndroidVulkanImpl::GpuTexture& out) {
+    if (!vk->create_image || !vk->get_img_mem_reqs || !vk->alloc_mem || !vk->bind_img_mem ||
+        !vk->create_image_view || !vk->alloc_desc_sets || !vk->update_desc_sets ||
+        !vk->desc_pool || !vk->desc_layout || !vk->linear_sampler) {
+        return false;
+    }
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.extent = {w, h, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vk->create_image(vk->device, &ici, nullptr, &out.image) != VK_SUCCESS) return false;
+
+    VkMemoryRequirements req{};
+    vk->get_img_mem_reqs(vk->device, out.image, &req);
+    uint32_t mem_idx = find_mem_type(vk, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mem_idx == UINT32_MAX) { destroy_gpu_texture(vk, out); return false; }
+
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = mem_idx;
+    if (vk->alloc_mem(vk->device, &mai, nullptr, &out.memory) != VK_SUCCESS) {
+        destroy_gpu_texture(vk, out);
+        return false;
+    }
+    vk->bind_img_mem(vk->device, out.image, out.memory, 0);
+
+    VkImageViewCreateInfo ivci{};
+    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    ivci.image = out.image;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vk->create_image_view(vk->device, &ivci, nullptr, &out.view) != VK_SUCCESS) {
+        destroy_gpu_texture(vk, out);
+        return false;
+    }
+
+    VkDescriptorSetAllocateInfo dsai{};
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = vk->desc_pool;
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &vk->desc_layout;
+    if (vk->alloc_desc_sets(vk->device, &dsai, &out.desc) != VK_SUCCESS) {
+        destroy_gpu_texture(vk, out);
+        return false;
+    }
+
+    VkDescriptorImageInfo dii{};
+    dii.sampler = vk->linear_sampler;
+    dii.imageView = out.view;
+    dii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    VkWriteDescriptorSet wds{};
+    wds.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    wds.dstSet = out.desc;
+    wds.dstBinding = 0;
+    wds.descriptorCount = 1;
+    wds.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    wds.pImageInfo = &dii;
+    vk->update_desc_sets(vk->device, 1, &wds, 0, nullptr);
+
+    out.width = w;
+    out.height = h;
+    out.hash = hash;
+    return true;
+}
+
+static void record_upload_texture(AndroidVulkanImpl* vk, VkImage dst_img, uint32_t w, uint32_t h,
+                                  VkDeviceSize staging_offset) {
+    VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageMemoryBarrier to_dst{};
+    to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_dst.image = dst_img;
+    to_dst.subresourceRange = range;
+    to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vk->cmd_barrier(vk->cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0, 0, nullptr, 0, nullptr, 1, &to_dst);
+
+    VkBufferImageCopy region{};
+    region.bufferOffset = staging_offset;
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {w, h, 1};
+    vk->cmd_copy_buf_to_img(vk->cmd_buf, vk->staging_buffer, dst_img,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+    VkImageMemoryBarrier to_sample{};
+    to_sample.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    to_sample.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    to_sample.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    to_sample.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_sample.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_sample.image = dst_img;
+    to_sample.subresourceRange = range;
+    to_sample.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_sample.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vk->cmd_barrier(vk->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                    0, 0, nullptr, 0, nullptr, 1, &to_sample);
 }
 
 static void build_render_pass_and_pipeline(AndroidVulkanImpl* vk) {
@@ -259,6 +442,41 @@ static void build_render_pass_and_pipeline(AndroidVulkanImpl* vk) {
         }
     }
 
+    // Create Sampler + DescriptorSetLayout + DescriptorPool for GX2 2D textures
+    if (vk->create_sampler && vk->create_desc_layout && vk->create_desc_pool) {
+        VkSamplerCreateInfo sci{};
+        sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        sci.magFilter = VK_FILTER_LINEAR;
+        sci.minFilter = VK_FILTER_LINEAR;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.maxAnisotropy = 1.0f;
+        vk->create_sampler(vk->device, &sci, nullptr, &vk->linear_sampler);
+
+        VkDescriptorSetLayoutBinding dslb{};
+        dslb.binding = 0;
+        dslb.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        dslb.descriptorCount = 1;
+        dslb.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        VkDescriptorSetLayoutCreateInfo dsl_ci{};
+        dsl_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dsl_ci.bindingCount = 1;
+        dsl_ci.pBindings = &dslb;
+        vk->create_desc_layout(vk->device, &dsl_ci, nullptr, &vk->desc_layout);
+
+        VkDescriptorPoolSize dps{};
+        dps.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        dps.descriptorCount = 128;
+        VkDescriptorPoolCreateInfo dp_ci{};
+        dp_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dp_ci.maxSets = 128;
+        dp_ci.poolSizeCount = 1;
+        dp_ci.pPoolSizes = &dps;
+        vk->create_desc_pool(vk->device, &dp_ci, nullptr, &vk->desc_pool);
+    }
+
     // Build default SPIR-V graphics pipeline from LatteToSpirvCompiler
     if (!vk->create_shader_module || !vk->create_pipeline_layout || !vk->create_graphics_pipelines) {
         return;
@@ -281,6 +499,10 @@ static void build_render_pass_and_pipeline(AndroidVulkanImpl* vk) {
         vk->create_shader_module(vk->device, &fs_ci, nullptr, &fs_mod) == VK_SUCCESS) {
         VkPipelineLayoutCreateInfo pl_ci{};
         pl_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        if (vk->desc_layout != VK_NULL_HANDLE) {
+            pl_ci.setLayoutCount = 1;
+            pl_ci.pSetLayouts = &vk->desc_layout;
+        }
         if (vk->create_pipeline_layout(vk->device, &pl_ci, nullptr, &vk->pipeline_layout) == VK_SUCCESS) {
             VkPipelineShaderStageCreateInfo stages[2]{};
             stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -294,18 +516,19 @@ static void build_render_pass_and_pipeline(AndroidVulkanImpl* vk) {
 
             VkVertexInputBindingDescription bind_desc{};
             bind_desc.binding = 0;
-            bind_desc.stride = 32; // vec4 pos + vec4 color
+            bind_desc.stride = sizeof(Gx2RenderVertex); // 40 bytes: vec4 pos + vec4 color + vec2 uv
             bind_desc.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
 
-            VkVertexInputAttributeDescription attr_desc[2]{};
+            VkVertexInputAttributeDescription attr_desc[3]{};
             attr_desc[0] = {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
             attr_desc[1] = {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16};
+            attr_desc[2] = {2, 0, VK_FORMAT_R32G32_SFLOAT, 32};
 
             VkPipelineVertexInputStateCreateInfo vi_ci{};
             vi_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
             vi_ci.vertexBindingDescriptionCount = 1;
             vi_ci.pVertexBindingDescriptions = &bind_desc;
-            vi_ci.vertexAttributeDescriptionCount = 2;
+            vi_ci.vertexAttributeDescriptionCount = 3;
             vi_ci.pVertexAttributeDescriptions = attr_desc;
 
             VkPipelineInputAssemblyStateCreateInfo ia_ci{};
@@ -404,10 +627,36 @@ static void build_render_pass_and_pipeline(AndroidVulkanImpl* vk) {
                 if (vk->alloc_mem(vk->device, &mai, nullptr, &vk->vertex_memory) == VK_SUCCESS) {
                     vk->bind_buf_mem(vk->device, vk->vertex_buffer, vk->vertex_memory, 0);
                     vk->map_mem(vk->device, vk->vertex_memory, 0, vb_size, 0, &vk->vertex_mapped);
-                    Logger::info("Vulkan", "Allocated 2 MiB dynamic GX2 vertex buffer");
+                    Logger::info("Vulkan", "Allocated dynamic GX2 vertex buffer");
                 }
             }
         }
+
+        // Allocate 32 MiB host-visible staging buffer for streaming GX2 2D textures into VRAM
+        VkBufferCreateInfo sbci{};
+        sbci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        sbci.size = AndroidVulkanImpl::STAGING_SIZE;
+        sbci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        sbci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vk->create_buffer(vk->device, &sbci, nullptr, &vk->staging_buffer) == VK_SUCCESS) {
+            VkMemoryRequirements sreq{};
+            vk->get_buf_mem_reqs(vk->device, vk->staging_buffer, &sreq);
+            const uint32_t smem_idx = find_mem_type(
+                vk, sreq.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            if (smem_idx != UINT32_MAX) {
+                VkMemoryAllocateInfo smai{};
+                smai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                smai.allocationSize = sreq.size;
+                smai.memoryTypeIndex = smem_idx;
+                if (vk->alloc_mem(vk->device, &smai, nullptr, &vk->staging_memory) == VK_SUCCESS) {
+                    vk->bind_buf_mem(vk->device, vk->staging_buffer, vk->staging_memory, 0);
+                    vk->map_mem(vk->device, vk->staging_memory, 0, AndroidVulkanImpl::STAGING_SIZE, 0,
+                                &vk->staging_mapped);
+                }
+            }
+        }
+        create_gpu_texture(vk, 1, 1, 1, vk->white_tex);
     }
 }
 #endif
@@ -485,9 +734,9 @@ VoidResult VulkanBackend::initialize(void* native_window, const VulkanConfig& co
     VkApplicationInfo app_info{};
     app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app_info.pApplicationName = "U Native";
-    app_info.applicationVersion = VK_MAKE_VERSION(0, 8, 0);
+    app_info.applicationVersion = VK_MAKE_VERSION(0, 9, 0);
     app_info.pEngineName = "U Native GX2-Vulkan";
-    app_info.engineVersion = VK_MAKE_VERSION(0, 8, 0);
+    app_info.engineVersion = VK_MAKE_VERSION(0, 9, 0);
     app_info.apiVersion = VK_API_VERSION_1_1;
 
     const char* extensions[] = {
@@ -623,10 +872,19 @@ VoidResult VulkanBackend::initialize(void* native_window, const VulkanConfig& co
                      ? caps.currentExtent
                      : VkExtent2D{config.width, config.height};
 
+    uint32_t desired_imgs = std::max(2u, caps.minImageCount);
+    if (caps.maxImageCount > 0 && desired_imgs > caps.maxImageCount) {
+        desired_imgs = caps.maxImageCount;
+    }
+    VkCompositeAlphaFlagBitsKHR comp_alpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+    if (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) {
+        comp_alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    }
+
     VkSwapchainCreateInfoKHR sc_ci{};
     sc_ci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
     sc_ci.surface = vk->surface;
-    sc_ci.minImageCount = std::max(2u, caps.minImageCount);
+    sc_ci.minImageCount = desired_imgs;
     sc_ci.imageFormat = vk->swapchain_format;
     sc_ci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     sc_ci.imageExtent = vk->extent;
@@ -634,7 +892,7 @@ VoidResult VulkanBackend::initialize(void* native_window, const VulkanConfig& co
     sc_ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     sc_ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     sc_ci.preTransform = caps.currentTransform;
-    sc_ci.compositeAlpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+    sc_ci.compositeAlpha = comp_alpha;
     sc_ci.presentMode = config.vsync ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
     sc_ci.clipped = VK_TRUE;
 
@@ -691,13 +949,20 @@ void VulkanBackend::present_frame(const Gx2State& gx2) {
     auto* vk = static_cast<AndroidVulkanImpl*>(impl_);
     if (!vk || vk->swapchain == VK_NULL_HANDLE) return;
 
-    vk->wait_fences(vk->device, 1, &vk->in_flight, VK_TRUE, UINT64_MAX);
-    vk->reset_fences(vk->device, 1, &vk->in_flight);
-
-    uint32_t img_idx = 0;
-    if (vk->acquire_next_image(vk->device, vk->swapchain, UINT64_MAX, vk->img_avail, VK_NULL_HANDLE, &img_idx) != VK_SUCCESS) {
+    // Use finite timeouts (500ms) and NEVER reset the fence before acquire_next_image succeeds,
+    // otherwise VK_SUBOPTIMAL_KHR / VK_ERROR_OUT_OF_DATE_KHR leaves in_flight unsignaled forever!
+    constexpr uint64_t WAIT_TIMEOUT_NS = 500'000'000ull;
+    if (vk->wait_fences(vk->device, 1, &vk->in_flight, VK_TRUE, WAIT_TIMEOUT_NS) != VK_SUCCESS) {
         return;
     }
+
+    uint32_t img_idx = 0;
+    const VkResult acq_res = vk->acquire_next_image(
+        vk->device, vk->swapchain, WAIT_TIMEOUT_NS, vk->img_avail, VK_NULL_HANDLE, &img_idx);
+    if (acq_res != VK_SUCCESS && acq_res != VK_SUBOPTIMAL_KHR) {
+        return;
+    }
+    vk->reset_fences(vk->device, 1, &vk->in_flight);
 
     vk->reset_cmd_buf(vk->cmd_buf, 0);
     VkCommandBufferBeginInfo bi{};
@@ -707,6 +972,47 @@ void VulkanBackend::present_frame(const Gx2State& gx2) {
     const auto& cc = gx2.clear_color();
     VkClearValue clear_val{};
     clear_val.color = {{cc.r, cc.g, cc.b, cc.a}};
+
+    // Stage and upload 1x1 white fallback + any new/updated GX2 2D textures BEFORE beginning the RenderPass
+    if (vk->staging_buffer != VK_NULL_HANDLE && vk->staging_mapped != nullptr &&
+        vk->cmd_copy_buf_to_img && vk->cmd_barrier) {
+        size_t stage_off = 0;
+        if (!vk->white_uploaded && vk->white_tex.image != VK_NULL_HANDLE) {
+            const uint8_t white_px[4] = {255, 255, 255, 255};
+            std::memcpy(static_cast<uint8_t*>(vk->staging_mapped) + stage_off, white_px, 4);
+            record_upload_texture(vk, vk->white_tex.image, 1, 1, stage_off);
+            stage_off += 16;
+            vk->white_uploaded = true;
+        }
+        for (const auto& batch : gx2.frame_batches()) {
+            if (batch.tex_image_va == 0) continue;
+            auto it = vk->gpu_textures.find(batch.tex_image_va);
+            if (it != vk->gpu_textures.end() && it->second.hash == batch.tex_hash) continue;
+            const auto* cpu_tex = gx2.find_decoded_texture(batch.tex_image_va);
+            if (!cpu_tex || cpu_tex->rgba.empty()) continue;
+            const size_t bytes = cpu_tex->rgba.size();
+            if (stage_off + bytes > AndroidVulkanImpl::STAGING_SIZE) continue;
+
+            if (it != vk->gpu_textures.end()) {
+                if (it->second.width == cpu_tex->width && it->second.height == cpu_tex->height) {
+                    std::memcpy(static_cast<uint8_t*>(vk->staging_mapped) + stage_off, cpu_tex->rgba.data(), bytes);
+                    record_upload_texture(vk, it->second.image, cpu_tex->width, cpu_tex->height, stage_off);
+                    it->second.hash = cpu_tex->hash;
+                    stage_off = (stage_off + bytes + 15u) & ~size_t(15);
+                    continue;
+                }
+            }
+            if (vk->gpu_textures.size() >= 110) continue; // Keep within DescriptorPool maxSets (128)
+            AndroidVulkanImpl::GpuTexture gt{};
+            if (create_gpu_texture(vk, cpu_tex->width, cpu_tex->height, cpu_tex->hash, gt)) {
+                std::memcpy(static_cast<uint8_t*>(vk->staging_mapped) + stage_off, cpu_tex->rgba.data(), bytes);
+                record_upload_texture(vk, gt.image, gt.width, gt.height, stage_off);
+                stage_off = (stage_off + bytes + 15u) & ~size_t(15);
+                if (it != vk->gpu_textures.end()) destroy_gpu_texture(vk, it->second);
+                vk->gpu_textures[batch.tex_image_va] = gt;
+            }
+        }
+    }
 
     if (vk->render_pass != VK_NULL_HANDLE && img_idx < vk->framebuffers.size() &&
         vk->framebuffers[img_idx] != VK_NULL_HANDLE && vk->cmd_begin_render_pass && vk->cmd_end_render_pass) {
@@ -740,7 +1046,35 @@ void VulkanBackend::present_frame(const Gx2State& gx2) {
                 std::memcpy(vk->vertex_mapped, verts.data(), draw_verts * sizeof(Gx2RenderVertex));
                 VkDeviceSize zero_off = 0;
                 vk->cmd_bind_vertex_buffers(vk->cmd_buf, 0, 1, &vk->vertex_buffer, &zero_off);
-                vk->cmd_draw(vk->cmd_buf, static_cast<uint32_t>(draw_verts), 1, 0, 0);
+
+                VkDescriptorSet bound_ds = VK_NULL_HANDLE;
+                const auto& batches = gx2.frame_batches();
+                if (!batches.empty() && vk->cmd_bind_desc_sets && vk->white_tex.desc != VK_NULL_HANDLE) {
+                    for (const auto& b : batches) {
+                        if (b.first_vertex >= draw_verts || b.vertex_count == 0) continue;
+                        const uint32_t cnt = static_cast<uint32_t>(
+                            std::min<size_t>(b.vertex_count, draw_verts - b.first_vertex));
+                        VkDescriptorSet ds = vk->white_tex.desc;
+                        if (b.tex_image_va != 0) {
+                            if (auto it = vk->gpu_textures.find(b.tex_image_va);
+                                it != vk->gpu_textures.end() && it->second.desc != VK_NULL_HANDLE) {
+                                ds = it->second.desc;
+                            }
+                        }
+                        if (ds != bound_ds) {
+                            vk->cmd_bind_desc_sets(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                   vk->pipeline_layout, 0, 1, &ds, 0, nullptr);
+                            bound_ds = ds;
+                        }
+                        vk->cmd_draw(vk->cmd_buf, cnt, 1, b.first_vertex, 0);
+                    }
+                } else {
+                    if (vk->cmd_bind_desc_sets && vk->white_tex.desc != VK_NULL_HANDLE) {
+                        vk->cmd_bind_desc_sets(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                               vk->pipeline_layout, 0, 1, &vk->white_tex.desc, 0, nullptr);
+                    }
+                    vk->cmd_draw(vk->cmd_buf, static_cast<uint32_t>(draw_verts), 1, 0, 0);
+                }
             }
         }
         vk->cmd_end_render_pass(vk->cmd_buf);
@@ -807,6 +1141,19 @@ void VulkanBackend::shutdown() {
     if (auto* vk = static_cast<AndroidVulkanImpl*>(impl_)) {
         if (vk->device != VK_NULL_HANDLE) {
             if (vk->device_wait_idle) vk->device_wait_idle(vk->device);
+            for (auto& [_, gt] : vk->gpu_textures) destroy_gpu_texture(vk, gt);
+            vk->gpu_textures.clear();
+            destroy_gpu_texture(vk, vk->white_tex);
+            vk->white_uploaded = false;
+            if (vk->staging_mapped && vk->staging_memory && vk->unmap_mem) {
+                vk->unmap_mem(vk->device, vk->staging_memory);
+                vk->staging_mapped = nullptr;
+            }
+            if (vk->staging_buffer && vk->destroy_buffer) vk->destroy_buffer(vk->device, vk->staging_buffer, nullptr);
+            if (vk->staging_memory && vk->free_mem) vk->free_mem(vk->device, vk->staging_memory, nullptr);
+            if (vk->desc_pool && vk->destroy_desc_pool) vk->destroy_desc_pool(vk->device, vk->desc_pool, nullptr);
+            if (vk->desc_layout && vk->destroy_desc_layout) vk->destroy_desc_layout(vk->device, vk->desc_layout, nullptr);
+            if (vk->linear_sampler && vk->destroy_sampler) vk->destroy_sampler(vk->device, vk->linear_sampler, nullptr);
             if (vk->vertex_mapped && vk->vertex_memory && vk->unmap_mem) {
                 vk->unmap_mem(vk->device, vk->vertex_memory);
                 vk->vertex_mapped = nullptr;

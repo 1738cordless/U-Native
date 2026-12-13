@@ -29,9 +29,8 @@ import org.unative.app.model.VpadButtons
 import org.unative.app.ui.theme.UNativeCyanGlow
 import kotlin.math.hypot
 
-// Peanuts Native / Eden-inspired clean floating Wii U GamePad touch overlay.
-// Features real draggable dual analog thumbsticks, D-Pad, ABXY, L/R/ZL/ZR, -/HOME/+,
-// customizable opacity & scale, and optional haptic feedback.
+// Clean floating virtual GamePad touch overlay with dual analog thumbsticks,
+// D-Pad, ABXY, L/R/ZL/ZR, -/HOME/+, customizable opacity & scale, and haptic feedback.
 @Composable
 fun GamePadOverlay(
     opacity: Float,

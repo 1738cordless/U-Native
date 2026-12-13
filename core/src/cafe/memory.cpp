@@ -2,21 +2,62 @@
 
 #include <cstdio>
 #include <cstring>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 namespace unative {
+
+namespace {
+uint8_t* alloc_virtual_zeroed(size_t size) {
+    if (size == 0) return nullptr;
+#if defined(_WIN32)
+    return static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+    void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return (p == MAP_FAILED) ? nullptr : static_cast<uint8_t*>(p);
+#endif
+}
+
+void free_virtual(uint8_t* ptr, size_t size) {
+    if (!ptr || size == 0) return;
+#if defined(_WIN32)
+    VirtualFree(ptr, 0, MEM_RELEASE);
+#else
+    munmap(ptr, size);
+#endif
+}
+} // namespace
 
 GuestMemory::GuestMemory() {
     reset();
 }
 
-void GuestMemory::reset() {
+GuestMemory::~GuestMemory() {
+    for (auto& r : regions_) {
+        free_virtual(r.ptr, r.size);
+        r.ptr = nullptr;
+        r.size = 0;
+    }
     regions_.clear();
-    // Map 256 MiB MEM2 heap + 4 MiB main thread stack + 32 MiB MEM1 (0xF4000000) + 1 MiB OS/TLS structs (0xE0000000)
-    constexpr uint32_t DEFAULT_HEAP_SIZE = 256u * 1024u * 1024u;
+}
+
+void GuestMemory::reset() {
+    for (auto& r : regions_) {
+        free_virtual(r.ptr, r.size);
+    }
+    regions_.clear();
+    // Demand-paged virtual regions (0 physical RAM used until touched by game!):
+    //   768 MiB MEM2 (0x18000000..0x48000000), 4 MiB Main Stack (0x4FC00000..0x50000000),
+    //   32 MiB MEM1 (0xF4000000..0xF6000000), 64 MiB OS/FG Bucket (0xE0000000..0xE4000000).
+    constexpr uint32_t DEFAULT_HEAP_SIZE = 768u * 1024u * 1024u;
     map_region(HEAP_BASE, DEFAULT_HEAP_SIZE, true, false, "MEM2_HEAP");
     map_region(STACK_TOP - STACK_SIZE, STACK_SIZE, true, false, "MAIN_STACK");
     map_region(0xF4000000u, 32u * 1024u * 1024u, true, false, "MEM1_MEM");
-    map_region(0xE0000000u, 1024u * 1024u, true, false, "CAFE_OS_STRUCTS");
+    map_region(0xE0000000u, 64u * 1024u * 1024u, true, false, "CAFE_OS_FG_BUCKET");
     heap_cursor_ = HEAP_BASE;
     heap_end_ = HEAP_BASE + DEFAULT_HEAP_SIZE;
 }
@@ -24,9 +65,14 @@ void GuestMemory::reset() {
 VoidResult GuestMemory::map_region(uint32_t vaddr, size_t size, bool writable, bool executable,
                                    const std::string& label) {
     if (size == 0) return VoidResult::ok();
+    uint8_t* ptr = alloc_virtual_zeroed(size);
+    if (!ptr) {
+        return VoidResult::err("Virtual allocation failed for region " + label);
+    }
     Region reg;
     reg.vaddr = vaddr;
-    reg.bytes.resize(size, 0);
+    reg.ptr = ptr;
+    reg.size = size;
     reg.writable = writable;
     reg.executable = executable;
     reg.label = label;
@@ -37,8 +83,8 @@ VoidResult GuestMemory::map_region(uint32_t vaddr, size_t size, bool writable, b
 uint8_t* GuestMemory::translate(uint32_t vaddr, size_t len) noexcept {
     for (auto& r : regions_) {
         if (vaddr >= r.vaddr &&
-            static_cast<uint64_t>(vaddr - r.vaddr) + len <= r.bytes.size()) {
-            return &r.bytes[vaddr - r.vaddr];
+            static_cast<uint64_t>(vaddr - r.vaddr) + len <= r.size) {
+            return r.ptr + (vaddr - r.vaddr);
         }
     }
     return nullptr;
@@ -47,8 +93,8 @@ uint8_t* GuestMemory::translate(uint32_t vaddr, size_t len) noexcept {
 const uint8_t* GuestMemory::translate(uint32_t vaddr, size_t len) const noexcept {
     for (const auto& r : regions_) {
         if (vaddr >= r.vaddr &&
-            static_cast<uint64_t>(vaddr - r.vaddr) + len <= r.bytes.size()) {
-            return &r.bytes[vaddr - r.vaddr];
+            static_cast<uint64_t>(vaddr - r.vaddr) + len <= r.size) {
+            return r.ptr + (vaddr - r.vaddr);
         }
     }
     return nullptr;

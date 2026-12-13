@@ -86,10 +86,26 @@ struct Gx2AttribStreamInfo {
     uint32_t endian_swap = 0;
 };
 
-// Matches VulkanBackend's 32-byte vertex input layout (loc 0 = vec4 pos, loc 1 = vec4 color)
+// Matches VulkanBackend's 40-byte vertex input layout (loc 0 = vec4 pos, loc 1 = vec4 color, loc 2 = vec2 uv)
 struct Gx2RenderVertex {
     float pos[4]   = {0.0f, 0.0f, 0.0f, 1.0f};
     float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float uv[2]    = {0.0f, 0.0f};
+};
+
+struct Gx2DecodedTexture {
+    uint32_t image_va = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint64_t hash = 0;
+    std::vector<uint8_t> rgba; // Linear RGBA8 (width * height * 4)
+};
+
+struct Gx2FrameDrawBatch {
+    uint32_t first_vertex = 0;
+    uint32_t vertex_count = 0;
+    uint32_t tex_image_va = 0; // 0 = untextured (use 1x1 white fallback)
+    uint64_t tex_hash = 0;
 };
 
 struct Gx2DrawCommand {
@@ -129,6 +145,7 @@ public:
     void set_fetch_shader(uint32_t fetch_va);
     void set_vertex_uniform_reg(uint32_t offset, std::span<const float> values);
     void set_pixel_uniform_reg(uint32_t offset, std::span<const float> values);
+    void set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t tex_va);
     void bind_vertex_shader(std::span<const uint8_t> latte_bytecode);
     void bind_pixel_shader(std::span<const uint8_t> latte_bytecode);
     void draw_ex(Gx2PrimitiveMode mode, uint32_t count, uint32_t first_vertex, bool indexed = false);
@@ -136,6 +153,7 @@ public:
                      uint32_t first_vertex, bool indexed, uint32_t index_type, uint32_t indices_va);
     void swap_scan_buffers();
     void set_swap_callback(SwapCallback cb) { on_swap_ = std::move(cb); }
+    void set_trace_draws(bool enable) { trace_draws_ = enable; }
 
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
     [[nodiscard]] const Gx2ClearColor& clear_color() const noexcept { return clear_color_; }
@@ -144,6 +162,8 @@ public:
     [[nodiscard]] const Gx2RenderTargetInfo& color_buffer() const noexcept { return color_buffer_; }
     [[nodiscard]] const std::vector<Gx2DrawCommand>& pending_draws() const noexcept { return pending_draws_; }
     [[nodiscard]] const std::vector<Gx2RenderVertex>& frame_vertices() const noexcept { return frame_vertices_; }
+    [[nodiscard]] const std::vector<Gx2FrameDrawBatch>& frame_batches() const noexcept { return frame_batches_; }
+    [[nodiscard]] const Gx2DecodedTexture* find_decoded_texture(uint32_t image_va) const;
     [[nodiscard]] const SpirvModule* find_cached_shader(uint64_t hash) const;
     [[nodiscard]] const Gx2Stats& stats() const noexcept { return stats_; }
 
@@ -168,8 +188,14 @@ private:
     std::unordered_map<uint64_t, SpirvModule> shader_cache_;
     std::vector<Gx2DrawCommand> pending_draws_;
     std::vector<Gx2RenderVertex> frame_vertices_;
+    std::vector<Gx2FrameDrawBatch> frame_batches_;
+    uint32_t active_tex0_va_ = 0;
+    uint64_t active_tex0_hash_ = 0;
+    std::unordered_map<uint32_t, Gx2DecodedTexture> decoded_textures_;
+    size_t decoded_texture_bytes_ = 0;
     Gx2Stats stats_{};
     SwapCallback on_swap_;
+    bool trace_draws_ = false;
 };
 
 } // namespace unative

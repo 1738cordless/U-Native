@@ -11,12 +11,28 @@ namespace unative {
 UNativeSession::UNativeSession() {
     cafe_os_.attach_wua(&archive_);
     cafe_os_.attach_gx2(&gx2_);
-    cafe_os_.set_dynload_registrar([this](const std::string& mod, const std::string& sym) -> uint32_t {
-        static uint32_t next_dyn_tramp = 0x03FC0000u;
+    cafe_os_.attach_audio(&audio_);
+    cafe_os_.set_dynload_registrar([this, next_dyn_tramp = 0x03FC0000u](const std::string& mod, const std::string& sym) mutable -> uint32_t {
         const uint32_t va = next_dyn_tramp;
         next_dyn_tramp += 8;
         aot_.register_dynamic_import(va, mod, sym);
         return va;
+    });
+    cafe_os_.set_guest_call_runner([this](uint32_t fn_va, uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6) {
+        if (!fn_va) return;
+        if (!audio_cb_stack_top_) {
+            // Dedicated 64 KiB audio callback stack in reserved OS region (0xE00C0000..0xE00D0000)
+            audio_cb_stack_top_ = 0xE00CFF80u;
+        }
+        PpcCpuState sub{};
+        sub.gpr[1] = audio_cb_stack_top_;
+        sub.gpr[2] = rpx_.file_info.sda2_base;
+        sub.gpr[13] = rpx_.file_info.sda_base;
+        sub.gpr[3] = r3;
+        sub.gpr[4] = r4;
+        sub.gpr[5] = r5;
+        sub.gpr[6] = r6;
+        aot_.execute_callback(fn_va, sub, memory_, cafe_os_, 250'000, &stop_requested_);
     });
     gx2_.set_swap_callback([this](const Gx2State& state) {
         if (vulkan_.is_ready()) {
@@ -26,6 +42,7 @@ UNativeSession::UNativeSession() {
 }
 
 UNativeSession::~UNativeSession() {
+    audio_.shutdown();
     vulkan_.shutdown();
 }
 
@@ -143,7 +160,7 @@ std::string UNativeSession::generate_full_diagnostic_report() const {
 
     std::ostringstream out;
     out << "============================================================\n";
-    out << " U NATIVE DIAGNOSTIC REPORT (v0.8-alpha)\n";
+    out << " U NATIVE DIAGNOSTIC REPORT (v0.9-alpha)\n";
     out << "============================================================\n\n";
 
     out << "[1] TITLE METADATA (.wua)\n";
@@ -214,17 +231,21 @@ std::string UNativeSession::generate_full_diagnostic_report() const {
         << " | GX2 Draws: " << gx2_.stats().draw_calls
         << " | Vertices: " << gx2_.stats().vertices_submitted
         << " | Shaders Compiled: " << gx2_.stats().shader_compilations
+        << " | Audio PCM Frames: " << audio_.frames_submitted()
+        << " (active=" << audio_.nonzero_frames() << ")"
         << " | WUA FS Reads: " << diag.fs_reads << "\n";
 
-    if (!diag.missing_imports.empty()) {
+    const auto missing_snap = cafe_os_.snapshot_missing_imports();
+    if (!missing_snap.empty()) {
         out << "  Runtime Missing Imports Hit:\n";
-        for (const auto& [sym, cnt] : diag.missing_imports) {
+        for (const auto& [sym, cnt] : missing_snap) {
             out << "    - " << sym << " (" << cnt << "x)\n";
         }
     }
-    if (!diag.os_reports.empty()) {
+    const auto reports_snap = cafe_os_.snapshot_os_reports();
+    if (!reports_snap.empty()) {
         out << "  OSReport Output:\n";
-        for (const auto& line : diag.os_reports) {
+        for (const auto& line : reports_snap) {
             out << "    > " << line << "\n";
         }
     }
@@ -245,6 +266,7 @@ Result<std::string> UNativeSession::export_lifted_cpp() const {
 }
 
 VoidResult UNativeSession::attach_graphics(void* native_window, const VulkanConfig& config) {
+    audio_.initialize(48000, 2);
     return vulkan_.initialize(native_window, config);
 }
 
@@ -268,9 +290,12 @@ VoidResult UNativeSession::run(uint64_t max_steps) {
             Logger::info("Runtime", "Executing RPX __preinit_user at 0x" + [&] {
                 char b[16]; std::snprintf(b, sizeof(b), "%08X", exp.vaddr); return std::string(b);
             }());
-            auto pre_res = aot_.execute(exp.vaddr, cpu_, memory_, cafe_os_, 2'000'000);
+            auto pre_res = aot_.execute(exp.vaddr, cpu_, memory_, cafe_os_, 2'000'000, &stop_requested_);
             if (!pre_res) {
                 Logger::warn("Runtime", "__preinit_user ended with: " + pre_res.error_message);
+            }
+            if (stop_requested_.load(std::memory_order_relaxed)) {
+                return VoidResult::ok();
             }
             // Reset stack & entry args for main _start
             cpu_.gpr[1] = GuestMemory::STACK_TOP - 64;
@@ -282,7 +307,7 @@ VoidResult UNativeSession::run(uint64_t max_steps) {
         }
     }
 
-    return aot_.execute(rpx_.entry_point, cpu_, memory_, cafe_os_, max_steps);
+    return aot_.execute(rpx_.entry_point, cpu_, memory_, cafe_os_, max_steps, &stop_requested_);
 }
 
 void UNativeSession::request_stop() {

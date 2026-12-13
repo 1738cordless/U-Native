@@ -1,6 +1,7 @@
 add_library(unative_core STATIC
     src/common/logger.cpp
     src/common/tga.cpp
+    src/audio/audio_backend.cpp
     src/wua/wua_archive.cpp
     src/rpx/rpx_loader.cpp
     src/ppc/ppc_decoder.cpp
@@ -27,7 +28,7 @@ target_link_libraries(unative_core PUBLIC
 if(UNATIVE_ENABLE_VULKAN)
     target_compile_definitions(unative_core PUBLIC UNATIVE_ENABLE_VULKAN=1)
     if(ANDROID)
-        target_link_libraries(unative_core PUBLIC vulkan android log)
+        target_link_libraries(unative_core PUBLIC vulkan android log aaudio)
         if(TARGET adrenotools)
             target_link_libraries(unative_core PUBLIC adrenotools)
             target_compile_definitions(unative_core PUBLIC UNATIVE_HAS_ADRENOTOOLS=1)

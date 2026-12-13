@@ -20,4 +20,5 @@ target_link_libraries(unative_jni PRIVATE
     android
     log
     vulkan
+    aaudio
 )

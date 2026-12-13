@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include "unative/audio/audio_backend.hpp"
 #include "unative/cafe/cafe_os.hpp"
 #include "unative/cafe/memory.hpp"
 #include "unative/common/types.hpp"
@@ -48,6 +49,12 @@ public:
     // Initializes graphics (ANativeWindow* on Android, nullptr for headless test mode).
     VoidResult attach_graphics(void* native_window, const VulkanConfig& config);
 
+    // Cleanly shuts down Vulkan graphics & AAudio (must be called only after run() has stopped/joined).
+    void detach_graphics() {
+        audio_.shutdown();
+        vulkan_.shutdown();
+    }
+
     // Presents an initial clear frame immediately on startup so the swapchain is never uninitialized.
     void present_initial_frame() {
         if (vulkan_.is_ready()) vulkan_.present_frame(gx2_);
@@ -70,7 +77,9 @@ public:
     [[nodiscard]] const CafeOsRuntime& cafe_os() const noexcept { return cafe_os_; }
     [[nodiscard]] CafeOsRuntime& cafe_os_mut() noexcept { return cafe_os_; }
     [[nodiscard]] const Gx2State& gx2() const noexcept { return gx2_; }
+    [[nodiscard]] Gx2State& gx2_mut() noexcept { return gx2_; }
     [[nodiscard]] const VulkanBackend& vulkan() const noexcept { return vulkan_; }
+    [[nodiscard]] const AudioBackend& audio() const noexcept { return audio_; }
 
 private:
     WuaArchive archive_;
@@ -81,7 +90,9 @@ private:
     PpcCpuState cpu_;
     Gx2State gx2_;
     VulkanBackend vulkan_;
+    AudioBackend audio_;
     CafeOsRuntime cafe_os_;
+    uint32_t audio_cb_stack_top_ = 0;
     std::atomic<bool> stop_requested_{false};
 
     Result<BuildSummary> compile_opened_archive();

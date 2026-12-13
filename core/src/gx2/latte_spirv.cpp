@@ -92,70 +92,91 @@ SpirvModule LatteToSpirvCompiler::create_fullscreen_passthrough(LatteShaderStage
     emit_op(w, 14, {0, 1});
 
     if (stage == LatteShaderStage::Fragment) {
-        // Minimal valid Fragment Shader:
+        // Textured + Vertex-Color Fragment Shader:
+        // layout(set = 0, binding = 0) uniform sampler2D uTex;
         // layout(location = 0) in vec4 inColor;
+        // layout(location = 1) in vec2 inUV;
         // layout(location = 0) out vec4 outColor;
-        // void main() { outColor = inColor; }
-        // IDs: %1=void, %2=fn(), %4=main, %5=entry, %6=f32, %7=vec4,
-        //      %8=ptr_in_vec4, %9=inColor, %10=ptr_out_vec4, %11=outColor, %12=loaded
-        emit_op(w, 15, {4, 4, 0x6E69616Du, 0x00000000u, 9, 11}); // OpEntryPoint Fragment %4 "main" %9 %11
-        emit_op(w, 16, {4, 7});                                   // OpExecutionMode %4 OriginUpperLeft
-        emit_op(w, 71, {9, 30, 0});                               // OpDecorate %9 Location 0
-        emit_op(w, 71, {11, 30, 0});                              // OpDecorate %11 Location 0
-        emit_op(w, 19, {1});                                      // OpTypeVoid %1
-        emit_op(w, 33, {2, 1});                                   // OpTypeFunction %2 %1
-        emit_op(w, 22, {6, 32});                                  // OpTypeFloat %6 32
-        emit_op(w, 23, {7, 6, 4});                                // OpTypeVector %7 %6 4
-        emit_op(w, 32, {8, 1, 7});                                // OpTypePointer %8 Input %7
-        emit_op(w, 59, {8, 9, 1});                                // OpVariable %8 %9 Input
-        emit_op(w, 32, {10, 3, 7});                               // OpTypePointer %10 Output %7
-        emit_op(w, 59, {10, 11, 3});                              // OpVariable %10 %11 Output
-        emit_op(w, 54, {1, 4, 0, 2});                             // OpFunction %1 %4 None %2
-        emit_op(w, 248, {5});                                     // OpLabel %5
-        emit_op(w, 61, {7, 12, 9});                               // OpLoad %7 %12 %9
-        emit_op(w, 62, {11, 12});                                 // OpStore %11 %12
-        emit_op(w, 253, {});                                      // OpReturn
-        emit_op(w, 56, {});                                       // OpFunctionEnd
+        // void main() { outColor = texture(uTex, inUV) * inColor; }
+        emit_op(w, 15, {4, 4, 0x6E69616Du, 0x00000000u, 9, 11, 14}); // OpEntryPoint Fragment %4 "main" %9 %11 %14
+        emit_op(w, 16, {4, 7});                                       // OpExecutionMode %4 OriginUpperLeft
+        emit_op(w, 71, {9, 30, 0});                                   // OpDecorate %9 Location 0 (inColor)
+        emit_op(w, 71, {14, 30, 1});                                  // OpDecorate %14 Location 1 (inUV)
+        emit_op(w, 71, {11, 30, 0});                                  // OpDecorate %11 Location 0 (outColor)
+        emit_op(w, 71, {18, 34, 0});                                  // OpDecorate %18 DescriptorSet 0
+        emit_op(w, 71, {18, 33, 0});                                  // OpDecorate %18 Binding 0
+        emit_op(w, 19, {1});                                          // OpTypeVoid %1
+        emit_op(w, 33, {2, 1});                                       // OpTypeFunction %2 %1
+        emit_op(w, 22, {6, 32});                                      // OpTypeFloat %6 32
+        emit_op(w, 23, {7, 6, 4});                                    // OpTypeVector %7 %6 4 (vec4)
+        emit_op(w, 32, {8, 1, 7});                                    // OpTypePointer %8 Input %7
+        emit_op(w, 59, {8, 9, 1});                                    // OpVariable %8 %9 Input
+        emit_op(w, 32, {10, 3, 7});                                   // OpTypePointer %10 Output %7
+        emit_op(w, 59, {10, 11, 3});                                  // OpVariable %10 %11 Output
+        emit_op(w, 23, {12, 6, 2});                                   // OpTypeVector %12 %6 2 (vec2)
+        emit_op(w, 32, {13, 1, 12});                                  // OpTypePointer %13 Input %12
+        emit_op(w, 59, {13, 14, 1});                                  // OpVariable %13 %14 Input
+        emit_op(w, 25, {15, 6, 1, 0, 0, 0, 1, 0});                    // OpTypeImage %15 %6 2D 0 0 0 1 Unknown
+        emit_op(w, 27, {16, 15});                                     // OpTypeSampledImage %16 %15
+        emit_op(w, 32, {17, 0, 16});                                  // OpTypePointer %17 UniformConstant %16
+        emit_op(w, 59, {17, 18, 0});                                  // OpVariable %17 %18 UniformConstant (uTex)
+        emit_op(w, 54, {1, 4, 0, 2});                                 // OpFunction %1 %4 None %2
+        emit_op(w, 248, {5});                                         // OpLabel %5
+        emit_op(w, 61, {16, 19, 18});                                 // OpLoad %16 %19 %18 (uTex)
+        emit_op(w, 61, {12, 20, 14});                                 // OpLoad %12 %20 %14 (inUV)
+        emit_op(w, 87, {7, 21, 19, 20});                              // OpImageSampleImplicitLod %7 %21 %19 %20
+        emit_op(w, 61, {7, 22, 9});                                   // OpLoad %7 %22 %9 (inColor)
+        emit_op(w, 133, {7, 23, 21, 22});                             // OpFMul %7 %23 %21 %22
+        emit_op(w, 62, {11, 23});                                     // OpStore %11 %23
+        emit_op(w, 253, {});                                          // OpReturn
+        emit_op(w, 56, {});                                           // OpFunctionEnd
     } else {
-        // Minimal valid Vertex Shader:
+        // Textured + Vertex-Color Vertex Shader:
         // layout(location = 0) in vec4 inPos;
         // layout(location = 1) in vec4 inColor;
+        // layout(location = 2) in vec2 inUV;
         // layout(location = 0) out vec4 outColor;
+        // layout(location = 1) out vec2 outUV;
         // out gl_PerVertex { vec4 gl_Position; };
-        // void main() { gl_Position = inPos; outColor = inColor; }
-        // IDs: %1=void, %2=fn(), %4=main, %5=entry, %6=f32, %7=vec4, %8=int32, %9=const0,
-        //      %10=gl_PerVertex, %11=ptr_out_pv, %12=gl_pv_var, %13=ptr_out_vec4,
-        //      %14=ptr_in_vec4, %15=inPos, %16=inColor, %17=outColor,
-        //      %18=loadPos, %19=posPtr, %20=loadCol
-        emit_op(w, 15, {0, 4, 0x6E69616Du, 0x00000000u, 12, 15, 16, 17}); // OpEntryPoint Vertex
-        emit_op(w, 72, {10, 0, 11, 0});                           // OpMemberDecorate %10 0 BuiltIn Position
-        emit_op(w, 71, {10, 2});                                  // OpDecorate %10 Block
-        emit_op(w, 71, {15, 30, 0});                              // OpDecorate %15 Location 0
-        emit_op(w, 71, {16, 30, 1});                              // OpDecorate %16 Location 1
-        emit_op(w, 71, {17, 30, 0});                              // OpDecorate %17 Location 0
-        emit_op(w, 19, {1});                                      // OpTypeVoid %1
-        emit_op(w, 33, {2, 1});                                   // OpTypeFunction %2 %1
-        emit_op(w, 22, {6, 32});                                  // OpTypeFloat %6 32
-        emit_op(w, 23, {7, 6, 4});                                // OpTypeVector %7 %6 4
-        emit_op(w, 21, {8, 32, 1});                               // OpTypeInt %8 32 1
-        emit_op(w, 43, {8, 9, 0});                                // OpConstant %8 %9 0
-        emit_op(w, 30, {10, 7});                                  // OpTypeStruct %10 %7
-        emit_op(w, 32, {11, 3, 10});                              // OpTypePointer %11 Output %10
-        emit_op(w, 59, {11, 12, 3});                              // OpVariable %11 %12 Output
-        emit_op(w, 32, {13, 3, 7});                               // OpTypePointer %13 Output %7
-        emit_op(w, 32, {14, 1, 7});                               // OpTypePointer %14 Input %7
-        emit_op(w, 59, {14, 15, 1});                              // OpVariable %14 %15 Input (inPos)
-        emit_op(w, 59, {14, 16, 1});                              // OpVariable %14 %16 Input (inColor)
-        emit_op(w, 59, {13, 17, 3});                              // OpVariable %13 %17 Output (outColor)
-        emit_op(w, 54, {1, 4, 0, 2});                             // OpFunction %1 %4 None %2
-        emit_op(w, 248, {5});                                     // OpLabel %5
-        emit_op(w, 61, {7, 18, 15});                              // OpLoad %7 %18 %15
-        emit_op(w, 65, {13, 19, 12, 9});                          // OpAccessChain %13 %19 %12 %9
-        emit_op(w, 62, {19, 18});                                 // OpStore %19 %18
-        emit_op(w, 61, {7, 20, 16});                              // OpLoad %7 %20 %16
-        emit_op(w, 62, {17, 20});                                 // OpStore %17 %20
-        emit_op(w, 253, {});                                      // OpReturn
-        emit_op(w, 56, {});                                       // OpFunctionEnd
+        // void main() { gl_Position = inPos; outColor = inColor; outUV = inUV; }
+        emit_op(w, 15, {0, 4, 0x6E69616Du, 0x00000000u, 12, 15, 16, 17, 21, 22}); // OpEntryPoint Vertex
+        emit_op(w, 72, {10, 0, 11, 0});                               // OpMemberDecorate %10 0 BuiltIn Position
+        emit_op(w, 71, {10, 2});                                      // OpDecorate %10 Block
+        emit_op(w, 71, {15, 30, 0});                                  // OpDecorate %15 Location 0 (inPos)
+        emit_op(w, 71, {16, 30, 1});                                  // OpDecorate %16 Location 1 (inColor)
+        emit_op(w, 71, {21, 30, 2});                                  // OpDecorate %21 Location 2 (inUV)
+        emit_op(w, 71, {17, 30, 0});                                  // OpDecorate %17 Location 0 (outColor)
+        emit_op(w, 71, {22, 30, 1});                                  // OpDecorate %22 Location 1 (outUV)
+        emit_op(w, 19, {1});                                          // OpTypeVoid %1
+        emit_op(w, 33, {2, 1});                                       // OpTypeFunction %2 %1
+        emit_op(w, 22, {6, 32});                                      // OpTypeFloat %6 32
+        emit_op(w, 23, {7, 6, 4});                                    // OpTypeVector %7 %6 4
+        emit_op(w, 21, {8, 32, 1});                                   // OpTypeInt %8 32 1
+        emit_op(w, 43, {8, 9, 0});                                    // OpConstant %8 %9 0
+        emit_op(w, 30, {10, 7});                                      // OpTypeStruct %10 %7
+        emit_op(w, 32, {11, 3, 10});                                  // OpTypePointer %11 Output %10
+        emit_op(w, 59, {11, 12, 3});                                  // OpVariable %11 %12 Output
+        emit_op(w, 32, {13, 3, 7});                                   // OpTypePointer %13 Output %7
+        emit_op(w, 32, {14, 1, 7});                                   // OpTypePointer %14 Input %7
+        emit_op(w, 59, {14, 15, 1});                                  // OpVariable %14 %15 Input (inPos)
+        emit_op(w, 59, {14, 16, 1});                                  // OpVariable %14 %16 Input (inColor)
+        emit_op(w, 59, {13, 17, 3});                                  // OpVariable %13 %17 Output (outColor)
+        emit_op(w, 23, {18, 6, 2});                                   // OpTypeVector %18 %6 2 (vec2)
+        emit_op(w, 32, {19, 1, 18});                                  // OpTypePointer %19 Input %18
+        emit_op(w, 32, {20, 3, 18});                                  // OpTypePointer %20 Output %18
+        emit_op(w, 59, {19, 21, 1});                                  // OpVariable %19 %21 Input (inUV)
+        emit_op(w, 59, {20, 22, 3});                                  // OpVariable %20 %22 Output (outUV)
+        emit_op(w, 54, {1, 4, 0, 2});                                 // OpFunction %1 %4 None %2
+        emit_op(w, 248, {5});                                         // OpLabel %5
+        emit_op(w, 61, {7, 23, 15});                                  // OpLoad %7 %23 %15
+        emit_op(w, 65, {13, 24, 12, 9});                              // OpAccessChain %13 %24 %12 %9
+        emit_op(w, 62, {24, 23});                                     // OpStore %24 %23
+        emit_op(w, 61, {7, 25, 16});                                  // OpLoad %7 %25 %16
+        emit_op(w, 62, {17, 25});                                     // OpStore %17 %25
+        emit_op(w, 61, {18, 26, 21});                                 // OpLoad %18 %26 %21
+        emit_op(w, 62, {22, 26});                                     // OpStore %22 %26
+        emit_op(w, 253, {});                                          // OpReturn
+        emit_op(w, 56, {});                                           // OpFunctionEnd
     }
 
     return mod;

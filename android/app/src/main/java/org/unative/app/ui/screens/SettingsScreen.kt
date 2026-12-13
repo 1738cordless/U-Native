@@ -37,6 +37,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
@@ -66,6 +68,7 @@ import org.unative.app.ui.components.ConsoleSecondaryButton
 import org.unative.app.ui.components.ConsoleStatusPill
 import org.unative.app.ui.components.ThemePreviewCard
 import org.unative.app.ui.components.consoleFocusable
+import org.unative.app.ui.state.FrameGenMode
 import org.unative.app.ui.state.GpuDriverDownloader
 import org.unative.app.ui.state.RemoteDriverRelease
 import org.unative.app.ui.theme.LocalUNativeColors
@@ -95,7 +98,11 @@ fun SettingsScreen(
     controllerConnected: Boolean = false,
     controllerName: String? = null,
     showControllerHints: Boolean = false,
+    globalFrameGen: FrameGenMode = FrameGenMode.OFF,
+    globalAsyncShaders: Boolean = true,
     onShowControllerHintsChanged: (Boolean) -> Unit = {},
+    onGlobalFrameGenChanged: (FrameGenMode) -> Unit = {},
+    onGlobalAsyncShadersChanged: (Boolean) -> Unit = {},
     onSettingsChanged: (UNativeSettings) -> Unit,
     onInstallDriverZipClick: () -> Unit,
     onDriverDownloadedAndInstalled: (InstalledGpuDriver) -> Unit = {},
@@ -112,13 +119,19 @@ fun SettingsScreen(
     val isWide = config.screenWidthDp >= 680
     var activeCategory by remember { mutableStateOf(SettingsCategory.STORAGE) }
     var showDriverDownloader by remember { mutableStateOf(false) }
+    val initialCategoryFocus = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        withFrameNanos {}
+        runCatching { initialCategoryFocus.requestFocus() }
+    }
 
     if (isWide) {
         // Landscape Handheld / Tablet Wii U-style 2-pane Settings layout
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
+                .padding(horizontal = 24.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             // Left Frosted Category Rail
@@ -138,11 +151,12 @@ fun SettingsScreen(
                 )
                 Spacer(Modifier.height(4.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    SettingsCategory.entries.forEach { cat ->
+                    SettingsCategory.entries.forEachIndexed { idx, cat ->
                         val selected = activeCategory == cat
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .then(if (idx == 0) Modifier.focusRequester(initialCategoryFocus) else Modifier)
                                 .consoleFocusable(
                                     cornerRadius = 15.dp,
                                     scaleOnFocus = 1.03f,
@@ -209,7 +223,11 @@ fun SettingsScreen(
                     controllerConnected = controllerConnected,
                     controllerName = controllerName,
                     showControllerHints = showControllerHints,
+                    globalFrameGen = globalFrameGen,
+                    globalAsyncShaders = globalAsyncShaders,
                     onShowControllerHintsChanged = onShowControllerHintsChanged,
+                    onGlobalFrameGenChanged = onGlobalFrameGenChanged,
+                    onGlobalAsyncShadersChanged = onGlobalAsyncShadersChanged,
                     onSettingsChanged = onSettingsChanged,
                     onInstallDriverZipClick = onInstallDriverZipClick,
                     onOpenDriverDownloaderClick = { showDriverDownloader = true },
@@ -238,11 +256,12 @@ fun SettingsScreen(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                SettingsCategory.entries.forEach { cat ->
+                SettingsCategory.entries.forEachIndexed { idx, cat ->
                     ConsoleSecondaryButton(
                         text = cat.label,
                         selected = activeCategory == cat,
                         onClick = { activeCategory = cat },
+                        modifier = if (idx == 0) Modifier.focusRequester(initialCategoryFocus) else Modifier,
                         leadingIcon = {
                             Icon(cat.icon, contentDescription = null, modifier = Modifier.size(16.dp))
                         }
@@ -267,7 +286,11 @@ fun SettingsScreen(
                     controllerConnected = controllerConnected,
                     controllerName = controllerName,
                     showControllerHints = showControllerHints,
+                    globalFrameGen = globalFrameGen,
+                    globalAsyncShaders = globalAsyncShaders,
                     onShowControllerHintsChanged = onShowControllerHintsChanged,
+                    onGlobalFrameGenChanged = onGlobalFrameGenChanged,
+                    onGlobalAsyncShadersChanged = onGlobalAsyncShadersChanged,
                     onSettingsChanged = onSettingsChanged,
                     onInstallDriverZipClick = onInstallDriverZipClick,
                     onOpenDriverDownloaderClick = { showDriverDownloader = true },
@@ -296,7 +319,7 @@ fun SettingsScreen(
 }
 
 @Composable
-private fun DriverDownloaderDialog(
+internal fun DriverDownloaderDialog(
     onDriverInstalled: (InstalledGpuDriver) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -311,6 +334,12 @@ private fun DriverDownloaderDialog(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var downloadingAsset by remember { mutableStateOf<String?>(null) }
     var downloadProgress by remember { mutableFloatStateOf(0f) }
+    val firstSourceFocus = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        withFrameNanos {}
+        runCatching { firstSourceFocus.requestFocus() }
+    }
 
     fun loadSource(idx: Int) {
         selectedSourceIdx = idx
@@ -378,7 +407,8 @@ private fun DriverDownloaderDialog(
                         text = src.label,
                         selected = selectedSourceIdx == idx,
                         enabled = downloadingAsset == null,
-                        onClick = { loadSource(idx) }
+                        onClick = { loadSource(idx) },
+                        modifier = if (idx == 0) Modifier.focusRequester(firstSourceFocus) else Modifier
                     )
                 }
             }
@@ -535,7 +565,11 @@ private fun SettingsCategoryBody(
     controllerConnected: Boolean,
     controllerName: String?,
     showControllerHints: Boolean,
+    globalFrameGen: FrameGenMode,
+    globalAsyncShaders: Boolean,
     onShowControllerHintsChanged: (Boolean) -> Unit,
+    onGlobalFrameGenChanged: (FrameGenMode) -> Unit,
+    onGlobalAsyncShadersChanged: (Boolean) -> Unit,
     onSettingsChanged: (UNativeSettings) -> Unit,
     onInstallDriverZipClick: () -> Unit,
     onOpenDriverDownloaderClick: () -> Unit,
@@ -553,31 +587,25 @@ private fun SettingsCategoryBody(
         SettingsCategory.STORAGE -> {
             // Game Folders Card
             ConsoleGlassCard(cornerRadius = 22.dp, contentPadding = PaddingValues(18.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text("Game Folders (.wua)", fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                        Text(
-                            "Zero-copy folders scanned for your Wii U archives.",
-                            fontSize = 12.sp,
-                            color = palette.textSecondary
-                        )
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ConsoleSecondaryButton(
-                            text = "Rescan",
-                            onClick = onRescanFoldersClick,
-                            leadingIcon = { Icon(Icons.Rounded.Refresh, null, Modifier.size(15.dp)) }
-                        )
-                        ConsolePrimaryButton(
-                            text = "Select Folder",
-                            onClick = onAddGameFolderClick,
-                            leadingIcon = { Icon(Icons.Rounded.FolderOpen, null, Modifier.size(16.dp)) }
-                        )
-                    }
+                Text("Game Folders (.wua)", fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    "Zero-copy folders scanned for your Wii U archives.",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary
+                )
+                Spacer(Modifier.height(11.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ConsolePrimaryButton(
+                        text = "Select Folder",
+                        onClick = onAddGameFolderClick,
+                        leadingIcon = { Icon(Icons.Rounded.FolderOpen, null, Modifier.size(16.dp)) }
+                    )
+                    ConsoleSecondaryButton(
+                        text = "Rescan",
+                        onClick = onRescanFoldersClick,
+                        leadingIcon = { Icon(Icons.Rounded.Refresh, null, Modifier.size(15.dp)) }
+                    )
                 }
 
                 Spacer(Modifier.height(12.dp))
@@ -695,6 +723,12 @@ private fun SettingsCategoryBody(
                     onCheckedChange = { onSettingsChanged(settings.copy(vsyncEnabled = it)) }
                 )
                 ConsoleToggleRow(
+                    title = "Async Shader Compilation",
+                    subtitle = "Compiles Vulkan pipelines asynchronously to reduce gameplay stutter",
+                    checked = globalAsyncShaders,
+                    onCheckedChange = onGlobalAsyncShadersChanged
+                )
+                ConsoleToggleRow(
                     title = "In-Game Performance HUD",
                     subtitle = "Displays a compact Vulkan status & session timer badge",
                     checked = settings.showPerfHud,
@@ -702,6 +736,33 @@ private fun SettingsCategoryBody(
                 )
 
                 Spacer(Modifier.height(10.dp))
+                HorizontalDivider(color = palette.divider)
+                Spacer(Modifier.height(12.dp))
+
+                Text("Frame Generation (Global Default)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = "${globalFrameGen.description} • Engine hook ready for Core backend (overridable per game)",
+                    fontSize = 11.5.sp,
+                    color = palette.textSecondary
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FrameGenMode.entries.forEach { mode ->
+                        ConsoleSecondaryButton(
+                            text = mode.shortLabel,
+                            selected = globalFrameGen == mode,
+                            onClick = { onGlobalFrameGenChanged(mode) }
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
                 HorizontalDivider(color = palette.divider)
                 Spacer(Modifier.height(12.dp))
 
@@ -726,31 +787,25 @@ private fun SettingsCategoryBody(
 
             // Custom GPU Drivers Card
             ConsoleGlassCard(cornerRadius = 22.dp, contentPadding = PaddingValues(18.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text("Custom GPU Driver (Mesa Turnip)", fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                        Text(
-                            "Download Turnip drivers directly or install a local .zip package.",
-                            fontSize = 12.sp,
-                            color = palette.textSecondary
-                        )
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ConsoleSecondaryButton(
-                            text = "Install .zip",
-                            onClick = onInstallDriverZipClick,
-                            leadingIcon = { Icon(Icons.Rounded.Add, null, Modifier.size(15.dp)) }
-                        )
-                        ConsolePrimaryButton(
-                            text = "Download",
-                            onClick = onOpenDriverDownloaderClick,
-                            leadingIcon = { Icon(Icons.Rounded.CloudDownload, null, Modifier.size(16.dp)) }
-                        )
-                    }
+                Text("Custom GPU Driver (Mesa Turnip)", fontSize = 15.5.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    "Download Turnip drivers directly or install a local .zip package.",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary
+                )
+                Spacer(Modifier.height(11.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ConsolePrimaryButton(
+                        text = "Download Drivers",
+                        onClick = onOpenDriverDownloaderClick,
+                        leadingIcon = { Icon(Icons.Rounded.CloudDownload, null, Modifier.size(16.dp)) }
+                    )
+                    ConsoleSecondaryButton(
+                        text = "Install .zip",
+                        onClick = onInstallDriverZipClick,
+                        leadingIcon = { Icon(Icons.Rounded.Add, null, Modifier.size(15.dp)) }
+                    )
                 }
 
                 Spacer(Modifier.height(12.dp))

@@ -41,16 +41,30 @@ import org.unative.app.nativebridge.UNativeBridge
 import org.unative.app.storage.StorageManager
 import org.unative.app.storage.StorageVolumeOption
 import org.unative.app.ui.UNativeAppShell
+import org.unative.app.ui.components.TopBarAction
+import org.unative.app.ui.screens.HomeNavCommand
+import org.unative.app.ui.screens.HomeNavEvent
+import org.unative.app.ui.screens.SetupNavCommand
+import org.unative.app.ui.screens.SetupNavEvent
 import org.unative.app.ui.state.BuildHistoryEntry
 import org.unative.app.ui.state.BuildHistoryStore
+import org.unative.app.ui.state.FrameGenMode
+import org.unative.app.ui.state.PerGameProfile
+import org.unative.app.ui.state.PerGameProfileStore
 import org.unative.app.ui.state.PlaytimeStats
 import org.unative.app.ui.state.PlaytimeStore
 import org.unative.app.util.LogShareHelper
+import java.io.File
 
 class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
 
     private var gamesState = mutableStateOf<List<WuaGameEntry>>(emptyList())
     private var selectedGameState = mutableStateOf<WuaGameEntry?>(null)
+    private var openGamePageState = mutableStateOf<WuaGameEntry?>(null)
+    private var openGamePageInitialTabState = mutableIntStateOf(0)
+    private var perGameProfilesState = mutableStateOf<Map<String, PerGameProfile>>(emptyMap())
+    private var globalFrameGenState = mutableStateOf(FrameGenMode.OFF)
+    private var globalAsyncShadersState = mutableStateOf(true)
     private var activeBuildGameState = mutableStateOf<WuaGameEntry?>(null)
     private var currentTabState = mutableIntStateOf(0)
     private var isBuildingState = mutableStateOf(false)
@@ -68,6 +82,10 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private var showLibraryFilterDialogState = mutableStateOf(false)
     private var showExitPromptState = mutableStateOf(false)
     private var exitPromptTickState = mutableIntStateOf(0)
+    private var homeTopBarFocusedState = mutableStateOf(false)
+    private var focusedTopBarIndexState = mutableIntStateOf(0)
+    private var homeNavEventState = mutableStateOf<HomeNavEvent?>(null)
+    private var setupNavEventState = mutableStateOf<SetupNavEvent?>(null)
     private var pendingBuildGameState = mutableStateOf<WuaGameEntry?>(null)
     private var setupCompletedState = mutableStateOf(false)
     private var showControllerHintsState = mutableStateOf(false)
@@ -75,6 +93,8 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private var controllerNameState = mutableStateOf<String?>(null)
     private var activeCompiledPath: String? = null
     private var exitPromptHideJob: Job? = null
+    private var homeNavSeq: Long = 0L
+    private var setupNavSeq: Long = 0L
 
     private val prefs by lazy { getSharedPreferences("unative_prefs", Context.MODE_PRIVATE) }
     private var inputManager: InputManager? = null
@@ -111,6 +131,9 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         showControllerHintsState.value = prefs.getBoolean("show_controller_hints", false)
         buildHistoryState.value = BuildHistoryStore.getHistory(this)
         playtimeState.value = PlaytimeStore.getAll(this)
+        perGameProfilesState.value = PerGameProfileStore.getAll(this)
+        globalFrameGenState.value = PerGameProfileStore.getGlobalFrameGen(this)
+        globalAsyncShadersState.value = PerGameProfileStore.getGlobalAsyncShaders(this)
 
         inputManager = getSystemService(Context.INPUT_SERVICE) as? InputManager
         inputManager?.registerInputDeviceListener(this, Handler(Looper.getMainLooper()))
@@ -132,7 +155,16 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 settings = settings,
                 setupCompleted = setupCompletedState.value,
                 showControllerHints = showControllerHintsState.value,
+                globalFrameGen = globalFrameGenState.value,
+                globalAsyncShaders = globalAsyncShadersState.value,
                 currentTab = currentTabState.intValue,
+                openGamePage = openGamePageState.value,
+                openGamePageInitialTab = openGamePageInitialTabState.intValue,
+                perGameProfiles = perGameProfilesState.value,
+                homeTopBarFocused = homeTopBarFocusedState.value,
+                focusedTopBarIndex = focusedTopBarIndexState.intValue,
+                homeNavEvent = homeNavEventState.value,
+                setupNavEvent = setupNavEventState.value,
                 games = gamesState.value,
                 activeBuildGame = activeBuildGameState.value,
                 isBuilding = isBuildingState.value,
@@ -156,8 +188,40 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 showLibraryFilterDialog = showLibraryFilterDialogState.value,
                 showExitPrompt = showExitPromptState.value,
                 exitPromptTick = exitPromptTickState.intValue,
+                onTopBarActionClick = { action -> handleTopBarAction(action) },
+                onRequestFocusTopBar = {
+                    homeTopBarFocusedState.value = true
+                    focusedTopBarIndexState.intValue = 0
+                },
+                onRequestFocusGrid = { homeTopBarFocusedState.value = false },
+                onOpenGamePage = { game, initialTab ->
+                    dismissExitPrompt()
+                    homeTopBarFocusedState.value = false
+                    selectedGameState.value = game
+                    openGamePageInitialTabState.intValue = initialTab
+                    openGamePageState.value = game
+                    refreshStorageAndDrivers()
+                },
+                onCloseGamePage = {
+                    openGamePageState.value = null
+                },
+                onUpdatePerGameProfile = { updatedProfile ->
+                    perGameProfilesState.value = PerGameProfileStore.save(this@MainActivity, updatedProfile)
+                },
+                onResetPerGameProfile = { titleId ->
+                    perGameProfilesState.value = PerGameProfileStore.reset(this@MainActivity, titleId)
+                },
+                onClearGameShaderCache = { game ->
+                    clearGameShaderCache(game)
+                },
+                onDriverDownloadedForGame = { drv ->
+                    refreshStorageAndDrivers()
+                    statusBannerState.value = "Downloaded GPU driver: ${drv.label}"
+                },
                 onSelectTab = { newTab ->
                     dismissExitPrompt()
+                    homeTopBarFocusedState.value = false
+                    openGamePageState.value = null
                     currentTabState.intValue = newTab
                     if (newTab == 2) refreshStorageAndDrivers()
                 },
@@ -171,10 +235,27 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     showControllerHintsState.value = enabled
                     prefs.edit().putBoolean("show_controller_hints", enabled).apply()
                 },
+                onGlobalFrameGenChanged = { mode ->
+                    globalFrameGenState.value = mode
+                    PerGameProfileStore.setGlobalFrameGen(this@MainActivity, mode)
+                },
+                onGlobalAsyncShadersChanged = { enabled ->
+                    globalAsyncShadersState.value = enabled
+                    PerGameProfileStore.setGlobalAsyncShaders(this@MainActivity, enabled)
+                },
                 onCompleteSetup = {
                     prefs.edit().putBoolean("setup_completed", true).apply()
                     setupCompletedState.value = true
+                    homeTopBarFocusedState.value = false
                     reloadSavedWuaLibrary()
+                },
+                onBackAtFirstSetupStep = {
+                    if (showExitPromptState.value) {
+                        dismissExitPrompt()
+                        finish()
+                    } else {
+                        triggerExitPrompt()
+                    }
                 },
                 onRerunSetup = {
                     setupCompletedState.value = false
@@ -186,16 +267,11 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     reloadSavedWuaLibrary()
                 },
                 onRemoveGameFolderClick = { folderUri -> removeGameFolder(folderUri) },
-                onOpenLibraryFilter = { showLibraryFilterDialogState.value = true },
                 onDismissLibraryFilter = { showLibraryFilterDialogState.value = false },
                 onShareLogsClick = { gameName -> shareCurrentLogs(gameName) },
                 onDismissBanner = { statusBannerState.value = null },
                 onBuildClick = { game -> requestBuildWithLocationCheck(game) },
                 onPlayClick = { game -> launchOrPrepareGame(game) },
-                onOpenBuildTabForGame = { game ->
-                    selectedGameState.value = game
-                    currentTabState.intValue = 1
-                },
                 onChangeBuildLocationClick = {
                     refreshStorageAndDrivers()
                     showBuildLocationDialogState.value = true
@@ -248,6 +324,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     showBuildLocationDialogState.value = false
                     pendingBuildGameState.value?.let { pending ->
                         pendingBuildGameState.value = null
+                        openGamePageState.value = null
                         selectedGameState.value = pending
                         currentTabState.intValue = 1
                         triggerBuild(pending)
@@ -287,6 +364,71 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         inputManager?.unregisterInputDeviceListener(this)
     }
 
+    private fun isDeterministicSetupActive(): Boolean = !setupCompletedState.value
+
+    private fun emitSetupNavCommand(cmd: SetupNavCommand) {
+        if (cmd != SetupNavCommand.BACK) dismissExitPrompt()
+        setupNavSeq += 1L
+        setupNavEventState.value = SetupNavEvent(cmd, setupNavSeq)
+    }
+
+    private fun isDeterministicHomeActive(): Boolean =
+        setupCompletedState.value &&
+            openGamePageState.value == null &&
+            currentTabState.intValue == 0 &&
+            !showBuildLocationDialogState.value &&
+            !showLibraryFilterDialogState.value
+
+    private fun handleTopBarAction(action: TopBarAction) {
+        dismissExitPrompt()
+        when (action) {
+            TopBarAction.LIBRARY -> {
+                currentTabState.intValue = 0
+                homeTopBarFocusedState.value = false
+            }
+            TopBarAction.BUILDS -> {
+                homeTopBarFocusedState.value = false
+                currentTabState.intValue = 1
+            }
+            TopBarAction.FILTER -> {
+                currentTabState.intValue = 0
+                homeTopBarFocusedState.value = false
+                showLibraryFilterDialogState.value = true
+            }
+            TopBarAction.SETTINGS -> {
+                homeTopBarFocusedState.value = false
+                currentTabState.intValue = 2
+                refreshStorageAndDrivers()
+            }
+        }
+    }
+
+    private fun handleHomeNavCommand(cmd: HomeNavCommand) {
+        dismissExitPrompt()
+        if (homeTopBarFocusedState.value) {
+            val count = TopBarAction.entries.size
+            when (cmd) {
+                HomeNavCommand.LEFT -> {
+                    focusedTopBarIndexState.intValue = (focusedTopBarIndexState.intValue - 1 + count) % count
+                }
+                HomeNavCommand.RIGHT -> {
+                    focusedTopBarIndexState.intValue = (focusedTopBarIndexState.intValue + 1) % count
+                }
+                HomeNavCommand.DOWN -> {
+                    homeTopBarFocusedState.value = false
+                }
+                HomeNavCommand.CONFIRM -> {
+                    val idx = focusedTopBarIndexState.intValue.coerceIn(0, count - 1)
+                    handleTopBarAction(TopBarAction.entries[idx])
+                }
+                HomeNavCommand.UP, HomeNavCommand.DETAILS -> Unit
+            }
+            return
+        }
+        homeNavSeq += 1L
+        homeNavEventState.value = HomeNavEvent(cmd, homeNavSeq)
+    }
+
     private fun dismissExitPrompt() {
         exitPromptHideJob?.cancel()
         exitPromptHideJob = null
@@ -304,18 +446,24 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             return
         }
         if (!setupCompletedState.value) {
-            // In Setup Wizard, let Back/B be gentle and never abruptly kill the app on accidental press
-            if (showExitPromptState.value) {
-                finish()
-            } else {
-                triggerExitPrompt()
-            }
+            emitSetupNavCommand(SetupNavCommand.BACK)
+            return
+        }
+        // If inside a Game Page, close back to Library (preserving exact tile selection!)
+        if (openGamePageState.value != null) {
+            openGamePageState.value = null
             return
         }
         // If on Builds or Settings, return to Home (Library) first!
         if (currentTabState.intValue != 0) {
             dismissExitPrompt()
+            homeTopBarFocusedState.value = false
             currentTabState.intValue = 0
+            return
+        }
+        // If focused in Top Bar on Home, drop smoothly back to the game grid first
+        if (homeTopBarFocusedState.value) {
+            homeTopBarFocusedState.value = false
             return
         }
         // On Home (Library): require a clean second press within 2.4s to exit
@@ -337,30 +485,134 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         }
     }
 
-    // Calm, console-grade D-Pad repeat pacing + Controller B back routing
+    // Deterministic Setup & Home navigation + calm D-Pad pacing + Controller B/L1/R1 routing
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.keyCode == KeyEvent.KEYCODE_BUTTON_B) {
-            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+        val code = event.keyCode
+        val isDown = event.action == KeyEvent.ACTION_DOWN
+
+        val isDpad = code == KeyEvent.KEYCODE_DPAD_UP ||
+            code == KeyEvent.KEYCODE_DPAD_DOWN ||
+            code == KeyEvent.KEYCODE_DPAD_LEFT ||
+            code == KeyEvent.KEYCODE_DPAD_RIGHT
+
+        if (isDpad && isDown && event.repeatCount > 0) {
+            val now = SystemClock.uptimeMillis()
+            if (now - lastDpadRepeatMs < 135L) return true
+            lastDpadRepeatMs = now
+        }
+
+        // 1. Deterministic Setup Wizard controller handling — works on frame 1 with zero touch-mode lag!
+        if (isDeterministicSetupActive()) {
+            when (code) {
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    if (isDown) emitSetupNavCommand(SetupNavCommand.UP)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    if (isDown) emitSetupNavCommand(SetupNavCommand.DOWN)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (isDown) emitSetupNavCommand(SetupNavCommand.LEFT)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (isDown) emitSetupNavCommand(SetupNavCommand.RIGHT)
+                    return true
+                }
+                KeyEvent.KEYCODE_BUTTON_A,
+                KeyEvent.KEYCODE_DPAD_CENTER,
+                KeyEvent.KEYCODE_ENTER,
+                KeyEvent.KEYCODE_NUMPAD_ENTER,
+                KeyEvent.KEYCODE_SPACE -> {
+                    if (isDown && event.repeatCount == 0) emitSetupNavCommand(SetupNavCommand.CONFIRM)
+                    return true
+                }
+                KeyEvent.KEYCODE_BUTTON_B -> {
+                    if (isDown && event.repeatCount == 0) emitSetupNavCommand(SetupNavCommand.BACK)
+                    return true
+                }
+            }
+            return super.dispatchKeyEvent(event)
+        }
+
+        if (code == KeyEvent.KEYCODE_BUTTON_B) {
+            if (isDown && event.repeatCount == 0) {
                 handleBackOrBNavigation()
             }
             return true
         }
-        val isDpad = event.keyCode == KeyEvent.KEYCODE_DPAD_UP ||
-            event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
-            event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
-            event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
-        if (isDpad && event.action == KeyEvent.ACTION_DOWN && event.repeatCount > 0) {
-            val now = SystemClock.uptimeMillis()
-            if (now - lastDpadRepeatMs < 155L) return true
-            lastDpadRepeatMs = now
+
+        if (openGamePageState.value == null &&
+            !showBuildLocationDialogState.value &&
+            !showLibraryFilterDialogState.value
+        ) {
+            if (code == KeyEvent.KEYCODE_BUTTON_L1) {
+                if (isDown && event.repeatCount == 0) {
+                    dismissExitPrompt()
+                    homeTopBarFocusedState.value = false
+                    val next = (currentTabState.intValue + 2) % 3
+                    currentTabState.intValue = next
+                    if (next == 2) refreshStorageAndDrivers()
+                }
+                return true
+            }
+            if (code == KeyEvent.KEYCODE_BUTTON_R1) {
+                if (isDown && event.repeatCount == 0) {
+                    dismissExitPrompt()
+                    homeTopBarFocusedState.value = false
+                    val next = (currentTabState.intValue + 1) % 3
+                    currentTabState.intValue = next
+                    if (next == 2) refreshStorageAndDrivers()
+                }
+                return true
+            }
         }
+
+        // 2. Deterministic Home / Library 5x3 grid + top-bar controller engine
+        if (isDeterministicHomeActive()) {
+            when (code) {
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    if (isDown) handleHomeNavCommand(HomeNavCommand.UP)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    if (isDown) handleHomeNavCommand(HomeNavCommand.DOWN)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (isDown) handleHomeNavCommand(HomeNavCommand.LEFT)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (isDown) handleHomeNavCommand(HomeNavCommand.RIGHT)
+                    return true
+                }
+                KeyEvent.KEYCODE_BUTTON_A,
+                KeyEvent.KEYCODE_DPAD_CENTER,
+                KeyEvent.KEYCODE_ENTER,
+                KeyEvent.KEYCODE_NUMPAD_ENTER,
+                KeyEvent.KEYCODE_SPACE -> {
+                    if (isDown && event.repeatCount == 0) handleHomeNavCommand(HomeNavCommand.CONFIRM)
+                    return true
+                }
+                KeyEvent.KEYCODE_BUTTON_X -> {
+                    if (isDown && event.repeatCount == 0) handleHomeNavCommand(HomeNavCommand.DETAILS)
+                    return true
+                }
+            }
+        }
+
         return super.dispatchKeyEvent(event)
     }
 
-    // Two-stage Left Analog Stick & Hat D-Pad navigation with hysteresis (360ms hold delay -> 160ms steady glide)
+    // Responsive two-stage Left Analog Stick & Hat D-Pad navigation with hysteresis (300ms hold -> 135ms glide)
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
-        val isGamepad = (ev.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
-            (ev.source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+        val src = ev.source
+        val isGamepad = (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
+            (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+            (src and InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD ||
+            (src and InputDevice.SOURCE_CLASS_JOYSTICK) != 0
         if (isGamepad && ev.action == MotionEvent.ACTION_MOVE) {
             val axisX = ev.getAxisValue(MotionEvent.AXIS_X)
             val axisY = ev.getAxisValue(MotionEvent.AXIS_Y)
@@ -371,21 +623,20 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             val y = if (kotlin.math.abs(hatY) > kotlin.math.abs(axisY)) hatY else axisY
             val maxAxis = maxOf(kotlin.math.abs(x), kotlin.math.abs(y))
 
-            // Hysteresis: release cleanly below 0.30f; require deliberate 0.65f push to activate
-            if (maxAxis < 0.30f) {
+            if (maxAxis < 0.25f) {
                 lastStickNavDir = 0
                 stickHoldRepeating = false
                 return true
             }
-            if (maxAxis < 0.65f && lastStickNavDir == 0) {
+            if (maxAxis < 0.55f && lastStickNavDir == 0) {
                 return true
             }
 
             val keyCode = when {
-                kotlin.math.abs(x) >= kotlin.math.abs(y) && x < -0.65f -> KeyEvent.KEYCODE_DPAD_LEFT
-                kotlin.math.abs(x) >= kotlin.math.abs(y) && x > 0.65f -> KeyEvent.KEYCODE_DPAD_RIGHT
-                y < -0.65f -> KeyEvent.KEYCODE_DPAD_UP
-                y > 0.65f -> KeyEvent.KEYCODE_DPAD_DOWN
+                kotlin.math.abs(x) >= kotlin.math.abs(y) && x < -0.55f -> KeyEvent.KEYCODE_DPAD_LEFT
+                kotlin.math.abs(x) >= kotlin.math.abs(y) && x > 0.55f -> KeyEvent.KEYCODE_DPAD_RIGHT
+                y < -0.55f -> KeyEvent.KEYCODE_DPAD_UP
+                y > 0.55f -> KeyEvent.KEYCODE_DPAD_DOWN
                 else -> 0
             }
 
@@ -397,21 +648,42 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                         stickHoldRepeating = false
                         true
                     }
-                    !stickHoldRepeating && elapsed >= 360L -> {
+                    !stickHoldRepeating && elapsed >= 300L -> {
                         stickHoldRepeating = true
                         true
                     }
-                    stickHoldRepeating && elapsed >= 160L -> true
+                    stickHoldRepeating && elapsed >= 135L -> true
                     else -> false
                 }
                 if (shouldFire) {
                     lastStickNavDir = keyCode
                     lastStickNavMs = now
-                    super.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
-                    super.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+                    when {
+                        isDeterministicSetupActive() -> {
+                            val cmd = when (keyCode) {
+                                KeyEvent.KEYCODE_DPAD_UP -> SetupNavCommand.UP
+                                KeyEvent.KEYCODE_DPAD_DOWN -> SetupNavCommand.DOWN
+                                KeyEvent.KEYCODE_DPAD_LEFT -> SetupNavCommand.LEFT
+                                else -> SetupNavCommand.RIGHT
+                            }
+                            emitSetupNavCommand(cmd)
+                        }
+                        isDeterministicHomeActive() -> {
+                            val cmd = when (keyCode) {
+                                KeyEvent.KEYCODE_DPAD_UP -> HomeNavCommand.UP
+                                KeyEvent.KEYCODE_DPAD_DOWN -> HomeNavCommand.DOWN
+                                KeyEvent.KEYCODE_DPAD_LEFT -> HomeNavCommand.LEFT
+                                else -> HomeNavCommand.RIGHT
+                            }
+                            handleHomeNavCommand(cmd)
+                        }
+                        else -> {
+                            super.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+                            super.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+                        }
+                    }
                 }
             }
-            // Always consume gamepad joystick motion so Android does not double-fire focus moves
             return true
         }
         return super.dispatchGenericMotionEvent(ev)
@@ -538,15 +810,40 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             val res = GpuDriverManager.installDriverZip(this@MainActivity, contentResolver, uri, name)
             withContext(Dispatchers.Main) {
                 res.onSuccess { drv ->
-                    val updated = settingsState.value.copy(selectedDriverFolder = drv.folderName)
-                    settingsState.value = updated
-                    saveSettings(updated)
-                    refreshStorageAndDrivers()
-                    statusBannerState.value = "Installed & activated GPU driver: ${drv.label}"
+                    val openGame = openGamePageState.value
+                    if (openGame != null) {
+                        val existing = PerGameProfileStore.getForTitle(this@MainActivity, openGame.titleId)
+                        perGameProfilesState.value = PerGameProfileStore.save(
+                            this@MainActivity,
+                            existing.copy(enabled = true, driverOverride = drv.folderName)
+                        )
+                        refreshStorageAndDrivers()
+                        statusBannerState.value = "Assigned ${drv.label} to ${openGame.titleName}"
+                    } else {
+                        val updated = settingsState.value.copy(selectedDriverFolder = drv.folderName)
+                        settingsState.value = updated
+                        saveSettings(updated)
+                        refreshStorageAndDrivers()
+                        statusBannerState.value = "Installed & activated GPU driver: ${drv.label}"
+                    }
                 }.onFailure { err ->
                     statusBannerState.value = "Driver install failed: ${err.message}"
                 }
             }
+        }
+    }
+
+    private fun clearGameShaderCache(game: WuaGameEntry) {
+        val volId = settingsState.value.dataStorageVolumeId
+        val shadersDir = File(StorageManager.gameBuildDir(this, volId, game.titleId), "shaders")
+        val freed = StorageManager.directorySizeBytes(shadersDir)
+        shadersDir.deleteRecursively()
+        shadersDir.mkdirs()
+        refreshStorageAndDrivers()
+        statusBannerState.value = if (freed > 0L) {
+            "Cleared ${StorageManager.formatBytes(freed)} of shader cache for ${game.titleName}."
+        } else {
+            "Shader cache for ${game.titleName} is already clear."
         }
     }
 
@@ -592,26 +889,37 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             showBuildLocationDialogState.value = true
             return
         }
+        openGamePageState.value = null
         selectedGameState.value = game
         currentTabState.intValue = 1
         triggerBuild(game)
     }
 
     private fun launchOrPrepareGame(game: WuaGameEntry) {
+        if (isBuildingState.value) return
         if (activeCompiledPath == game.filePath) {
+            activeCompiledPath = null
             launchGameActivity(game)
             return
         }
-        // Warm-load the AOT session into memory from the .wua before entering GameActivity
-        if (isBuildingState.value) return
+        // Warm-load a clean AOT session into memory from the .wua before entering GameActivity
         isBuildingState.value = true
         statusBannerState.value = "Loading native build for ${game.titleName}..."
         lifecycleScope.launch(Dispatchers.IO) {
-            val res = UNativeBridge.buildGameUri(contentResolver, Uri.parse(game.filePath), game.titleName)
+            val res = try {
+                UNativeBridge.buildGameUri(contentResolver, Uri.parse(game.filePath), game.titleName)
+            } catch (t: Throwable) {
+                BuildResultInfo(
+                    success = false,
+                    titleName = game.titleName,
+                    titleId = game.titleId,
+                    errorMessage = "Could not load ${game.titleName}: ${t.message ?: t.javaClass.simpleName}"
+                )
+            }
             withContext(Dispatchers.Main) {
                 isBuildingState.value = false
                 if (res.success) {
-                    activeCompiledPath = game.filePath
+                    activeCompiledPath = null // Force clean session on next relaunch after exiting GameActivity
                     statusBannerState.value = null
                     launchGameActivity(game)
                 } else {
@@ -630,7 +938,16 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         isBuildingState.value = true
         lifecycleScope.launch(Dispatchers.IO) {
             val uri = Uri.parse(game.filePath)
-            val result = UNativeBridge.buildGameUri(contentResolver, uri, game.titleName)
+            val result = try {
+                UNativeBridge.buildGameUri(contentResolver, uri, game.titleName)
+            } catch (t: Throwable) {
+                BuildResultInfo(
+                    success = false,
+                    titleName = game.titleName,
+                    titleId = game.titleId,
+                    errorMessage = "Build failed: ${t.message ?: t.javaClass.simpleName}"
+                )
+            }
             val diag = LogShareHelper.buildCompleteReport(this@MainActivity)
             var savedPackDir: String? = null
             if (result.success) {
@@ -674,6 +991,9 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                         if (it.filePath == game.filePath) it.copy(isBuilt = true) else it
                     }
                     selectedGameState.value = selectedGameState.value?.let {
+                        if (it.filePath == game.filePath) it.copy(isBuilt = true) else it
+                    }
+                    openGamePageState.value = openGamePageState.value?.let {
                         if (it.filePath == game.filePath) it.copy(isBuilt = true) else it
                     }
                     refreshStorageAndDrivers()
@@ -738,7 +1058,8 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
 
     private fun launchGameActivity(game: WuaGameEntry) {
         val s = settingsState.value
-        val activeDriver = GpuDriverManager.findDriverByFolder(this, s.selectedDriverFolder)
+        val resolved = PerGameProfileStore.resolveLaunchConfig(this, s, game.titleId)
+        val activeDriver = GpuDriverManager.findDriverByFolder(this, resolved.driverFolder)
         val cacheDir = StorageManager.shaderCacheDir(this, s.dataStorageVolumeId).absolutePath
         val intent = Intent(this, GameActivity::class.java).apply {
             putExtra("wua_path", game.filePath)
@@ -746,21 +1067,26 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             putExtra("title_id", game.titleId)
             putExtra("theme_mode", s.themeMode.id)
             putExtra("show_controller_hints", showControllerHintsState.value)
-            putExtra("res_scale", s.resolutionScale)
-            putExtra("vsync", s.vsyncEnabled)
-            putExtra("screen_mode", s.screenMode.nativeValue)
-            putExtra("overlay_mode", s.overlayMode.id)
-            putExtra("overlay_opacity", s.overlayOpacity)
-            putExtra("overlay_scale", s.overlayScale)
-            putExtra("haptics", s.hapticFeedback)
-            putExtra("swap_face", s.swapNintendoFaceButtons)
-            putExtra("deadzone", s.stickDeadzone)
-            putExtra("gyro", s.gyroEnabled)
-            putExtra("show_perf_hud", s.showPerfHud)
+            putExtra("res_scale", resolved.resolutionScale)
+            putExtra("vsync", resolved.vsyncEnabled)
+            putExtra("screen_mode", resolved.screenMode.nativeValue)
+            putExtra("overlay_mode", resolved.overlayMode.id)
+            putExtra("overlay_opacity", resolved.overlayOpacity)
+            putExtra("overlay_scale", resolved.overlayScale)
+            putExtra("haptics", resolved.hapticFeedback)
+            putExtra("swap_face", resolved.swapNintendoFaceButtons)
+            putExtra("deadzone", resolved.stickDeadzone)
+            putExtra("gyro", resolved.gyroEnabled)
+            putExtra("show_perf_hud", resolved.showPerfHud)
             putExtra("driver_dir", activeDriver?.dirPath ?: "")
             putExtra("driver_lib", activeDriver?.libraryName ?: "")
             putExtra("cache_dir", cacheDir)
-            putExtra("patch_bcn", s.patchBcnTextures)
+            putExtra("patch_bcn", resolved.patchBcnTextures)
+            putExtra("frame_gen_mode", resolved.frameGenMode.id)
+            putExtra("frame_gen_target_fps", resolved.frameGenMode.targetFps)
+            putExtra("fps_cap", resolved.fpsCap.value)
+            putExtra("async_shaders", resolved.asyncShaderCompile)
+            putExtra("using_custom_profile", resolved.usingCustomProfile)
         }
         startActivity(intent)
     }

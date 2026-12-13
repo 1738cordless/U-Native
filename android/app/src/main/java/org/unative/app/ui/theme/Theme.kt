@@ -15,14 +15,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import org.unative.app.model.AppThemeMode
 
-// Clean, restrained console accent palette (Wii / Wii U inspired, 100% original)
-val UNativeCyan = Color(0xFF0091D5)
-val UNativeCyanGlow = Color(0xFF2CB7F5)
-val UNativeAzure = Color(0xFF0072B5)
-val UNativeAccentGreen = Color(0xFF18A974)
-val UNativeAmber = Color(0xFFD98A16)
-val UNativeCoral = Color(0xFFD94B5C)
-val UNativeViolet = Color(0xFF6366F1)
+// Clean Wii / Wii U-inspired console palette (100% original, restrained, crisp)
+val UNativeCyan = Color(0xFF00A0E4)
+val UNativeCyanGlow = Color(0xFF3CD4FF)
+val UNativeAzure = Color(0xFF0077C2)
+val UNativeAccentGreen = Color(0xFF17A873)
+val UNativeAmber = Color(0xFFE08C14)
+val UNativeCoral = Color(0xFFD94A5C)
+val UNativeViolet = Color(0xFF5C66E6)
 
 @Immutable
 data class UNativeExtraColors(
@@ -39,6 +39,8 @@ data class UNativeExtraColors(
     val pillBackground: Color,
     val tileFrame: Color,
     val tileSurface: Color,
+    val emptySlotFill: Color,
+    val emptySlotBorder: Color,
     val focusRingPrimary: Color,
     val focusRingOuterGlow: Color,
     val textPrimary: Color,
@@ -53,54 +55,60 @@ data class UNativeExtraColors(
 
 private val DarkExtra = UNativeExtraColors(
     isDark = true,
-    backdropTop = Color(0xFF0F141D),
-    backdropBottom = Color(0xFF151C29),
-    backdropDotColor = Color(0x14A8C5E8),
-    glassCard = Color(0xFF1A212E),
-    glassCardElevated = Color(0xFF20293A),
-    glassCardSubtle = Color(0xFF141A24),
-    glassBorder = Color(0xFF2B364A),
-    glassHighlightTop = Color(0xFF36455E),
-    glassNavBar = Color(0xF2171E2A),
-    pillBackground = Color(0xEB1C2433),
-    tileFrame = Color(0xFF253044),
-    tileSurface = Color(0xFF171E2B),
-    focusRingPrimary = Color(0xFF2AD0FF),
-    focusRingOuterGlow = Color(0x4D00B8FF),
-    textPrimary = Color(0xFFF2F6FB),
-    textSecondary = Color(0xFF96A7BE),
-    textMuted = Color(0xFF667891),
-    accentPrimary = Color(0xFF24C6FA),
+    backdropTop = Color(0xFF11151D),
+    backdropBottom = Color(0xFF151A24),
+    backdropDotColor = Color(0xFF1A202D),
+    glassCard = Color(0xFF1B212E),
+    glassCardElevated = Color(0xFF212938),
+    glassCardSubtle = Color(0xFF161B26),
+    glassBorder = Color(0xFF2D374A),
+    glassHighlightTop = Color(0xFF38455C),
+    glassNavBar = Color(0xF5171D28),
+    pillBackground = Color(0xF01D2432),
+    tileFrame = Color(0xFF262F40),
+    tileSurface = Color(0xFF181E2A),
+    emptySlotFill = Color(0x551F2634),
+    emptySlotBorder = Color(0x552E384B),
+    focusRingPrimary = Color(0xFF1EC8FF),
+    focusRingOuterGlow = Color(0x5500B4FF),
+    textPrimary = Color(0xFFF2F5FA),
+    textSecondary = Color(0xFF96A5BA),
+    textMuted = Color(0xFF66758C),
+    accentPrimary = Color(0xFF1EC8FF),
     accentSuccess = Color(0xFF22C58B),
     accentWarning = Color(0xFFF5A524),
     accentDanger = Color(0xFFEF5A6F),
-    divider = Color(0xFF263144)
+    divider = Color(0xFF273143)
 )
 
 private val LightExtra = UNativeExtraColors(
     isDark = false,
-    backdropTop = Color(0xFFEEF2FA),
-    backdropBottom = Color(0xFFE3EAF6),
-    backdropDotColor = Color(0x1F5E7699),
-    glassCard = Color(0xF7FFFFFF),
+    // Crisp bright porcelain-white canvas with soft circular dot texture matching main reference
+    backdropTop = Color(0xFFF8F9FB),
+    backdropBottom = Color(0xFFF2F4F8),
+    backdropDotColor = Color(0xFFEAECEF),
+    glassCard = Color(0xFFFFFFFF),
     glassCardElevated = Color(0xFFFFFFFF),
-    glassCardSubtle = Color(0xFFF2F6FC),
-    glassBorder = Color(0xFFD5DFEE),
+    glassCardSubtle = Color(0xFFF3F5F9),
+    glassBorder = Color(0xFFD9DFE8),
     glassHighlightTop = Color(0xFFFFFFFF),
-    glassNavBar = Color(0xF5FFFFFF),
-    pillBackground = Color(0xF2FFFFFF),
-    tileFrame = Color(0xFFFFFFFF),
-    tileSurface = Color(0xFFF3F6FB),
-    focusRingPrimary = Color(0xFF00AEF0),
-    focusRingOuterGlow = Color(0x4500B4FF),
-    textPrimary = Color(0xFF152030),
-    textSecondary = Color(0xFF52647B),
-    textMuted = Color(0xFF8495AA),
-    accentPrimary = Color(0xFF009AE0),
+    glassNavBar = Color(0xF7FFFFFF),
+    pillBackground = Color(0xF7FFFFFF),
+    // Signature recessed light-ceramic tile bezel from main reference
+    tileFrame = Color(0xFFE7EAEF),
+    tileSurface = Color(0xFFF4F6FA),
+    emptySlotFill = Color(0x70E7EBF1),
+    emptySlotBorder = Color(0x70D8DEE8),
+    focusRingPrimary = Color(0xFF00A8EC),
+    focusRingOuterGlow = Color(0x4D00B4FF),
+    textPrimary = Color(0xFF1D2430),
+    textSecondary = Color(0xFF5A6577),
+    textMuted = Color(0xFF8C97A8),
+    accentPrimary = Color(0xFF009CE0),
     accentSuccess = Color(0xFF159E6C),
     accentWarning = Color(0xFFD68410),
     accentDanger = Color(0xFFD43E52),
-    divider = Color(0xFFE0E8F2)
+    divider = Color(0xFFE2E7EF)
 )
 
 val LocalUNativeColors = staticCompositionLocalOf { LightExtra }
@@ -108,16 +116,16 @@ val LocalUNativeColors = staticCompositionLocalOf { LightExtra }
 private val DarkScheme = darkColorScheme(
     primary = UNativeCyanGlow,
     onPrimary = Color(0xFF04141F),
-    primaryContainer = Color(0xFF173147),
+    primaryContainer = Color(0xFF16324A),
     onPrimaryContainer = Color(0xFFD4F2FF),
     secondary = UNativeAccentGreen,
     onSecondary = Color(0xFF041A12),
-    background = Color(0xFF11151C),
-    surface = Color(0xFF1A202B),
+    background = Color(0xFF11151D),
+    surface = Color(0xFF1B212E),
     surfaceVariant = Color(0xFF212938),
-    onBackground = Color(0xFFF1F5F9),
-    onSurface = Color(0xFFF1F5F9),
-    onSurfaceVariant = Color(0xFF94A3B8),
+    onBackground = Color(0xFFF2F5FA),
+    onSurface = Color(0xFFF2F5FA),
+    onSurfaceVariant = Color(0xFF96A5BA),
     error = Color(0xFFEF5A6F),
     onError = Color.White
 )
@@ -129,12 +137,12 @@ private val LightScheme = lightColorScheme(
     onPrimaryContainer = Color(0xFF00324A),
     secondary = UNativeAccentGreen,
     onSecondary = Color.White,
-    background = Color(0xFFF2F5F9),
+    background = Color(0xFFF8F9FB),
     surface = Color(0xFFFFFFFF),
-    surfaceVariant = Color(0xFFF4F7FB),
-    onBackground = Color(0xFF15202E),
-    onSurface = Color(0xFF15202E),
-    onSurfaceVariant = Color(0xFF526378),
+    surfaceVariant = Color(0xFFF3F5F9),
+    onBackground = Color(0xFF1D2430),
+    onSurface = Color(0xFF1D2430),
+    onSurfaceVariant = Color(0xFF5A6577),
     error = Color(0xFFD43E52),
     onError = Color.White
 )

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Full-bleed porcelain ceramic background (crops cleanly in square, squircle, and circle masks) -->
+<!-- Full-bleed hardware-porcelain adaptive background (crops cleanly in square, squircle, and circle masks) -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
@@ -14,8 +14,8 @@
                 android:endX="54"
                 android:endY="108"
                 android:type="linear">
-                <item android:color="#FFFCFEFF" android:offset="0.0" />
-                <item android:color="#FFEDF4FA" android:offset="1.0" />
+                <item android:color="#FFFFFFFF" android:offset="0.0" />
+                <item android:color="#FFF0F5FA" android:offset="1.0" />
             </gradient>
         </aapt:attr>
     </path>

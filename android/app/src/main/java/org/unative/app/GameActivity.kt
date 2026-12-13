@@ -64,6 +64,7 @@ import org.unative.app.ui.components.InGameMenuCommand
 import org.unative.app.ui.components.InGameMenuCommandEvent
 import org.unative.app.ui.components.InGameRightDrawerHost
 import org.unative.app.ui.components.ProvideCursorBreath
+import org.unative.app.ui.state.FrameGenMode
 import org.unative.app.ui.state.PlaytimeStore
 import org.unative.app.ui.theme.UNativeCyan
 import org.unative.app.ui.theme.UNativeTheme
@@ -101,6 +102,8 @@ class GameActivity : ComponentActivity(), SensorEventListener {
     private var lastDrawerStickCmd: InGameMenuCommand? = null
     private var lastDrawerStickMs: Long = 0L
     private var drawerStickRepeating: Boolean = false
+    private var sessionStarted: Boolean = false
+    private var exitingToLibrary: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -133,6 +136,10 @@ class GameActivity : ComponentActivity(), SensorEventListener {
         val driverLib = intent.getStringExtra("driver_lib") ?: ""
         val cacheDir = intent.getStringExtra("cache_dir") ?: ""
         val patchBcn = intent.getBooleanExtra("patch_bcn", true)
+        val frameGenMode = FrameGenMode.entries.firstOrNull {
+            it.id == intent.getIntExtra("frame_gen_mode", FrameGenMode.OFF.id)
+        } ?: FrameGenMode.OFF
+        val usingCustomProfile = intent.getBooleanExtra("using_custom_profile", false)
         val hookLibDir = applicationInfo.nativeLibraryDir ?: ""
         gyroEnabledState.value = intent.getBooleanExtra("gyro", true)
 
@@ -211,8 +218,12 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                             SurfaceView(ctx).apply {
                                 holder.addCallback(object : SurfaceHolder.Callback {
                                     override fun surfaceCreated(holder: SurfaceHolder) {
+                                        if (exitingToLibrary || sessionStarted) return
+                                        val surf = holder.surface
+                                        if (surf == null || !surf.isValid) return
+                                        sessionStarted = true
                                         UNativeBridge.nativeStartWithSurface(
-                                            holder.surface,
+                                            surf,
                                             width.coerceAtLeast(1280),
                                             height.coerceAtLeast(720),
                                             resScale,
@@ -302,10 +313,7 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                                         )
                                         ConsoleSecondaryButton(
                                             text = "Back to Library",
-                                            onClick = {
-                                                flushPlaytime()
-                                                finish()
-                                            }
+                                            onClick = { exitToLibrary() }
                                         )
                                     }
                                 }
@@ -387,6 +395,8 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                         gyroEnabled = gyroOn,
                         showPerfHud = showPerfHud,
                         resScale = resScale,
+                        frameGenMode = frameGenMode,
+                        usingCustomProfile = usingCustomProfile,
                         onOpen = { drawerOpenState.value = true },
                         onClose = { drawerOpenState.value = false },
                         onScreenModeSelected = { m ->
@@ -406,10 +416,7 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                         onShareLogsClick = {
                             LogShareHelper.shareDiagnosticsLog(this@GameActivity, titleTag = titleName)
                         },
-                        onExitToLibraryClick = {
-                            flushPlaytime()
-                            finish()
-                        }
+                        onExitToLibraryClick = { exitToLibrary() }
                     )
                 }
                 }
@@ -477,13 +484,32 @@ class GameActivity : ComponentActivity(), SensorEventListener {
         }
     }
 
+    private fun exitToLibrary() {
+        if (exitingToLibrary) return
+        exitingToLibrary = true
+        flushPlaytime()
+        Thread {
+            try {
+                UNativeBridge.nativeStopGame()
+            } catch (_: Throwable) {}
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    finish()
+                }
+            }
+        }.start()
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        exitingToLibrary = true
         flushPlaytime()
         controllerManager.unregister()
         dismissSecondaryDisplay()
         sensorManager?.unregisterListener(this)
-        UNativeBridge.nativeStopGame()
+        try {
+            UNativeBridge.nativeStopGame()
+        } catch (_: Throwable) {}
     }
 
     private fun emitDrawerCommand(cmd: InGameMenuCommand) {
@@ -564,8 +590,11 @@ class GameActivity : ComponentActivity(), SensorEventListener {
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         if (drawerOpenState.value) {
-            val isGamepad = (event.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
-                (event.source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+            val src = event.source
+            val isGamepad = (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
+                (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+                (src and InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD ||
+                (src and InputDevice.SOURCE_CLASS_JOYSTICK) != 0
             if (isGamepad && event.action == MotionEvent.ACTION_MOVE) {
                 val axisX = event.getAxisValue(MotionEvent.AXIS_X)
                 val axisY = event.getAxisValue(MotionEvent.AXIS_Y)
@@ -576,20 +605,20 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                 val y = if (kotlin.math.abs(hatY) > kotlin.math.abs(axisY)) hatY else axisY
                 val maxAxis = maxOf(kotlin.math.abs(x), kotlin.math.abs(y))
 
-                if (maxAxis < 0.30f) {
+                if (maxAxis < 0.25f) {
                     lastDrawerStickCmd = null
                     drawerStickRepeating = false
                     return true
                 }
-                if (maxAxis < 0.65f && lastDrawerStickCmd == null) {
+                if (maxAxis < 0.55f && lastDrawerStickCmd == null) {
                     return true
                 }
 
                 val cmd = when {
-                    kotlin.math.abs(y) >= kotlin.math.abs(x) && y < -0.65f -> InGameMenuCommand.UP
-                    kotlin.math.abs(y) >= kotlin.math.abs(x) && y > 0.65f -> InGameMenuCommand.DOWN
-                    x < -0.65f -> InGameMenuCommand.LEFT
-                    x > 0.65f -> InGameMenuCommand.RIGHT
+                    kotlin.math.abs(y) >= kotlin.math.abs(x) && y < -0.55f -> InGameMenuCommand.UP
+                    kotlin.math.abs(y) >= kotlin.math.abs(x) && y > 0.55f -> InGameMenuCommand.DOWN
+                    x < -0.55f -> InGameMenuCommand.LEFT
+                    x > 0.55f -> InGameMenuCommand.RIGHT
                     else -> null
                 }
 
@@ -601,11 +630,11 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                             drawerStickRepeating = false
                             true
                         }
-                        !drawerStickRepeating && elapsed >= 340L -> {
+                        !drawerStickRepeating && elapsed >= 300L -> {
                             drawerStickRepeating = true
                             true
                         }
-                        drawerStickRepeating && elapsed >= 155L -> true
+                        drawerStickRepeating && elapsed >= 135L -> true
                         else -> false
                     }
                     if (shouldFire) {

@@ -25,6 +25,7 @@ import androidx.compose.material.icons.rounded.SdStorage
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -33,6 +34,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -89,6 +92,7 @@ fun BuildScreen(
     onChangeBuildLocationClick: () -> Unit = {},
     onRunBuild: (WuaGameEntry) -> Unit = {},
     onLaunchGame: (WuaGameEntry) -> Unit = {},
+    onOpenGamePage: (WuaGameEntry) -> Unit = {},
     onRefreshDiagnostics: () -> Unit = {},
     onShareLogsClick: (String?) -> Unit = {},
     onClearHistoryClick: () -> Unit = {}
@@ -97,6 +101,12 @@ fun BuildScreen(
     var section by remember { mutableStateOf(BuildTabSection.ACTIVE) }
     var wasBuilding by remember { mutableStateOf(isBuilding) }
     var showDiagnostics by remember { mutableStateOf(false) }
+    val initialFocus = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        withFrameNanos {}
+        runCatching { initialFocus.requestFocus() }
+    }
 
     // Pop into Active Build when compilation starts; smoothly move to History the instant it finishes!
     LaunchedEffect(isBuilding) {
@@ -127,7 +137,7 @@ fun BuildScreen(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(start = 12.dp, end = 24.dp, top = 4.dp, bottom = 14.dp),
+            .padding(horizontal = 24.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // Clean Top Section Bar: Active Build | History + Share Logs
@@ -141,6 +151,7 @@ fun BuildScreen(
                     text = if (isBuilding) "Active Build • Running" else BuildTabSection.ACTIVE.label,
                     selected = section == BuildTabSection.ACTIVE,
                     onClick = { section = BuildTabSection.ACTIVE },
+                    modifier = Modifier.focusRequester(initialFocus),
                     leadingIcon = {
                         Icon(Icons.Rounded.Memory, contentDescription = null, modifier = Modifier.size(16.dp))
                     }
@@ -402,6 +413,7 @@ fun BuildScreen(
                 history = buildHistory,
                 allGames = allGames,
                 onLaunchGame = onLaunchGame,
+                onOpenGamePage = onOpenGamePage,
                 onRebuildGame = { game ->
                     section = BuildTabSection.ACTIVE
                     onRunBuild(game)
@@ -472,6 +484,7 @@ private fun BuildHistorySection(
     history: List<BuildHistoryEntry>,
     allGames: List<WuaGameEntry>,
     onLaunchGame: (WuaGameEntry) -> Unit,
+    onOpenGamePage: (WuaGameEntry) -> Unit,
     onRebuildGame: (WuaGameEntry) -> Unit,
     onShareLogForTitle: (String) -> Unit,
     onClearHistory: () -> Unit
@@ -594,6 +607,11 @@ private fun BuildHistorySection(
                         )
                     }
                     if (matchingGame != null) {
+                        ConsoleSecondaryButton(
+                            text = "Profile",
+                            onClick = { onOpenGamePage(matchingGame) },
+                            leadingIcon = { Icon(Icons.Rounded.Tune, null, Modifier.size(14.dp)) }
+                        )
                         ConsoleSecondaryButton(
                             text = "Rebuild",
                             onClick = { onRebuildGame(matchingGame) },

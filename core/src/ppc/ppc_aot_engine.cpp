@@ -1069,7 +1069,7 @@ void PpcAotEngine::register_dynamic_import(uint32_t addr, const std::string& mod
 }
 
 VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMemory& mem, CafeOsRuntime& os,
-                                 uint64_t max_steps) {
+                                 uint64_t max_steps, const std::atomic<bool>* stop_flag) {
     ctx.pc = entry_addr;
     ctx.lr = RETURN_SENTINEL_LR;
     ctx.halted = false;
@@ -1078,9 +1078,13 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
     uint64_t steps = 0;
     uint32_t slice_steps = 0;
     while (steps < max_steps) {
-        // Handle thread exit / halt: if a worker thread exits, switch back to another runnable thread!
+        if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+            ctx.halted = true;
+            return VoidResult::ok();
+        }
+        // Handle thread exit / halt: if a worker thread exits cleanly (not fatal), switch back to another runnable thread!
         if (ctx.halted || ctx.pc == RETURN_SENTINEL_LR) {
-            if (os.has_other_runnable_threads() && os.schedule_next_thread(ctx, true)) {
+            if (!os.has_fatal_error() && os.has_other_runnable_threads() && os.schedule_next_thread(ctx, true)) {
                 slice_steps = 0;
                 continue;
             }
@@ -1170,10 +1174,58 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
         slice_steps++;
     }
 
+    if (os.has_fatal_error()) {
+        return VoidResult::err(os.fatal_error());
+    }
     if (steps >= max_steps && !ctx.halted && ctx.pc != RETURN_SENTINEL_LR) {
         return VoidResult::err("Execution reached step budget (" + std::to_string(max_steps) + ")");
     }
     return VoidResult::ok();
+}
+
+void PpcAotEngine::execute_callback(uint32_t entry_addr, PpcCpuState& sub_ctx, GuestMemory& mem, CafeOsRuntime& os,
+                                    uint64_t max_steps, const std::atomic<bool>* stop_flag) {
+    sub_ctx.pc = entry_addr;
+    sub_ctx.lr = RETURN_SENTINEL_LR;
+    sub_ctx.halted = false;
+    uint64_t steps = 0;
+    while (steps < max_steps && !sub_ctx.halted && sub_ctx.pc != RETURN_SENTINEL_LR) {
+        if (stop_flag && stop_flag->load(std::memory_order_relaxed)) break;
+        if (auto imp_it = imports_by_addr_.find(sub_ctx.pc); imp_it != imports_by_addr_.end()) {
+            os.call_hle(imp_it->second.module_name, imp_it->second.symbol_name, sub_ctx, mem);
+            sub_ctx.pc = sub_ctx.lr;
+            continue;
+        }
+        if (sub_ctx.pc == 0 || sub_ctx.pc < 0x01000000u) break;
+        PpcInsn in{};
+        bool found = false;
+        if (!funcs_.empty()) {
+            auto it = std::upper_bound(funcs_.begin(), funcs_.end(), sub_ctx.pc,
+                                       [](uint32_t pc_val, const CompiledFunc& f) { return pc_val < f.start_addr; });
+            if (it != funcs_.begin()) {
+                --it;
+                if (sub_ctx.pc >= it->start_addr && sub_ctx.pc < it->end_addr) {
+                    const size_t direct_idx = static_cast<size_t>((sub_ctx.pc - it->start_addr) >> 2);
+                    if (direct_idx < it->insns.size() && it->insns[direct_idx].addr == sub_ctx.pc) {
+                        in = it->insns[direct_idx];
+                        found = true;
+                    } else if (auto idx_it = it->addr_to_index.find(sub_ctx.pc); idx_it != it->addr_to_index.end()) {
+                        in = it->insns[idx_it->second];
+                        found = true;
+                    }
+                }
+            }
+        }
+        if (!found) {
+            if (!mem.translate(sub_ctx.pc, 4)) break;
+            in = decode_ppc(mem.read32(sub_ctx.pc), sub_ctx.pc);
+        }
+        uint32_t next_pc = sub_ctx.pc + 4;
+        bool returned = false;
+        exec_single(in, sub_ctx, mem, os, next_pc, returned);
+        sub_ctx.pc = next_pc;
+        steps++;
+    }
 }
 
 } // namespace unative

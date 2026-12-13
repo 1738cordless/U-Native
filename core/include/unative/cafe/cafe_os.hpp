@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -13,6 +15,7 @@
 
 namespace unative {
 
+class AudioBackend;
 class GuestMemory;
 class WuaArchive;
 
@@ -74,9 +77,12 @@ public:
 
     void attach_wua(const WuaArchive* archive) { wua_ = archive; }
     void attach_gx2(Gx2State* gx2) { gx2_ = gx2; }
+    void attach_audio(AudioBackend* audio) { audio_ = audio; }
     void set_trace_hle(bool enable) { trace_hle_ = enable; }
     using DynLoadRegistrar = std::function<uint32_t(const std::string& module_name, const std::string& symbol_name)>;
+    using GuestCallRunner = std::function<void(uint32_t fn_va, uint32_t r3, uint32_t r4, uint32_t r5, uint32_t r6)>;
     void set_dynload_registrar(DynLoadRegistrar reg) { dynload_registrar_ = std::move(reg); }
+    void set_guest_call_runner(GuestCallRunner runner) { guest_call_runner_ = std::move(runner); }
     void set_save_directory(std::string dir) { save_dir_ = std::move(dir); }
     void set_vpad_input(const VpadInputState& input);
 
@@ -98,12 +104,18 @@ public:
     [[nodiscard]] uint32_t active_thread_va() const noexcept { return active_thread_va_; }
 
     [[nodiscard]] const CafeDiagnosticCounters& diagnostics() const noexcept { return diag_; }
+    [[nodiscard]] bool has_fatal_error() const;
+    [[nodiscard]] std::string fatal_error() const;
+    [[nodiscard]] std::string last_os_report() const;
+    [[nodiscard]] std::vector<std::string> snapshot_os_reports() const;
+    [[nodiscard]] std::unordered_map<std::string, uint64_t> snapshot_missing_imports() const;
+    [[nodiscard]] std::vector<std::string> recent_hle_trace() const;
 
 private:
     using HleHandler = std::function<void(PpcCpuState&, GuestMemory&)>;
 
     struct OpenFileHandle {
-        std::vector<uint8_t> data;
+        std::shared_ptr<const std::vector<uint8_t>> data;
         size_t cursor = 0;
     };
 
@@ -116,6 +128,7 @@ private:
     };
 
     struct GuestThread {
+        enum class WaitKind : uint8_t { None, MessageQueue, Event, Semaphore, Cond, ThreadExit };
         uint32_t thread_va = 0;
         PpcCpuState ctx{};
         bool runnable = false;
@@ -123,18 +136,33 @@ private:
         uint32_t exit_code = 0;
         int32_t priority = 16;
         std::string name;
+        WaitKind wait_kind = WaitKind::None;
+        uint32_t wait_obj = 0;
+        uint32_t wait_aux = 0; // msg_va for MessageQueue, out_val_va for ThreadExit
     };
 
     const WuaArchive* wua_ = nullptr;
     Gx2State* gx2_ = nullptr;
+    AudioBackend* audio_ = nullptr;
     DynLoadRegistrar dynload_registrar_;
+    GuestCallRunner guest_call_runner_;
+    uint32_t ax_tv_final_mix_cb_ = 0;
+    uint32_t ax_mix_struct_va_ = 0;
+    uint32_t ax_ch_ptrs_va_ = 0;
+    uint32_t ax_ch_bufs_va_ = 0;
+    bool in_audio_callback_ = false;
     std::string save_dir_;
     VpadInputState vpad_{};
     uint32_t prev_buttons_ = 0;
     CafeDiagnosticCounters diag_{};
+    mutable std::mutex diag_mutex_;
+    mutable std::mutex input_mutex_;
+    std::string fatal_error_;
 
     std::unordered_map<std::string, HleHandler> handlers_;
+    std::unordered_map<std::string, std::shared_ptr<const std::vector<uint8_t>>> file_cache_;
     std::unordered_map<uint32_t, OpenFileHandle> open_files_;
+    std::deque<std::string> hle_trace_tail_;
     std::unordered_map<uint32_t, std::string> dynload_handles_;
     std::unordered_map<uint32_t, GuestHeap> heaps_;
     std::vector<GuestThread> threads_;
@@ -142,12 +170,13 @@ private:
     uint32_t active_thread_va_ = 0xE0001000u;
     bool yield_requested_ = false;
     std::unordered_map<uint32_t, std::deque<std::array<uint32_t, 4>>> msg_queues_;
-    std::unordered_map<uint32_t, bool> events_;
+    std::unordered_map<uint32_t, std::pair<bool, bool>> events_; // {signaled, auto_reset}
     std::unordered_map<uint32_t, int32_t> semaphores_;
 
     GuestHeap& get_or_init_heap(uint32_t handle);
     uint32_t heap_alloc(uint32_t handle, uint32_t size, int32_t align_signed);
     uint32_t heap_allocatable(uint32_t handle, uint32_t align);
+    std::shared_ptr<const std::vector<uint8_t>> load_virtual_file_cached(const std::string& raw_path, std::string* out_virt = nullptr);
     uint32_t next_fd_ = 1;
     uint32_t next_dynload_handle_ = 0xDEAD0001u;
     uint32_t gx2r_alloc_fn_ = 0;

@@ -35,6 +35,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
@@ -53,8 +54,8 @@ import org.unative.app.ui.theme.UNativeCyan
 import org.unative.app.ui.theme.UNativeCyanGlow
 
 /**
- * Single shared breathing phase (0f..1f) driven once at the root and read ONLY in the GPU draw phase.
- * Gives a silky 60/120fps breathing cyan cursor outline with zero per-tile recomposition cost on handhelds.
+ * Single root-driven breathing phase (0f..1f) read strictly inside drawWithContent.
+ * Zero per-tile recomposition cost on handhelds — locked 60/120fps breathing cyan cursor.
  */
 val LocalCursorBreath = staticCompositionLocalOf<State<Float>> {
     mutableFloatStateOf(0.5f)
@@ -67,7 +68,7 @@ fun ProvideCursorBreath(content: @Composable () -> Unit) {
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1550, easing = FastOutSlowInEasing),
+            animation = tween(durationMillis = 1500, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
         label = "cursorBreathPhase"
@@ -76,12 +77,94 @@ fun ProvideCursorBreath(content: @Composable () -> Unit) {
 }
 
 /**
- * Handheld-optimized console focus modifier with a clean breathing cyan outline
- * and GPU-accelerated spring lift (`graphicsLayer`). Zero layout thrashing on focus changes.
+ * Shared GPU draw helper that renders a clean, unmistakable breathing cyan outline ON TOP
+ * of any focused tile, top-bar icon, button, or row — impossible to clip or paint over.
+ */
+fun ContentDrawScope.drawBreathingCyanOutline(
+    cornerRadiusPx: Float,
+    primaryColor: Color,
+    breath: Float,
+    strong: Boolean = true
+) {
+    val cr = CornerRadius(cornerRadiusPx, cornerRadiusPx)
+    val outerSpread = (3.4f + breath * 2.8f).dp.toPx()
+    val strokeColor = lerp(primaryColor, UNativeCyanGlow, breath * 0.65f)
+    val outerAlpha = if (strong) 0.22f + breath * 0.20f else 0.14f + breath * 0.12f
+
+    // Soft outer breathing cyan halo
+    drawRoundRect(
+        color = primaryColor.copy(alpha = outerAlpha),
+        topLeft = Offset(-outerSpread, -outerSpread),
+        size = Size(size.width + outerSpread * 2f, size.height + outerSpread * 2f),
+        cornerRadius = CornerRadius(cr.x + outerSpread, cr.y + outerSpread),
+        style = Stroke(width = (3.6f + breath * 1.4f).dp.toPx())
+    )
+    // Crisp primary breathing cyan outline around the perimeter
+    drawRoundRect(
+        color = strokeColor.copy(alpha = 0.90f + breath * 0.10f),
+        topLeft = Offset(-0.6.dp.toPx(), -0.6.dp.toPx()),
+        size = Size(size.width + 1.2.dp.toPx(), size.height + 1.2.dp.toPx()),
+        cornerRadius = CornerRadius(cr.x + 0.6.dp.toPx(), cr.y + 0.6.dp.toPx()),
+        style = Stroke(width = 3.2.dp.toPx())
+    )
+}
+
+/**
+ * Explicit deterministic breathing cursor modifier (used by the Library Home grid & top bar
+ * where navigation state is managed deterministically with zero Android focus-search flakiness).
+ */
+fun Modifier.explicitBreathingCursor(
+    active: Boolean,
+    cornerRadius: Dp = 15.dp,
+    scaleWhenActive: Float = 1.04f,
+    subtleSelectedOutline: Boolean = false
+): Modifier = composed {
+    val palette = LocalUNativeColors.current
+    val breathState = LocalCursorBreath.current
+    val scale by animateFloatAsState(
+        targetValue = if (active) scaleWhenActive else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "explicitCursorScale"
+    )
+
+    this
+        .graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+            clip = false
+        }
+        .drawWithContent {
+            drawContent()
+            if (active) {
+                drawBreathingCyanOutline(
+                    cornerRadiusPx = cornerRadius.toPx(),
+                    primaryColor = palette.focusRingPrimary,
+                    breath = breathState.value,
+                    strong = true
+                )
+            } else if (subtleSelectedOutline) {
+                val cr = CornerRadius(cornerRadius.toPx(), cornerRadius.toPx())
+                drawRoundRect(
+                    color = palette.focusRingPrimary.copy(alpha = 0.45f),
+                    topLeft = Offset.Zero,
+                    size = size,
+                    cornerRadius = cr,
+                    style = Stroke(width = 2.dp.toPx())
+                )
+            }
+        }
+}
+
+/**
+ * Standard Compose-focusable console modifier (used in Settings, Builds, Setup, and Dialogs).
+ * Draws the breathing cyan outline ON TOP of content so it is never hidden or clipped.
  */
 fun Modifier.consoleFocusable(
     cornerRadius: Dp = 14.dp,
-    scaleOnFocus: Float = 1.03f,
+    scaleOnFocus: Float = 1.028f,
     enabled: Boolean = true,
     isSelected: Boolean = false,
     breatheWhenSelected: Boolean = false,
@@ -92,10 +175,10 @@ fun Modifier.consoleFocusable(
     val breathState = LocalCursorBreath.current
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
-    val showBreathingCursor = isFocused || (breatheWhenSelected && isSelected)
+    val showBreathing = isFocused || (breatheWhenSelected && isSelected)
 
     val scale by animateFloatAsState(
-        targetValue = if (isFocused) scaleOnFocus else if (breatheWhenSelected && isSelected) 1.02f else 1f,
+        targetValue = if (isFocused) scaleOnFocus else if (breatheWhenSelected && isSelected) 1.015f else 1f,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioNoBouncy,
             stiffness = Spring.StiffnessMediumLow
@@ -129,38 +212,22 @@ fun Modifier.consoleFocusable(
             }
         }
         .drawWithContent {
-            // Draw the tile/button content FIRST, then draw the breathing cyan cursor ON TOP so it is NEVER covered!
             drawContent()
-            val cr = CornerRadius(cornerRadius.toPx(), cornerRadius.toPx())
-            if (showBreathingCursor) {
-                val b = breathState.value
-                val outerSpread = (3.5f + b * 3.0f).dp.toPx()
-                val strokeColor = lerp(palette.focusRingPrimary, UNativeCyanGlow, b * 0.65f)
-                val outerAlpha = if (isFocused) 0.24f + b * 0.20f else 0.16f + b * 0.14f
-
-                // Soft breathing cyan outer halo
-                drawRoundRect(
-                    color = palette.focusRingPrimary.copy(alpha = outerAlpha),
-                    topLeft = Offset(-outerSpread, -outerSpread),
-                    size = Size(size.width + outerSpread * 2f, size.height + outerSpread * 2f),
-                    cornerRadius = CornerRadius(cr.x + outerSpread, cr.y + outerSpread),
-                    style = Stroke(width = (3.5f + b * 1.5f).dp.toPx())
-                )
-                // Crisp, unmistakable breathing cyan outline around the perimeter
-                drawRoundRect(
-                    color = strokeColor.copy(alpha = 0.90f + b * 0.10f),
-                    topLeft = Offset(-0.8.dp.toPx(), -0.8.dp.toPx()),
-                    size = Size(size.width + 1.6.dp.toPx(), size.height + 1.6.dp.toPx()),
-                    cornerRadius = CornerRadius(cr.x + 0.8.dp.toPx(), cr.y + 0.8.dp.toPx()),
-                    style = Stroke(width = 3.2.dp.toPx())
+            if (showBreathing) {
+                drawBreathingCyanOutline(
+                    cornerRadiusPx = cornerRadius.toPx(),
+                    primaryColor = palette.focusRingPrimary,
+                    breath = breathState.value,
+                    strong = isFocused
                 )
             } else if (isSelected) {
+                val cr = CornerRadius(cornerRadius.toPx(), cornerRadius.toPx())
                 drawRoundRect(
-                    color = palette.focusRingPrimary.copy(alpha = 0.72f),
+                    color = palette.focusRingPrimary.copy(alpha = 0.65f),
                     topLeft = Offset.Zero,
                     size = size,
                     cornerRadius = cr,
-                    style = Stroke(width = 2.2.dp.toPx())
+                    style = Stroke(width = 2.dp.toPx())
                 )
             }
         }
@@ -179,21 +246,21 @@ fun Modifier.consoleFocusable(
 }
 
 /**
- * Calm, handheld-optimized slow-drifting dot backdrop.
- * Single GPU canvas pass with zero blur shaders or heavy allocations.
+ * Main-reference-faithful soft circular polka-dot ceramic backdrop with a calm, slow drift.
+ * Single GPU Canvas draw — feather-light for Android handhelds.
  */
 @Composable
 fun HorizonBackdrop(modifier: Modifier = Modifier) {
     val palette = LocalUNativeColors.current
-    val infinite = rememberInfiniteTransition(label = "chillDots")
+    val infinite = rememberInfiniteTransition(label = "softDots")
     val drift = infinite.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 24_000, easing = LinearEasing),
+            animation = tween(durationMillis = 28_000, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
-        label = "dotDrift"
+        label = "softDotDrift"
     )
 
     Canvas(modifier = modifier.fillMaxSize()) {
@@ -203,30 +270,31 @@ fun HorizonBackdrop(modifier: Modifier = Modifier) {
             )
         )
 
-        val step = 28.dp.toPx()
-        val dotRadius = 1.25.dp.toPx()
+        // Signature soft circular dot pattern modeled directly on main reference
+        val spacing = 22.dp.toPx()
+        val radius = 5.2.dp.toPx()
         val d = drift.value
-        val offsetX = d * step
-        val offsetY = d * step * 0.5f
+        val dx = d * spacing
+        val dy = d * spacing * 0.5f
 
-        var y = -step + offsetY
-        while (y < size.height + step) {
-            var x = -step + offsetX
-            while (x < size.width + step) {
+        var y = -spacing + dy
+        while (y < size.height + spacing) {
+            var x = -spacing + dx
+            while (x < size.width + spacing) {
                 drawCircle(
                     color = palette.backdropDotColor,
-                    radius = dotRadius,
+                    radius = radius,
                     center = Offset(x, y)
                 )
-                x += step
+                x += spacing
             }
-            y += step
+            y += spacing
         }
     }
 }
 
 /**
- * Clean matte ceramic surface card with subtle elevation and 1dp hairline border.
+ * Clean matte ceramic card with crisp 1dp border and soft shadow.
  */
 @Composable
 fun ConsoleGlassCard(
@@ -256,9 +324,6 @@ fun ConsoleGlassCard(
     )
 }
 
-/**
- * Crisp solid primary action button with guaranteed minimum height.
- */
 @Composable
 fun ConsolePrimaryButton(
     text: String,
@@ -305,9 +370,6 @@ fun ConsolePrimaryButton(
     }
 }
 
-/**
- * Clean secondary surface button with matching height and hairline border.
- */
 @Composable
 fun ConsoleSecondaryButton(
     text: String,
@@ -365,9 +427,6 @@ fun ConsoleSecondaryButton(
     }
 }
 
-/**
- * Compact status pill for build readiness, updates, DLC, or version tags.
- */
 @Composable
 fun ConsoleStatusPill(
     text: String,

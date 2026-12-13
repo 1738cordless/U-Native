@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <unordered_map>
@@ -44,9 +45,15 @@ public:
     void register_dynamic_import(uint32_t addr, const std::string& module_name,
                                  const std::string& symbol_name);
 
-    // Executes starting at entry_addr until guest returns to sentinel LR (0xFFFFFFFC) or hits max_steps.
+    // Executes starting at entry_addr until guest returns to sentinel LR (0xFFFFFFFC), hits max_steps, or stop_flag is set.
     VoidResult execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMemory& mem, CafeOsRuntime& os,
-                       uint64_t max_steps = 10'000'000);
+                       uint64_t max_steps = 10'000'000,
+                       const std::atomic<bool>* stop_flag = nullptr);
+
+    // Runs a single guest function callback (e.g., AXDeviceFinalMixCallback) synchronously on a dedicated
+    // sub-context without altering the cooperative Cafe OS thread table.
+    void execute_callback(uint32_t entry_addr, PpcCpuState& sub_ctx, GuestMemory& mem, CafeOsRuntime& os,
+                          uint64_t max_steps, const std::atomic<bool>* stop_flag = nullptr);
 
     [[nodiscard]] const AotCompilationReport& last_report() const noexcept { return report_; }
 

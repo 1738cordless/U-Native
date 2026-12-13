@@ -16,12 +16,31 @@ namespace {
 constexpr const char* LOG_TAG = "UNative";
 
 std::mutex g_session_mutex;
-std::unique_ptr<unative::UNativeSession> g_session;
+std::shared_ptr<unative::UNativeSession> g_session;
 std::thread g_game_thread;
 ANativeWindow* g_window = nullptr;
 std::atomic<bool> g_runtime_running{false};
 std::mutex g_status_mutex;
 std::string g_runtime_status_msg = "Idle";
+
+// Must be called with g_session_mutex held!
+// Always stops and joins the game thread BEFORE shutting down Vulkan or destroying g_session.
+void stop_game_thread_locked() {
+    if (g_session) {
+        g_session->request_stop();
+    }
+    if (g_game_thread.joinable()) {
+        g_game_thread.join();
+    }
+    g_runtime_running.store(false);
+    if (g_session) {
+        g_session->detach_graphics();
+    }
+    if (g_window) {
+        ANativeWindow_release(g_window);
+        g_window = nullptr;
+    }
+}
 
 std::string jstring_to_std(JNIEnv* env, jstring s) {
     if (!s) return {};
@@ -169,10 +188,10 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeBuildGame(JNIEnv* env, job
     const std::string path = jstring_to_std(env, jpath);
 
     std::lock_guard<std::mutex> lock(g_session_mutex);
-    if (g_session) g_session->request_stop();
-    if (g_game_thread.joinable()) g_game_thread.join();
+    stop_game_thread_locked();
 
-    g_session = std::make_unique<unative::UNativeSession>();
+    g_session.reset();
+    g_session = std::make_shared<unative::UNativeSession>();
     auto res = g_session->load_and_compile_wua(path);
     if (!res) {
         const std::string err = "{\"ok\":false,\"error\":\"" + escape_json(res.error_message) + "\"}";
@@ -188,10 +207,10 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeBuildGameFd(JNIEnv* env, j
     const std::string name = jstring_to_std(env, jname);
 
     std::lock_guard<std::mutex> lock(g_session_mutex);
-    if (g_session) g_session->request_stop();
-    if (g_game_thread.joinable()) g_game_thread.join();
+    stop_game_thread_locked();
 
-    g_session = std::make_unique<unative::UNativeSession>();
+    g_session.reset();
+    g_session = std::make_shared<unative::UNativeSession>();
     auto res = g_session->load_and_compile_wua_fd(static_cast<int>(fd), name);
     if (!res) {
         const std::string err = "{\"ok\":false,\"error\":\"" + escape_json(res.error_message) + "\"}";
@@ -210,10 +229,9 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeStartWithSurface(
     std::lock_guard<std::mutex> lock(g_session_mutex);
     if (!g_session) return JNI_FALSE;
 
-    if (g_window) {
-        ANativeWindow_release(g_window);
-        g_window = nullptr;
-    }
+    // CRITICAL: Always stop & join any running game thread BEFORE recreating Vulkan swapchain/surface!
+    stop_game_thread_locked();
+
     if (surface) {
         g_window = ANativeWindow_fromSurface(env, surface);
     }
@@ -239,25 +257,21 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeStartWithSurface(
     }
     g_session->present_initial_frame();
 
-    if (g_game_thread.joinable()) {
-        g_session->request_stop();
-        g_game_thread.join();
-    }
-
     {
         std::lock_guard<std::mutex> sl(g_status_mutex);
         g_runtime_status_msg = "Booting Wii U title...";
     }
+    auto session_ref = g_session;
     g_runtime_running.store(true);
-    g_game_thread = std::thread([] {
-        if (g_session) {
-            auto run_res = g_session->run(UINT64_MAX);
+    g_game_thread = std::thread([session_ref] {
+        if (session_ref) {
+            auto run_res = session_ref->run(UINT64_MAX);
             std::lock_guard<std::mutex> sl(g_status_mutex);
             if (!run_res) {
                 unative::Logger::warn("Runtime", "Execution stopped: " + run_res.error_message);
                 g_runtime_status_msg = run_res.error_message;
             } else {
-                g_runtime_status_msg = "Execution completed cleanly";
+                g_runtime_status_msg = "Stopped";
             }
         }
         g_runtime_running.store(false);
@@ -268,24 +282,19 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeStartWithSurface(
 JNIEXPORT void JNICALL
 Java_org_unative_app_nativebridge_UNativeBridge_nativeStopGame(JNIEnv*, jobject) {
     std::lock_guard<std::mutex> lock(g_session_mutex);
-    if (g_session) {
-        g_session->request_stop();
-    }
-    if (g_game_thread.joinable()) {
-        g_game_thread.join();
-    }
-    g_runtime_running.store(false);
-    if (g_window) {
-        ANativeWindow_release(g_window);
-        g_window = nullptr;
-    }
+    stop_game_thread_locked();
 }
 
 JNIEXPORT void JNICALL
 Java_org_unative_app_nativebridge_UNativeBridge_nativeUpdateInput(
     JNIEnv*, jobject, jint buttons, jfloat lx, jfloat ly, jfloat rx, jfloat ry,
     jboolean touchActive, jint touchX, jint touchY, jfloat gx, jfloat gy, jfloat gz) {
-    if (!g_session) return;
+    std::shared_ptr<unative::UNativeSession> session_ref;
+    {
+        std::unique_lock<std::mutex> lock(g_session_mutex, std::try_to_lock);
+        if (!lock.owns_lock() || !g_session) return;
+        session_ref = g_session;
+    }
     unative::VpadInputState st{};
     st.buttons_held = static_cast<uint32_t>(buttons);
     st.left_stick_x = lx;
@@ -298,7 +307,7 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeUpdateInput(
     st.gyro_x = gx;
     st.gyro_y = gy;
     st.gyro_z = gz;
-    g_session->update_input(st);
+    session_ref->update_input(st);
 }
 
 JNIEXPORT jstring JNICALL
@@ -308,24 +317,27 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeGetRuntimeStatusJson(JNIEn
         std::lock_guard<std::mutex> sl(g_status_mutex);
         status_msg = g_runtime_status_msg;
     }
+    std::shared_ptr<unative::UNativeSession> session_ref;
+    {
+        std::unique_lock<std::mutex> lock(g_session_mutex, std::try_to_lock);
+        if (lock.owns_lock()) session_ref = g_session;
+    }
     const bool running = g_runtime_running.load();
     uint64_t insns = 0, hle = 0, frames = 0, draws = 0, shaders = 0, fs_reads = 0;
     bool halted = false;
     std::string gpu = "Initializing Vulkan...";
     std::string last_report;
-    if (g_session) {
-        insns = g_session->cpu().instructions_executed;
-        halted = g_session->cpu().halted;
-        const auto& diag = g_session->cafe_os().diagnostics();
+    if (session_ref) {
+        insns = session_ref->cpu().instructions_executed;
+        halted = session_ref->cpu().halted;
+        const auto& diag = session_ref->cafe_os().diagnostics();
         hle = diag.total_hle_calls;
         frames = diag.gx2_swaps;
         fs_reads = diag.fs_reads;
-        draws = g_session->gx2().stats().draw_calls;
-        shaders = g_session->gx2().stats().shader_compilations;
-        gpu = g_session->vulkan().device_name();
-        if (!diag.os_reports.empty()) {
-            last_report = diag.os_reports.back();
-        }
+        draws = session_ref->gx2().stats().draw_calls;
+        shaders = session_ref->gx2().stats().shader_compilations;
+        gpu = session_ref->vulkan().device_name();
+        last_report = session_ref->cafe_os().last_os_report();
     }
     std::ostringstream js;
     js << "{"

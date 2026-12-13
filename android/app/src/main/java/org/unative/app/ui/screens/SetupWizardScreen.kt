@@ -7,6 +7,8 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -23,11 +25,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -39,11 +37,9 @@ import org.unative.app.R
 import org.unative.app.model.AppThemeMode
 import org.unative.app.storage.StorageManager
 import org.unative.app.storage.StorageVolumeOption
-import org.unative.app.ui.components.ConsolePrimaryButton
-import org.unative.app.ui.components.ConsoleSecondaryButton
 import org.unative.app.ui.components.ConsoleStatusPill
 import org.unative.app.ui.components.ThemePreviewCard
-import org.unative.app.ui.components.consoleFocusable
+import org.unative.app.ui.components.explicitBreathingCursor
 import org.unative.app.ui.theme.LocalUNativeColors
 import org.unative.app.ui.theme.UNativeAccentGreen
 
@@ -56,6 +52,29 @@ enum class SetupStep(val title: String) {
     GAME_FOLDER("Game Folder")
 }
 
+/**
+ * Deterministic Setup Wizard controller navigation commands routed directly from MainActivity.
+ * Works immediately on frame 1 with zero Android Touch-Mode dead presses!
+ */
+enum class SetupNavCommand {
+    UP, DOWN, LEFT, RIGHT, CONFIRM, BACK
+}
+
+data class SetupNavEvent(
+    val command: SetupNavCommand,
+    val seq: Long
+)
+
+// Explicit cursor targets across the 3 setup steps
+private const val FOCUS_FOOTER_LEFT = 100   // Skip / Back
+private const val FOCUS_FOOTER_RIGHT = 101  // Next / Finish
+private const val FOCUS_THEME_LIGHT = 200
+private const val FOCUS_THEME_DARK = 201
+private const val FOCUS_THEME_SYSTEM = 202
+private const val FOCUS_PICK_FOLDER = 300
+private const val FOCUS_VOL_0 = 310
+private const val FOCUS_VOL_1 = 311
+
 @Composable
 fun SetupWizardScreen(
     currentThemeMode: AppThemeMode,
@@ -65,31 +84,127 @@ fun SetupWizardScreen(
     selectedStorageVolumeId: String,
     controllerConnected: Boolean,
     showControllerHints: Boolean = false,
+    navEvent: SetupNavEvent? = null,
     onSelectTheme: (AppThemeMode) -> Unit,
     onSelectGameFolder: () -> Unit,
     onRemoveGameFolder: (String) -> Unit,
     onSelectStorageVolume: (String) -> Unit,
-    onCompleteSetup: () -> Unit
+    onCompleteSetup: () -> Unit,
+    onBackAtFirstStep: () -> Unit = {}
 ) {
     val palette = LocalUNativeColors.current
     val steps = remember { SetupStep.entries }
     var stepIndex by remember { mutableIntStateOf(0) }
     val currentStep = steps[stepIndex]
 
+    // Deterministic active focus target — ALWAYS visibly highlighted from frame 1!
+    var focusTarget by remember { mutableIntStateOf(FOCUS_FOOTER_RIGHT) }
+
+    // Set sensible initial cursor target whenever the step changes
+    LaunchedEffect(stepIndex) {
+        focusTarget = when (steps[stepIndex]) {
+            SetupStep.WELCOME -> FOCUS_FOOTER_RIGHT
+            SetupStep.THEME -> when (currentThemeMode) {
+                AppThemeMode.DARK -> FOCUS_THEME_DARK
+                AppThemeMode.SYSTEM -> FOCUS_THEME_SYSTEM
+                else -> FOCUS_THEME_LIGHT
+            }
+            SetupStep.GAME_FOLDER -> FOCUS_PICK_FOLDER
+        }
+    }
+
+    val curStep by rememberUpdatedState(currentStep)
+    val curVolumes by rememberUpdatedState(storageVolumes)
+
+    // Deterministic controller handling for all Setup steps
+    LaunchedEffect(navEvent?.seq) {
+        val ev = navEvent ?: return@LaunchedEffect
+        val hasMultiVols = curVolumes.size > 1
+        when (ev.command) {
+            SetupNavCommand.BACK -> {
+                if (stepIndex > 0) stepIndex -= 1 else onBackAtFirstStep()
+            }
+            SetupNavCommand.LEFT -> {
+                focusTarget = when (focusTarget) {
+                    FOCUS_FOOTER_RIGHT -> FOCUS_FOOTER_LEFT
+                    FOCUS_THEME_DARK -> FOCUS_THEME_LIGHT
+                    FOCUS_VOL_1 -> FOCUS_VOL_0
+                    else -> focusTarget
+                }
+            }
+            SetupNavCommand.RIGHT -> {
+                focusTarget = when (focusTarget) {
+                    FOCUS_FOOTER_LEFT -> FOCUS_FOOTER_RIGHT
+                    FOCUS_THEME_LIGHT -> FOCUS_THEME_DARK
+                    FOCUS_VOL_0 -> if (hasMultiVols) FOCUS_VOL_1 else FOCUS_VOL_0
+                    else -> focusTarget
+                }
+            }
+            SetupNavCommand.UP -> {
+                focusTarget = when (curStep) {
+                    SetupStep.WELCOME -> focusTarget
+                    SetupStep.THEME -> when (focusTarget) {
+                        FOCUS_FOOTER_LEFT -> FOCUS_THEME_SYSTEM
+                        FOCUS_FOOTER_RIGHT -> FOCUS_THEME_SYSTEM
+                        FOCUS_THEME_SYSTEM -> if (currentThemeMode == AppThemeMode.DARK) FOCUS_THEME_DARK else FOCUS_THEME_LIGHT
+                        else -> focusTarget
+                    }
+                    SetupStep.GAME_FOLDER -> when (focusTarget) {
+                        FOCUS_FOOTER_LEFT, FOCUS_FOOTER_RIGHT -> if (hasMultiVols) FOCUS_VOL_0 else FOCUS_PICK_FOLDER
+                        FOCUS_VOL_0, FOCUS_VOL_1 -> FOCUS_PICK_FOLDER
+                        else -> focusTarget
+                    }
+                }
+            }
+            SetupNavCommand.DOWN -> {
+                focusTarget = when (curStep) {
+                    SetupStep.WELCOME -> focusTarget
+                    SetupStep.THEME -> when (focusTarget) {
+                        FOCUS_THEME_LIGHT, FOCUS_THEME_DARK -> FOCUS_THEME_SYSTEM
+                        FOCUS_THEME_SYSTEM -> FOCUS_FOOTER_RIGHT
+                        else -> focusTarget
+                    }
+                    SetupStep.GAME_FOLDER -> when (focusTarget) {
+                        FOCUS_PICK_FOLDER -> if (hasMultiVols) FOCUS_VOL_0 else FOCUS_FOOTER_RIGHT
+                        FOCUS_VOL_0, FOCUS_VOL_1 -> FOCUS_FOOTER_RIGHT
+                        else -> focusTarget
+                    }
+                }
+            }
+            SetupNavCommand.CONFIRM -> {
+                when (focusTarget) {
+                    FOCUS_FOOTER_LEFT -> {
+                        if (stepIndex == 0) onCompleteSetup() else stepIndex -= 1
+                    }
+                    FOCUS_FOOTER_RIGHT -> {
+                        if (stepIndex < steps.lastIndex) stepIndex += 1 else onCompleteSetup()
+                    }
+                    FOCUS_THEME_LIGHT -> {
+                        onSelectTheme(AppThemeMode.LIGHT)
+                        focusTarget = FOCUS_FOOTER_RIGHT
+                    }
+                    FOCUS_THEME_DARK -> {
+                        onSelectTheme(AppThemeMode.DARK)
+                        focusTarget = FOCUS_FOOTER_RIGHT
+                    }
+                    FOCUS_THEME_SYSTEM -> {
+                        onSelectTheme(AppThemeMode.SYSTEM)
+                        focusTarget = FOCUS_FOOTER_RIGHT
+                    }
+                    FOCUS_PICK_FOLDER -> onSelectGameFolder()
+                    FOCUS_VOL_0 -> curVolumes.getOrNull(0)?.let { onSelectStorageVolume(it.id) }
+                    FOCUS_VOL_1 -> curVolumes.getOrNull(1)?.let { onSelectStorageVolume(it.id) }
+                }
+            }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .displayCutoutPadding()
-            .onPreviewKeyEvent { ev ->
-                if (ev.type == KeyEventType.KeyDown && ev.key == Key.ButtonB && stepIndex > 0) {
-                    stepIndex -= 1
-                    true
-                } else {
-                    false
-                }
-            }
     ) {
-        // 1. Fixed Minimal Header (always visible, compact)
+        // 1. Fixed Minimal Header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -117,7 +232,6 @@ fun SetupWizardScreen(
                 )
             }
 
-            // Clean step dots + label
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -147,7 +261,7 @@ fun SetupWizardScreen(
 
         HorizontalDivider(color = palette.divider)
 
-        // 2. Flexible Scrollable Center Stage (weight(1f) guarantees footer NEVER clips or disappears!)
+        // 2. Flexible Scrollable Center Stage
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -172,16 +286,31 @@ fun SetupWizardScreen(
                         SetupStep.WELCOME -> WelcomeStepContent()
                         SetupStep.THEME -> ThemeStepContent(
                             currentThemeMode = currentThemeMode,
-                            onSelectTheme = onSelectTheme
+                            focusTarget = focusTarget,
+                            onSelectTheme = { mode ->
+                                onSelectTheme(mode)
+                                focusTarget = when (mode) {
+                                    AppThemeMode.LIGHT -> FOCUS_THEME_LIGHT
+                                    AppThemeMode.DARK -> FOCUS_THEME_DARK
+                                    AppThemeMode.SYSTEM -> FOCUS_THEME_SYSTEM
+                                }
+                            }
                         )
                         SetupStep.GAME_FOLDER -> GameFolderStepContent(
                             gameFolderUris = gameFolderUris,
                             discoveredGameCount = discoveredGameCount,
                             storageVolumes = storageVolumes,
                             selectedStorageVolumeId = selectedStorageVolumeId,
-                            onSelectGameFolder = onSelectGameFolder,
+                            focusTarget = focusTarget,
+                            onSelectGameFolder = {
+                                focusTarget = FOCUS_PICK_FOLDER
+                                onSelectGameFolder()
+                            },
                             onRemoveGameFolder = onRemoveGameFolder,
-                            onSelectStorageVolume = onSelectStorageVolume
+                            onSelectStorageVolume = { idx, volId ->
+                                focusTarget = if (idx == 0) FOCUS_VOL_0 else FOCUS_VOL_1
+                                onSelectStorageVolume(volId)
+                            }
                         )
                     }
                 }
@@ -190,7 +319,7 @@ fun SetupWizardScreen(
 
         HorizontalDivider(color = palette.divider)
 
-        // 3. Pinned Bottom Navigation Footer — Equal-sized, clearly labeled buttons!
+        // 3. Pinned Equal-Sized Footer Buttons with live breathing cyan cursor
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -199,9 +328,12 @@ fun SetupWizardScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            ConsoleSecondaryButton(
+            SetupPillButton(
                 text = if (stepIndex == 0) "Skip" else "Back",
+                isPrimary = false,
+                focused = focusTarget == FOCUS_FOOTER_LEFT,
                 onClick = {
+                    focusTarget = FOCUS_FOOTER_LEFT
                     if (stepIndex == 0) onCompleteSetup() else stepIndex -= 1
                 },
                 modifier = Modifier
@@ -217,11 +349,13 @@ fun SetupWizardScreen(
                 )
             }
 
-            ConsolePrimaryButton(
+            SetupPillButton(
                 text = if (stepIndex < steps.lastIndex) "Next" else "Finish",
-                accentStart = if (stepIndex == steps.lastIndex) UNativeAccentGreen else palette.accentPrimary,
-                accentEnd = if (stepIndex == steps.lastIndex) UNativeAccentGreen else palette.accentPrimary,
+                isPrimary = true,
+                primaryColor = if (stepIndex == steps.lastIndex) UNativeAccentGreen else palette.accentPrimary,
+                focused = focusTarget == FOCUS_FOOTER_RIGHT,
                 onClick = {
+                    focusTarget = FOCUS_FOOTER_RIGHT
                     if (stepIndex < steps.lastIndex) stepIndex += 1 else onCompleteSetup()
                 },
                 modifier = Modifier
@@ -229,6 +363,73 @@ fun SetupWizardScreen(
                     .height(44.dp)
             )
         }
+    }
+}
+
+@Composable
+private fun SetupPillButton(
+    text: String,
+    isPrimary: Boolean,
+    focused: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    primaryColor: Color = LocalUNativeColors.current.accentPrimary,
+    selected: Boolean = false,
+    leadingIcon: (@Composable () -> Unit)? = null
+) {
+    val palette = LocalUNativeColors.current
+    val shape = RoundedCornerShape(12.dp)
+    val bg = when {
+        isPrimary -> primaryColor
+        selected -> palette.accentPrimary.copy(alpha = if (palette.isDark) 0.22f else 0.12f)
+        else -> palette.pillBackground
+    }
+    val fg = when {
+        isPrimary -> Color.White
+        selected -> palette.accentPrimary
+        else -> palette.textPrimary
+    }
+
+    Row(
+        modifier = modifier
+            .defaultMinSize(minHeight = 42.dp)
+            .explicitBreathingCursor(
+                active = focused,
+                cornerRadius = 12.dp,
+                scaleWhenActive = 1.035f
+            )
+            .clip(shape)
+            .background(bg)
+            .then(
+                if (!isPrimary) {
+                    Modifier.border(
+                        1.dp,
+                        if (selected) palette.accentPrimary.copy(alpha = 0.7f) else palette.glassBorder,
+                        shape
+                    )
+                } else Modifier
+            )
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 16.dp, vertical = 9.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (leadingIcon != null) {
+            leadingIcon()
+            Spacer(Modifier.width(7.dp))
+        }
+        Text(
+            text = text,
+            color = fg,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 
@@ -273,6 +474,7 @@ private fun WelcomeStepContent() {
 @Composable
 private fun ThemeStepContent(
     currentThemeMode: AppThemeMode,
+    focusTarget: Int,
     onSelectTheme: (AppThemeMode) -> Unit
 ) {
     val palette = LocalUNativeColors.current
@@ -290,30 +492,56 @@ private fun ThemeStepContent(
         )
 
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            ThemePreviewCard(
-                mode = AppThemeMode.LIGHT,
-                title = "Light",
-                subtitle = "Classic Pearl",
-                selected = currentThemeMode == AppThemeMode.LIGHT,
-                onClick = { onSelectTheme(AppThemeMode.LIGHT) },
-                modifier = Modifier.weight(1f)
-            )
-            ThemePreviewCard(
-                mode = AppThemeMode.DARK,
-                title = "Dark",
-                subtitle = "Midnight Slate",
-                selected = currentThemeMode == AppThemeMode.DARK,
-                onClick = { onSelectTheme(AppThemeMode.DARK) },
-                modifier = Modifier.weight(1f)
-            )
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .explicitBreathingCursor(
+                        active = focusTarget == FOCUS_THEME_LIGHT,
+                        cornerRadius = 16.dp,
+                        scaleWhenActive = 1.03f
+                    )
+            ) {
+                ThemePreviewCard(
+                    mode = AppThemeMode.LIGHT,
+                    title = "Light",
+                    subtitle = "Classic Pearl",
+                    selected = currentThemeMode == AppThemeMode.LIGHT,
+                    onClick = { onSelectTheme(AppThemeMode.LIGHT) },
+                    modifier = Modifier.fillMaxWidth(),
+                    externalFocusControlled = true
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .explicitBreathingCursor(
+                        active = focusTarget == FOCUS_THEME_DARK,
+                        cornerRadius = 16.dp,
+                        scaleWhenActive = 1.03f
+                    )
+            ) {
+                ThemePreviewCard(
+                    mode = AppThemeMode.DARK,
+                    title = "Dark",
+                    subtitle = "Midnight Slate",
+                    selected = currentThemeMode == AppThemeMode.DARK,
+                    onClick = { onSelectTheme(AppThemeMode.DARK) },
+                    modifier = Modifier.fillMaxWidth(),
+                    externalFocusControlled = true
+                )
+            }
         }
 
-        ConsoleSecondaryButton(
+        SetupPillButton(
             text = "Match System Theme",
+            isPrimary = false,
             selected = currentThemeMode == AppThemeMode.SYSTEM,
+            focused = focusTarget == FOCUS_THEME_SYSTEM,
             onClick = { onSelectTheme(AppThemeMode.SYSTEM) }
         )
     }
@@ -325,9 +553,10 @@ private fun GameFolderStepContent(
     discoveredGameCount: Int,
     storageVolumes: List<StorageVolumeOption>,
     selectedStorageVolumeId: String,
+    focusTarget: Int,
     onSelectGameFolder: () -> Unit,
     onRemoveGameFolder: (String) -> Unit,
-    onSelectStorageVolume: (String) -> Unit
+    onSelectStorageVolume: (Int, String) -> Unit
 ) {
     val palette = LocalUNativeColors.current
 
@@ -351,11 +580,13 @@ private fun GameFolderStepContent(
             textAlign = TextAlign.Center
         )
 
-        ConsolePrimaryButton(
+        SetupPillButton(
             text = if (gameFolderUris.isEmpty()) "Select Game Folder" else "Add Another Folder",
+            isPrimary = true,
+            focused = focusTarget == FOCUS_PICK_FOLDER,
             onClick = onSelectGameFolder,
             leadingIcon = {
-                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp))
+                Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = Color.White, modifier = Modifier.size(17.dp))
             }
         )
 
@@ -414,7 +645,8 @@ private fun GameFolderStepContent(
                         )
                         Box(
                             modifier = Modifier
-                                .consoleFocusable(cornerRadius = 8.dp, onClick = { onRemoveGameFolder(uri) })
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { onRemoveGameFolder(uri) }
                                 .padding(4.dp)
                         ) {
                             Icon(
@@ -455,13 +687,16 @@ private fun GameFolderStepContent(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    storageVolumes.forEach { vol ->
+                    storageVolumes.take(2).forEachIndexed { idx, vol ->
                         val isSelected = selectedStorageVolumeId == vol.id ||
                             (selectedStorageVolumeId.isBlank() && vol.isRemovableSdCard)
-                        ConsoleSecondaryButton(
+                        val isFocusedVol = focusTarget == (if (idx == 0) FOCUS_VOL_0 else FOCUS_VOL_1)
+                        SetupPillButton(
                             text = "${if (vol.isRemovableSdCard) "SD Card" else "Internal"} (${StorageManager.formatBytes(vol.freeBytes)})",
+                            isPrimary = false,
                             selected = isSelected,
-                            onClick = { onSelectStorageVolume(vol.id) },
+                            focused = isFocusedVol,
+                            onClick = { onSelectStorageVolume(idx, vol.id) },
                             modifier = Modifier.weight(1f)
                         )
                     }

@@ -62,6 +62,7 @@ import androidx.compose.ui.unit.sp
 import org.unative.app.R
 import org.unative.app.model.OverlayVisibilityMode
 import org.unative.app.model.ScreenMode
+import org.unative.app.ui.state.FrameGenMode
 import org.unative.app.ui.state.PlaytimeStore
 import org.unative.app.ui.theme.LocalUNativeColors
 import org.unative.app.ui.theme.UNativeAccentGreen
@@ -114,6 +115,8 @@ fun BoxScope.InGameRightDrawerHost(
     gyroEnabled: Boolean,
     showPerfHud: Boolean,
     resScale: Float,
+    frameGenMode: FrameGenMode = FrameGenMode.OFF,
+    usingCustomProfile: Boolean = false,
     onOpen: () -> Unit,
     onClose: () -> Unit,
     onScreenModeSelected: (ScreenMode) -> Unit,
@@ -232,8 +235,15 @@ fun BoxScope.InGameRightDrawerHost(
                     .clip(CircleShape)
                     .background(UNativeAccentGreen)
             )
+            val hudParts = buildList {
+                add("Vulkan")
+                add(screenMode.shortLabel)
+                add("${"%.2f".format(resScale)}x")
+                if (frameGenMode != FrameGenMode.OFF) add("FG ${frameGenMode.shortLabel}")
+                add(PlaytimeStore.formatSessionClock(sessionSeconds))
+            }
             Text(
-                text = "Vulkan  •  ${screenMode.shortLabel}  •  ${"%.2f".format(resScale)}x  •  ${PlaytimeStore.formatSessionClock(sessionSeconds)}",
+                text = hudParts.joinToString("  •  "),
                 color = Color.White,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Medium
@@ -372,6 +382,21 @@ fun BoxScope.InGameRightDrawerHost(
                                 text = "${PlaytimeStore.formatSessionClock(sessionSeconds)}  •  Total ${PlaytimeStore.formatPlaytime(totalSeconds)}",
                                 fontSize = 11.sp,
                                 color = palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (usingCustomProfile || frameGenMode != FrameGenMode.OFF) {
+                            Spacer(Modifier.height(2.dp))
+                            val profileParts = buildList {
+                                if (usingCustomProfile) add("Custom Profile")
+                                if (frameGenMode != FrameGenMode.OFF) add("FG: ${frameGenMode.shortLabel}")
+                            }
+                            Text(
+                                text = profileParts.joinToString("  •  "),
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.accentPrimary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
