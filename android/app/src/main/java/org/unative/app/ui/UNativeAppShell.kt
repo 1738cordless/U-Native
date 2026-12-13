@@ -506,8 +506,9 @@ fun UNativeAppShell(
                     FloatingConsoleSheet(
                         visible = showUpdateDialog && availableUpdate != null,
                         onDismiss = onDismissUpdateSheet,
-                        maxWidth = 540.dp,
-                        fillHeight = false,
+                        maxWidth = 580.dp,
+                        maxHeightFraction = 0.90f,
+                        fillHeight = true,
                         dismissOnScrimTap = !updateDownloadState.isDownloading
                     ) {
                         val upd = availableUpdate

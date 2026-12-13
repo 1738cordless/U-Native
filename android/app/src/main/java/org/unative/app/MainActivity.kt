@@ -105,6 +105,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private var isCheckingUpdateState = mutableStateOf(false)
     private var updateDownloadState = mutableStateOf(AppUpdateDownloadState())
     private var updatePromptButtonIndexState = mutableIntStateOf(1)
+    private var pendingInstallAfterPermissionPath: String? = null
     private var crashedBuildAlertState = mutableStateOf<Pair<String, String>?>(null)
     private var crashPromptButtonIndexState = mutableIntStateOf(1)
     private var showExitPromptState = mutableStateOf(false)
@@ -520,6 +521,15 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         // Refresh recorded playtime immediately when returning from GameActivity
         playtimeState.value = PlaytimeStore.getAll(this)
         refreshControllerPresence()
+        // If the user just granted "Install unknown apps" permission, resume installing the downloaded APK automatically!
+        val pendingApk = pendingInstallAfterPermissionPath
+        if (!pendingApk.isNullOrBlank()) {
+            val f = File(pendingApk)
+            if (f.exists() && (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls())) {
+                pendingInstallAfterPermissionPath = null
+                AppUpdateChecker.launchApkInstaller(this, f)
+            }
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -744,8 +754,12 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     if (isDown && event.repeatCount == 0 && !updateDownloadState.value.isDownloading) {
                         consumedDownKeyCodes.add(code)
                         if (updatePromptButtonIndexState.intValue == 0) {
-                            availableUpdateState.value?.let { AppUpdateChecker.markDismissed(this, it.tagName) }
-                            showUpdateDialogState.value = false
+                            if (!updateDownloadState.value.errorMessage.isNullOrBlank()) {
+                                openAvailableUpdateInBrowser()
+                            } else {
+                                availableUpdateState.value?.let { AppUpdateChecker.markDismissed(this, it.tagName) }
+                                showUpdateDialogState.value = false
+                            }
                         } else {
                             val upd = availableUpdateState.value
                             if (upd != null && (!upd.apkDownloadUrl.isNullOrBlank() || !updateDownloadState.value.downloadedApkPath.isNullOrBlank())) {
@@ -1668,6 +1682,10 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             isCheckingUpdateState.value = false
             res.onSuccess { info ->
                 if (info != null) {
+                    if (availableUpdateState.value?.tagName != info.tagName) {
+                        updateDownloadState.value = AppUpdateDownloadState()
+                        pendingInstallAfterPermissionPath = null
+                    }
                     availableUpdateState.value = info
                     val shouldPop = userInitiated ||
                         (setupCompletedState.value && !AppUpdateChecker.isDismissed(this@MainActivity, info.tagName))
@@ -1693,10 +1711,19 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         val existingPath = updateDownloadState.value.downloadedApkPath
         if (!existingPath.isNullOrBlank()) {
             val f = File(existingPath)
-            if (f.exists()) {
-                val launched = AppUpdateChecker.launchApkInstaller(this, f)
-                if (!launched) {
-                    showToast("Allow 'Install unknown apps' for U Native, then tap Install Update again")
+            if (f.exists() && f.length() >= 1_000_000L) {
+                when (AppUpdateChecker.launchApkInstaller(this, f)) {
+                    AppUpdateChecker.InstallLaunchResult.LAUNCHED -> Unit
+                    AppUpdateChecker.InstallLaunchResult.NEEDS_PERMISSION -> {
+                        pendingInstallAfterPermissionPath = f.absolutePath
+                        showToast("Enable 'Allow from this source', then press Back to install automatically")
+                    }
+                    AppUpdateChecker.InstallLaunchResult.FAILED -> {
+                        updateDownloadState.value = updateDownloadState.value.copy(
+                            downloadedApkPath = null,
+                            errorMessage = "Could not open Android Package Installer. Try Retry or Open GitHub."
+                        )
+                    }
                 }
                 return
             }
@@ -1724,9 +1751,17 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     totalBytes = apkFile.length(),
                     downloadedApkPath = apkFile.absolutePath
                 )
-                val launched = AppUpdateChecker.launchApkInstaller(this@MainActivity, apkFile)
-                if (!launched) {
-                    showToast("Allow 'Install unknown apps' for U Native, then tap Install Update")
+                when (AppUpdateChecker.launchApkInstaller(this@MainActivity, apkFile)) {
+                    AppUpdateChecker.InstallLaunchResult.LAUNCHED -> Unit
+                    AppUpdateChecker.InstallLaunchResult.NEEDS_PERMISSION -> {
+                        pendingInstallAfterPermissionPath = apkFile.absolutePath
+                        showToast("Enable 'Allow from this source', then press Back to install automatically")
+                    }
+                    AppUpdateChecker.InstallLaunchResult.FAILED -> {
+                        updateDownloadState.value = updateDownloadState.value.copy(
+                            errorMessage = "APK downloaded, but Android Package Installer could not be launched."
+                        )
+                    }
                 }
             }.onFailure { err ->
                 updateDownloadState.value = AppUpdateDownloadState(

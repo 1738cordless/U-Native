@@ -13,8 +13,8 @@ android {
         applicationId = "org.unative.app"
         minSdk = 29 // Android 10+ (ARM64 + Vulkan 1.1/1.3)
         targetSdk = 35
-        versionCode = 18
-        versionName = "0.18"
+        versionCode = 19
+        versionName = "0.19"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -33,6 +33,17 @@ android {
         }
     }
 
+    signingConfigs {
+        getByName("debug") {
+            // Shared open-source alpha signing keystore so local builds and GitHub Actions
+            // release APKs always share the exact same certificate (seamless in-place updates!).
+            storeFile = file("unative-alpha.keystore")
+            storePassword = "android"
+            keyAlias = "unative_alpha"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -45,6 +56,7 @@ android {
         debug {
             isDebuggable = true
             applicationIdSuffix = ".debug"
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 

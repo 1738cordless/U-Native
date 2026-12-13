@@ -184,16 +184,48 @@ object AppUpdateChecker {
             updatesDir.listFiles()?.forEach { old ->
                 if (old.isFile && old.name != update.apkFileName) old.delete()
             }
-            val safeName = update.apkFileName.replace(Regex("[^A-Za-z0-9._ -]"), "_")
+            val safeName = update.apkFileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
             val destFile = File(updatesDir, safeName)
             val tmpFile = File(updatesDir, "$safeName.part")
+            if (tmpFile.exists()) tmpFile.delete()
 
-            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = 12_000
-                readTimeout = 30_000
-                setRequestProperty("User-Agent", "U-Native/${BuildConfig.VERSION_NAME}")
+            // Explicitly follow cross-domain GitHub Releases -> objects.githubusercontent.com redirects
+            // (Android's HttpURLConnection can drop/refuse cross-host redirects or strip Content-Length with gzip!)
+            var currentUrl = urlStr
+            var conn: HttpURLConnection? = null
+            var redirects = 0
+            while (redirects < 8) {
+                val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    requestMethod = "GET"
+                    connectTimeout = 15_000
+                    readTimeout = 45_000
+                    setRequestProperty("User-Agent", "U-Native/${BuildConfig.VERSION_NAME}")
+                    setRequestProperty("Accept", "*/*")
+                    setRequestProperty("Accept-Encoding", "identity")
+                }
+                val code = c.responseCode
+                if (code == HttpURLConnection.HTTP_MOVED_PERM ||
+                    code == HttpURLConnection.HTTP_MOVED_TEMP ||
+                    code == HttpURLConnection.HTTP_SEE_OTHER ||
+                    code == 307 || code == 308
+                ) {
+                    val loc = c.getHeaderField("Location")
+                    c.disconnect()
+                    if (loc.isNullOrBlank()) {
+                        return@withContext Result.failure(IllegalStateException("Empty redirect during APK download (HTTP $code)"))
+                    }
+                    currentUrl = URL(URL(currentUrl), loc).toString()
+                    redirects++
+                    continue
+                }
+                conn = c
+                break
             }
+            if (conn == null) {
+                return@withContext Result.failure(IllegalStateException("Too many redirects while downloading APK"))
+            }
+
             try {
                 val code = conn.responseCode
                 if (code !in 200..299) {
@@ -202,21 +234,35 @@ object AppUpdateChecker {
                 val total = conn.contentLengthLong.takeIf { it > 0L } ?: update.apkSizeBytes
                 var downloaded = 0L
                 var lastReportMs = 0L
+                onProgress(0L, total)
                 conn.inputStream.use { input ->
                     FileOutputStream(tmpFile).use { output ->
-                        val buf = ByteArray(32 * 1024)
+                        val buf = ByteArray(64 * 1024)
                         while (true) {
                             val read = input.read(buf)
                             if (read <= 0) break
                             output.write(buf, 0, read)
                             downloaded += read
                             val now = System.currentTimeMillis()
-                            if (now - lastReportMs >= 80L || downloaded == total) {
+                            if (now - lastReportMs >= 75L || (total > 0L && downloaded >= total)) {
                                 lastReportMs = now
                                 onProgress(downloaded, total)
                             }
                         }
+                        output.flush()
                     }
+                }
+                // Verify we actually received a valid ZIP/APK archive (>= 1 MiB, starts with PK\x03\x04)
+                val magic = ByteArray(4)
+                val magicRead = tmpFile.inputStream().use { it.read(magic) }
+                val isValidZip = magicRead == 4 &&
+                    magic[0] == 0x50.toByte() && magic[1] == 0x4B.toByte() &&
+                    magic[2] == 0x03.toByte() && magic[3] == 0x04.toByte()
+                if (!isValidZip || tmpFile.length() < 1_000_000L) {
+                    tmpFile.delete()
+                    return@withContext Result.failure(
+                        IllegalStateException("Downloaded file was incomplete or invalid. Tap Retry or Open GitHub.")
+                    )
                 }
                 if (destFile.exists()) destFile.delete()
                 if (!tmpFile.renameTo(destFile)) {
@@ -233,12 +279,21 @@ object AppUpdateChecker {
         }
     }
 
+    enum class InstallLaunchResult {
+        LAUNCHED,
+        NEEDS_PERMISSION,
+        FAILED
+    }
+
     /**
      * Launches Android's native PackageInstaller for the downloaded APK.
      * On Android 8+, prompts the user to allow installs from U Native if not yet granted.
      */
-    fun launchApkInstaller(context: Context, apkFile: File): Boolean {
+    fun launchApkInstaller(context: Context, apkFile: File): InstallLaunchResult {
         return try {
+            if (!apkFile.exists() || apkFile.length() < 1_000_000L) {
+                return InstallLaunchResult.FAILED
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
                 !context.packageManager.canRequestPackageInstalls()
             ) {
@@ -247,7 +302,7 @@ object AppUpdateChecker {
                     Uri.parse("package:${context.packageName}")
                 ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 context.startActivity(permIntent)
-                return false
+                return InstallLaunchResult.NEEDS_PERMISSION
             }
             val apkUri = FileProvider.getUriForFile(
                 context,
@@ -258,11 +313,12 @@ object AppUpdateChecker {
                 setDataAndType(apkUri, "application/vnd.android.package-archive")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
             }
             context.startActivity(installIntent)
-            true
+            InstallLaunchResult.LAUNCHED
         } catch (_: Exception) {
-            false
+            InstallLaunchResult.FAILED
         }
     }
 

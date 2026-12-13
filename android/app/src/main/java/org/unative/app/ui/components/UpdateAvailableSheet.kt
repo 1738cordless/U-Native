@@ -1,7 +1,12 @@
 package org.unative.app.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -52,7 +57,6 @@ private fun parseReleaseNotes(raw: String): List<ParsedReleaseLine> {
     raw.lineSequence().forEach { line ->
         val trimmed = line.trim()
         if (trimmed.isEmpty()) return@forEach
-        // Skip the top "# U Native v..." title and "## Download" footer since we show them natively
         if (trimmed.startsWith("# ")) return@forEach
         if (trimmed.equals("## Download", ignoreCase = true)) return@forEach
         if (trimmed.startsWith("Install ") && trimmed.contains(".apk")) return@forEach
@@ -78,8 +82,9 @@ private fun parseReleaseNotes(raw: String): List<ParsedReleaseLine> {
 }
 
 /**
- * Polished Wii/Wii U porcelain & Horizon-themed floating Update Available sheet.
- * Supports full controller navigation (focusedButtonIndex: 0 = Later, 1 = Download/Install).
+ * Landscape-first Wii/Wii U porcelain & Horizon-themed floating Update Available sheet.
+ * Header and bottom Progress + Action Bar stay pinned on every screen height (including 360dp handhelds),
+ * while the middle What's New card flexes and scrolls smoothly.
  */
 @Composable
 fun UpdateAvailableSheetContent(
@@ -96,17 +101,27 @@ fun UpdateAvailableSheetContent(
     val scrollState = rememberScrollState()
     val animatedProgress by animateFloatAsState(
         targetValue = downloadState.progressFraction,
-        animationSpec = tween(140),
+        animationSpec = tween(120),
         label = "updateDownloadProgress"
+    )
+    val indeterminateShift by rememberInfiniteTransition(label = "updIndet").animateFloat(
+        initialValue = 0.15f,
+        targetValue = 0.85f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(900, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "updIndetShift"
     )
     val isDownloaded = !downloadState.downloadedApkPath.isNullOrBlank() && !downloadState.isDownloading
     val hasDirectApk = !update.apkDownloadUrl.isNullOrBlank()
     val sizeLabel = remember(update.apkSizeBytes) { AppUpdateChecker.formatSizeMb(update.apkSizeBytes) }
 
-    Column(modifier = Modifier.fillMaxWidth()) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        // 1. Pinned Top Header
         FloatingSheetHeader(
             title = "Update Available",
-            subtitle = "A new version of U Native is ready to install",
+            subtitle = "v$currentVersion  →  ${update.displayVersion}",
             onClose = onDismiss,
             trailingContent = {
                 if (sizeLabel.isNotBlank()) {
@@ -130,17 +145,19 @@ fun UpdateAvailableSheetContent(
 
         HorizontalDivider(color = palette.divider)
 
+        // 2. Flex Body + Pinned Bottom Footer (never clips buttons or progress bar on 16:9 handhelds!)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .weight(1f)
+                .padding(horizontal = 18.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Version Transition Hero Strip
+            // Compact Version Transition Strip
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
+                    .clip(RoundedCornerShape(12.dp))
                     .background(
                         Brush.horizontalGradient(
                             listOf(
@@ -152,95 +169,89 @@ fun UpdateAvailableSheetContent(
                     .border(
                         1.dp,
                         UNativeCyan.copy(alpha = if (palette.isDark) 0.36f else 0.28f),
-                        RoundedCornerShape(14.dp)
+                        RoundedCornerShape(12.dp)
                     )
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(11.dp),
-                    modifier = Modifier.weight(1f)
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(UNativeCyan.copy(alpha = if (palette.isDark) 0.22f else 0.16f))
+                        .border(1.dp, UNativeCyan.copy(alpha = 0.45f), CircleShape),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(38.dp)
-                            .clip(CircleShape)
-                            .background(UNativeCyan.copy(alpha = if (palette.isDark) 0.22f else 0.16f))
-                            .border(1.dp, UNativeCyan.copy(alpha = 0.45f), CircleShape),
-                        contentAlignment = Alignment.Center
+                    Icon(
+                        imageVector = if (isDownloaded) Icons.Rounded.CheckCircle else Icons.Rounded.SystemUpdateAlt,
+                        contentDescription = null,
+                        tint = if (isDownloaded) UNativeAccentGreen else UNativeCyan,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(
+                        text = update.releaseTitle,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        Icon(
-                            imageVector = if (isDownloaded) Icons.Rounded.CheckCircle else Icons.Rounded.SystemUpdateAlt,
-                            contentDescription = null,
-                            tint = if (isDownloaded) UNativeAccentGreen else UNativeCyan,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = update.releaseTitle,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = palette.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            text = "v$currentVersion",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.textSecondary
                         )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = "v$currentVersion",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = palette.textSecondary
-                            )
-                            Icon(
-                                imageVector = Icons.Rounded.ArrowForward,
-                                contentDescription = null,
-                                tint = UNativeCyan,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Text(
-                                text = update.displayVersion,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (palette.isDark) UNativeAccentGreen else UNativeCyan
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Rounded.ArrowForward,
+                            contentDescription = null,
+                            tint = UNativeCyan,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = update.displayVersion,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (palette.isDark) UNativeAccentGreen else UNativeCyan
+                        )
                     }
                 }
             }
 
-            // Scrollable What's New Card
+            // Middle Flex Scrollable What's New Card (automatically shrinks so bottom progress & buttons ALWAYS fit!)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 84.dp, max = 210.dp)
-                    .clip(RoundedCornerShape(14.dp))
+                    .weight(1f)
+                    .clip(RoundedCornerShape(12.dp))
                     .background(palette.glassCardSubtle)
-                    .border(1.dp, palette.glassBorder, RoundedCornerShape(14.dp))
+                    .border(1.dp, palette.glassBorder, RoundedCornerShape(12.dp))
                     .verticalScroll(scrollState)
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                    .padding(horizontal = 13.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 if (parsedNotes.isEmpty()) {
                     Text(
                         text = "Includes engine optimizations, compatibility improvements, and stability fixes.",
-                        fontSize = 12.5.sp,
+                        fontSize = 12.sp,
                         color = palette.textSecondary,
-                        lineHeight = 18.sp
+                        lineHeight = 17.sp
                     )
                 } else {
                     parsedNotes.forEach { item ->
                         when {
                             item.isHeading -> {
-                                Spacer(Modifier.height(2.dp))
+                                Spacer(Modifier.height(1.dp))
                                 Text(
                                     text = item.text,
-                                    fontSize = 12.5.sp,
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = palette.accentPrimary
                                 )
@@ -248,7 +259,7 @@ fun UpdateAvailableSheetContent(
                             item.isBullet -> {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
                                     verticalAlignment = Alignment.Top
                                 ) {
                                     Box(
@@ -260,9 +271,9 @@ fun UpdateAvailableSheetContent(
                                     )
                                     Text(
                                         text = item.text,
-                                        fontSize = 12.sp,
+                                        fontSize = 11.5.sp,
                                         color = palette.textPrimary,
-                                        lineHeight = 17.sp,
+                                        lineHeight = 16.sp,
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
@@ -270,9 +281,9 @@ fun UpdateAvailableSheetContent(
                             else -> {
                                 Text(
                                     text = item.text,
-                                    fontSize = 12.sp,
+                                    fontSize = 11.5.sp,
                                     color = palette.textSecondary,
-                                    lineHeight = 17.sp
+                                    lineHeight = 16.sp
                                 )
                             }
                         }
@@ -280,16 +291,16 @@ fun UpdateAvailableSheetContent(
                 }
             }
 
-            // Live Download Progress or Error
+            // Pinned Live Download Progress Bar
             AnimatedVisibility(visible = downloadState.isDownloading || isDownloaded) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(11.dp))
                         .background(palette.glassCardSubtle)
-                        .border(1.dp, palette.glassBorder, RoundedCornerShape(12.dp))
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                        .border(1.dp, palette.glassBorder, RoundedCornerShape(11.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -302,19 +313,25 @@ fun UpdateAvailableSheetContent(
                             } else {
                                 "Downloading ${update.apkFileName}..."
                             },
-                            fontSize = 12.sp,
+                            fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = palette.textPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f).padding(end = 8.dp)
                         )
+                        val hasKnownTotal = downloadState.totalBytes > 0L
                         val pct = if (isDownloaded) 100 else (animatedProgress * 100f).toInt().coerceIn(0, 100)
                         val dlMb = AppUpdateChecker.formatSizeMb(downloadState.downloadedBytes)
                         val totMb = AppUpdateChecker.formatSizeMb(downloadState.totalBytes)
                         Text(
-                            text = if (isDownloaded) "100%" else if (totMb.isNotBlank()) "$dlMb / $totMb ($pct%)" else "$pct%",
-                            fontSize = 11.5.sp,
+                            text = when {
+                                isDownloaded -> "100%"
+                                hasKnownTotal && totMb.isNotBlank() -> "$dlMb / $totMb ($pct%)"
+                                dlMb.isNotBlank() -> dlMb
+                                else -> "Connecting..."
+                            },
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = if (isDownloaded) UNativeAccentGreen else UNativeCyan
                         )
@@ -326,10 +343,15 @@ fun UpdateAvailableSheetContent(
                             .clip(RoundedCornerShape(999.dp))
                             .background(palette.divider)
                     ) {
+                        val barFraction = when {
+                            isDownloaded -> 1f
+                            downloadState.totalBytes > 0L -> animatedProgress.coerceIn(0.03f, 1f)
+                            else -> indeterminateShift
+                        }
                         Box(
                             modifier = Modifier
                                 .fillMaxHeight()
-                                .fillMaxWidth(if (isDownloaded) 1f else animatedProgress.coerceAtLeast(0.03f))
+                                .fillMaxWidth(barFraction)
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(
                                     Brush.horizontalGradient(
@@ -341,35 +363,38 @@ fun UpdateAvailableSheetContent(
                 }
             }
 
+            // Pinned Error Banner (if download failed)
             if (!downloadState.errorMessage.isNullOrBlank()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(11.dp))
+                        .clip(RoundedCornerShape(10.dp))
                         .background(UNativeCoral.copy(alpha = 0.12f))
-                        .border(1.dp, UNativeCoral.copy(alpha = 0.35f), RoundedCornerShape(11.dp))
-                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                        .border(1.dp, UNativeCoral.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 11.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = UNativeCoral, modifier = Modifier.size(16.dp))
                     Text(
                         text = downloadState.errorMessage,
-                        fontSize = 11.5.sp,
+                        fontSize = 11.sp,
                         color = palette.textPrimary,
                         modifier = Modifier.weight(1f)
                     )
                 }
             }
 
-            // Action Buttons
+            // Pinned Action Buttons (ALWAYS visible at the bottom!)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 ConsoleSecondaryButton(
-                    text = "Later",
-                    onClick = onDismiss,
+                    text = if (!downloadState.errorMessage.isNullOrBlank()) "Open GitHub" else "Later",
+                    onClick = {
+                        if (!downloadState.errorMessage.isNullOrBlank()) onOpenInBrowser() else onDismiss()
+                    },
                     enabled = !downloadState.isDownloading,
                     modifier = Modifier
                         .weight(1f)
@@ -383,6 +408,7 @@ fun UpdateAvailableSheetContent(
                     text = when {
                         downloadState.isDownloading -> "Downloading..."
                         isDownloaded -> "Install Update"
+                        !downloadState.errorMessage.isNullOrBlank() && hasDirectApk -> "Retry Download"
                         hasDirectApk -> "Update Now"
                         else -> "Open Release"
                     },
