@@ -299,13 +299,13 @@ object AppUpdateChecker {
     private fun extractCertSha256Set(pkgInfo: PackageInfo?): Set<String> {
         if (pkgInfo == null) return emptySet()
         val signingInfo = pkgInfo.signingInfo ?: return emptySet()
-        val sigs = if (signingInfo.hasMultipleSigners()) {
-            signingInfo.apkContentsSigners
-        } else {
-            signingInfo.signingCertificateHistory
-        } ?: return emptySet()
+        val allSigs = buildList {
+            signingInfo.apkContentsSigners?.let { addAll(it) }
+            signingInfo.signingCertificateHistory?.let { addAll(it) }
+        }
+        if (allSigs.isEmpty()) return emptySet()
         val md = MessageDigest.getInstance("SHA-256")
-        return sigs.map { sig ->
+        return allSigs.map { sig ->
             md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
         }.toSet()
     }

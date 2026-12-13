@@ -1,3 +1,5 @@
+import java.io.File
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -13,8 +15,8 @@ android {
         applicationId = "org.unative.app"
         minSdk = 29 // Android 10+ (ARM64 + Vulkan 1.1/1.3)
         targetSdk = 35
-        versionCode = 21
-        versionName = "0.21"
+        versionCode = 22
+        versionName = "0.22"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -110,4 +112,58 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+}
+
+// Re-sign debug APKs with APK Signature Scheme v3 + unative-rotation.lineage so devices
+// running BOTH pre-v0.19 builds (86:B8:E5:57...) AND v0.19+ builds (b6:0e:7f:7a...)
+// update cleanly in-place with zero "package conflicts with existing package" errors.
+tasks.matching { it.name == "packageDebug" }.configureEach {
+    doLast {
+        val lineageFile = file("unative-rotation.lineage")
+        val keystoreFile = file("unative-alpha.keystore")
+        if (!lineageFile.exists() || !keystoreFile.exists()) return@doLast
+
+        val isWindows = System.getProperty("os.name").lowercase().contains("win")
+        val apksignerName = if (isWindows) "apksigner.bat" else "apksigner"
+        val buildToolsDir = File(android.sdkDirectory, "build-tools")
+        val apksigner = buildToolsDir.listFiles()
+            ?.filter { it.isDirectory }
+            ?.sortedByDescending { it.name }
+            ?.map { File(it, apksignerName) }
+            ?.firstOrNull { it.exists() }
+            ?: error("apksigner not found under ${buildToolsDir.absolutePath}")
+
+        val apkDir = layout.buildDirectory.dir("outputs/apk/debug").get().asFile
+        val apkFiles = apkDir.listFiles { f -> f.isFile && f.name.endsWith(".apk") } ?: emptyArray()
+        apkFiles.forEach { apk ->
+            val tmpSigned = File(apk.parentFile, "${apk.name}.v3tmp")
+            val cmd = listOf(
+                apksigner.absolutePath, "sign",
+                "--ks", keystoreFile.absolutePath,
+                "--ks-key-alias", "unative_alpha",
+                "--ks-pass", "pass:android",
+                "--key-pass", "pass:android",
+                "--lineage", lineageFile.absolutePath,
+                "--v1-signing-enabled", "false",
+                "--v2-signing-enabled", "false",
+                "--v3-signing-enabled", "true",
+                "--rotation-min-sdk-version", "28",
+                "--min-sdk-version", "29",
+                "--out", tmpSigned.absolutePath,
+                apk.absolutePath
+            )
+            val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+            val out = proc.inputStream.bufferedReader().readText()
+            val rc = proc.waitFor()
+            if (rc != 0) {
+                tmpSigned.delete()
+                error("apksigner v3 lineage signing failed (exit $rc):\n$out")
+            }
+            if (!tmpSigned.renameTo(apk)) {
+                tmpSigned.copyTo(apk, overwrite = true)
+                tmpSigned.delete()
+            }
+            logger.lifecycle("Signed ${apk.name} with APK Signature Scheme v3 lineage (minSdk=29)")
+        }
+    }
 }
