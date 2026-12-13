@@ -405,8 +405,14 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                         liveFps = runtimeStatus.fps,
                         frameGenMode = frameGenMode,
                         usingCustomProfile = usingCustomProfile,
-                        onOpen = { drawerOpenState.value = true },
-                        onClose = { drawerOpenState.value = false },
+                        onOpen = {
+                            drawerCommandState.value = null
+                            drawerOpenState.value = true
+                        },
+                        onClose = {
+                            drawerCommandState.value = null
+                            drawerOpenState.value = false
+                        },
                         onScreenModeSelected = { m ->
                             screenMode = m
                             if (m == ScreenMode.DUAL_SCREEN) {
@@ -569,6 +575,7 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                 KeyEvent.KEYCODE_BACK,
                 KeyEvent.KEYCODE_ESCAPE -> {
                     if (isDown && event.repeatCount == 0) {
+                        drawerCommandState.value = null
                         drawerOpenState.value = false
                         lastDrawerStickCmd = null
                     }

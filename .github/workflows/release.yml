@@ -38,7 +38,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: "U Native ${{ github.ref_name }}"
-          prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') }}
+          prerelease: false
+          make_latest: "true"
           body_path: RELEASE_NOTES.md
           generate_release_notes: false
           files: |

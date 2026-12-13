@@ -105,6 +105,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private var lastStickNavMs = 0L
     private var stickHoldRepeating = false
     private var lastDpadRepeatMs = 0L
+    private var swallowNextConfirmKeyUp = false
 
     private val pickWuaLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -230,6 +231,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 onRequestFocusGrid = { homeTopBarFocusedState.value = false },
                 onOpenGamePage = { game, initialTab ->
                     dismissExitPrompt()
+                    homeNavEventState.value = null
                     homeTopBarFocusedState.value = false
                     selectedGameState.value = game
                     openGamePageInitialTabState.intValue = initialTab
@@ -237,6 +239,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     refreshStorageAndDrivers()
                 },
                 onCloseGamePage = {
+                    homeNavEventState.value = null
                     openGamePageState.value = null
                 },
                 onUpdatePerGameProfile = { updatedProfile ->
@@ -254,6 +257,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 },
                 onSelectTab = { newTab ->
                     dismissExitPrompt()
+                    homeNavEventState.value = null
                     homeTopBarFocusedState.value = false
                     openGamePageState.value = null
                     currentTabState.intValue = newTab
@@ -502,14 +506,16 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             emitSetupNavCommand(SetupNavCommand.BACK)
             return
         }
-        // If inside a Game Page, close back to Library (preserving exact tile selection!)
+        // If inside a Game Page, close back to Library (clear stale nav event so Library never re-opens it!)
         if (openGamePageState.value != null) {
+            homeNavEventState.value = null
             openGamePageState.value = null
             return
         }
         // If on Builds or Settings, return to Home (Library) first!
         if (currentTabState.intValue != 0) {
             dismissExitPrompt()
+            homeNavEventState.value = null
             homeTopBarFocusedState.value = false
             currentTabState.intValue = 0
             return
@@ -589,6 +595,16 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             return super.dispatchKeyEvent(event)
         }
 
+        val isConfirmKey = code == KeyEvent.KEYCODE_BUTTON_A ||
+            code == KeyEvent.KEYCODE_DPAD_CENTER ||
+            code == KeyEvent.KEYCODE_ENTER ||
+            code == KeyEvent.KEYCODE_NUMPAD_ENTER ||
+            code == KeyEvent.KEYCODE_SPACE
+        if (swallowNextConfirmKeyUp && isConfirmKey && !isDown) {
+            swallowNextConfirmKeyUp = false
+            return true
+        }
+
         if (code == KeyEvent.KEYCODE_BUTTON_B || code == KeyEvent.KEYCODE_ESCAPE) {
             if (isDown && event.repeatCount == 0) {
                 handleBackOrBNavigation()
@@ -646,7 +662,10 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 KeyEvent.KEYCODE_ENTER,
                 KeyEvent.KEYCODE_NUMPAD_ENTER,
                 KeyEvent.KEYCODE_SPACE -> {
-                    if (isDown && event.repeatCount == 0) handleHomeNavCommand(HomeNavCommand.CONFIRM)
+                    if (isDown && event.repeatCount == 0) {
+                        swallowNextConfirmKeyUp = true
+                        handleHomeNavCommand(HomeNavCommand.CONFIRM)
+                    }
                     return true
                 }
                 KeyEvent.KEYCODE_BUTTON_X -> {

@@ -184,8 +184,12 @@ fun LibraryScreen(
     val currentFiltered by rememberUpdatedState(filteredGames)
     val currentIsGridFocused by rememberUpdatedState(isGridFocused)
 
+    var lastHandledNavSeq by remember { mutableLongStateOf(navEvent?.seq ?: 0L) }
+
     LaunchedEffect(navEvent?.seq) {
         val ev = navEvent ?: return@LaunchedEffect
+        if (ev.seq <= lastHandledNavSeq) return@LaunchedEffect
+        lastHandledNavSeq = ev.seq
         if (!currentIsGridFocused || showFilterDialog) return@LaunchedEffect
 
         val list = currentFiltered

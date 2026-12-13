@@ -51,5 +51,5 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: U-Native-0.11-arm64
+          name: U-Native-0.12-arm64
           path: "android/app/build/outputs/apk/debug/U Native *.apk"
