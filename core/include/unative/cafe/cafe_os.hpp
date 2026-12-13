@@ -80,6 +80,8 @@ public:
     void attach_gx2(Gx2State* gx2) { gx2_ = gx2; }
     void attach_audio(AudioBackend* audio) { audio_ = audio; }
     void set_trace_hle(bool enable) { trace_hle_ = enable; }
+    void set_profile_hle(bool enable) { profile_hle_ = enable; }
+    [[nodiscard]] const std::unordered_map<std::string, uint64_t>& hle_call_counts() const noexcept { return hle_call_counts_; }
     using DynLoadRegistrar = std::function<uint32_t(const std::string& module_name, const std::string& symbol_name)>;
     using RplExportMap = std::unordered_map<std::string, std::pair<uint32_t, bool>>; // sym -> {vaddr, is_data}
     using RplLoaderFn = std::function<bool(const std::string& module_name, RplExportMap& out_exports)>;
@@ -114,13 +116,17 @@ public:
     [[nodiscard]] std::vector<std::string> snapshot_os_reports() const;
     [[nodiscard]] std::unordered_map<std::string, uint64_t> snapshot_missing_imports() const;
     [[nodiscard]] std::vector<std::string> recent_hle_trace() const;
+    [[nodiscard]] std::vector<std::string> debug_thread_states() const;
 
 private:
     using HleHandler = std::function<void(PpcCpuState&, GuestMemory&)>;
 
     struct OpenFileHandle {
-        std::shared_ptr<const std::vector<uint8_t>> data;
+        std::shared_ptr<const std::vector<uint8_t>> data; // populated for small files (<= 16 MiB)
+        std::string stream_virt_path;                     // populated for large streaming files (> 16 MiB)
+        size_t total_size = 0;
         size_t cursor = 0;
+        [[nodiscard]] bool valid() const noexcept { return data != nullptr || !stream_virt_path.empty(); }
     };
 
     struct GuestHeap {
@@ -154,6 +160,9 @@ private:
     RplLoaderFn rpl_loader_;
     GuestCallRunner guest_call_runner_;
     uint32_t ax_tv_final_mix_cb_ = 0;
+    uint32_t ax_drc_final_mix_cb_ = 0;
+    uint32_t ax_frame_cb_ = 0;
+    uint32_t ax_app_frame_cb_ = 0;
     uint32_t ax_mix_struct_va_ = 0;
     uint32_t ax_ch_ptrs_va_ = 0;
     uint32_t ax_ch_bufs_va_ = 0;
@@ -189,6 +198,9 @@ private:
     uint32_t heap_block_size(uint32_t handle, uint32_t ptr);
     uint32_t heap_allocatable(uint32_t handle, uint32_t align);
     std::shared_ptr<const std::vector<uint8_t>> load_virtual_file_cached(const std::string& raw_path, std::string* out_virt = nullptr);
+    bool open_virtual_handle(const std::string& raw_path, OpenFileHandle& out_handle, std::string* out_virt = nullptr);
+    int64_t stat_virtual_file_size(const std::string& raw_path) const;
+    size_t read_from_handle(OpenFileHandle& f, size_t offset, size_t bytes, uint8_t* dst);
     uint32_t next_fd_ = 1;
     uint32_t next_dynload_handle_ = 0xDEAD0001u;
     uint32_t gx2r_alloc_fn_ = 0;
@@ -199,6 +211,8 @@ private:
     uint32_t dynload_tls_free_fn_ = 0;
     bool proc_ui_running_ = true;
     bool trace_hle_ = false;
+    bool profile_hle_ = false;
+    std::unordered_map<std::string, uint64_t> hle_call_counts_;
 
     void register_coreinit();
     void register_vpad();

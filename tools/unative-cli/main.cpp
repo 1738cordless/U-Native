@@ -1,22 +1,154 @@
 #include "unative/cafe/runtime.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace {
 
 void print_usage() {
     std::cout
-        << "U Native CLI v0.12-alpha - Wii U (.wua) Static Recompiler & Diagnostic Tool\n"
+        << "U Native CLI v0.13-alpha - Wii U (.wua) Static Recompiler & Diagnostic Tool\n"
         << "Usage:\n"
         << "  unative-cli inspect <game.wua>                 Inspect .wua metadata, RPX imports & PPC coverage\n"
         << "  unative-cli audit   <game.wua>                 Print full unknown (op,xo) & missing Cafe OS imports\n"
         << "  unative-cli lift    <game.wua> <output.cpp>    Statically lift RPX PowerPC code to C++20\n"
-        << "  unative-cli run     <game.wua> [max_steps]     Run headless AOT diagnostic execution\n";
+        << "  unative-cli run     <game.wua> [max_steps]     Run headless AOT diagnostic execution\n"
+        << "  unative-cli dumpframe <game.wua> <frames> <out_dir> [max_steps]  Render software frame & dump textures\n";
+}
+
+bool write_bmp_rgba(const std::filesystem::path& path, uint32_t w, uint32_t h, const uint8_t* rgba) {
+    if (w == 0 || h == 0 || !rgba) return false;
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) return false;
+    const uint32_t pixel_bytes = w * h * 4u;
+    const uint32_t file_size = 54u + pixel_bytes;
+    uint8_t hdr[54]{};
+    hdr[0] = 'B'; hdr[1] = 'M';
+    hdr[2] = static_cast<uint8_t>(file_size);
+    hdr[3] = static_cast<uint8_t>(file_size >> 8);
+    hdr[4] = static_cast<uint8_t>(file_size >> 16);
+    hdr[5] = static_cast<uint8_t>(file_size >> 24);
+    hdr[10] = 54;
+    hdr[14] = 40; // BITMAPINFOHEADER
+    hdr[18] = static_cast<uint8_t>(w);
+    hdr[19] = static_cast<uint8_t>(w >> 8);
+    hdr[20] = static_cast<uint8_t>(w >> 16);
+    hdr[21] = static_cast<uint8_t>(w >> 24);
+    const int32_t neg_h = -static_cast<int32_t>(h); // top-down DIB
+    hdr[22] = static_cast<uint8_t>(neg_h);
+    hdr[23] = static_cast<uint8_t>(neg_h >> 8);
+    hdr[24] = static_cast<uint8_t>(neg_h >> 16);
+    hdr[25] = static_cast<uint8_t>(neg_h >> 24);
+    hdr[26] = 1; // planes
+    hdr[28] = 32; // bpp (BGRA)
+    f.write(reinterpret_cast<const char*>(hdr), 54);
+    std::vector<uint8_t> row(static_cast<size_t>(w) * 4u);
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* src = rgba + static_cast<size_t>(y) * w * 4u;
+        for (uint32_t x = 0; x < w; ++x) {
+            row[x * 4 + 0] = src[x * 4 + 2]; // B
+            row[x * 4 + 1] = src[x * 4 + 1]; // G
+            row[x * 4 + 2] = src[x * 4 + 0]; // R
+            row[x * 4 + 3] = 255u;           // opaque alpha for viewers
+        }
+        f.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size()));
+    }
+    return f.good();
+}
+
+void software_rasterize_frame(const unative::Gx2State& gx2, uint32_t W, uint32_t H, std::vector<uint8_t>& fb) {
+    fb.assign(static_cast<size_t>(W) * H * 4u, 0);
+    const auto& cc = gx2.clear_color();
+    const uint8_t cr = static_cast<uint8_t>(std::clamp(cc.r, 0.0f, 1.0f) * 255.0f);
+    const uint8_t cg = static_cast<uint8_t>(std::clamp(cc.g, 0.0f, 1.0f) * 255.0f);
+    const uint8_t cb = static_cast<uint8_t>(std::clamp(cc.b, 0.0f, 1.0f) * 255.0f);
+    for (size_t i = 0; i < static_cast<size_t>(W) * H; ++i) {
+        fb[i * 4 + 0] = cr; fb[i * 4 + 1] = cg; fb[i * 4 + 2] = cb; fb[i * 4 + 3] = 255;
+    }
+
+    const auto& verts = gx2.frame_vertices();
+    const auto& batches = gx2.frame_batches();
+    if (verts.empty()) return;
+
+    auto raster_tri = [&](const unative::Gx2RenderVertex& a,
+                          const unative::Gx2RenderVertex& b,
+                          const unative::Gx2RenderVertex& c,
+                          const unative::Gx2DecodedTexture* tex) {
+        if (a.pos[3] <= 1e-5f || b.pos[3] <= 1e-5f || c.pos[3] <= 1e-5f) return;
+        const float ax = (a.pos[0] / a.pos[3] * 0.5f + 0.5f) * static_cast<float>(W);
+        const float ay = (a.pos[1] / a.pos[3] * 0.5f + 0.5f) * static_cast<float>(H);
+        const float bx = (b.pos[0] / b.pos[3] * 0.5f + 0.5f) * static_cast<float>(W);
+        const float by = (b.pos[1] / b.pos[3] * 0.5f + 0.5f) * static_cast<float>(H);
+        const float cx = (c.pos[0] / c.pos[3] * 0.5f + 0.5f) * static_cast<float>(W);
+        const float cy = (c.pos[1] / c.pos[3] * 0.5f + 0.5f) * static_cast<float>(H);
+
+        const float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+        if (std::abs(area) < 1e-4f) return;
+        const float inv_area = 1.0f / area;
+
+        const int x0 = std::max(0, static_cast<int>(std::floor(std::min({ax, bx, cx}))));
+        const int x1 = std::min(static_cast<int>(W) - 1, static_cast<int>(std::ceil(std::max({ax, bx, cx}))));
+        const int y0 = std::max(0, static_cast<int>(std::floor(std::min({ay, by, cy}))));
+        const int y1 = std::min(static_cast<int>(H) - 1, static_cast<int>(std::ceil(std::max({ay, by, cy}))));
+
+        for (int py = y0; py <= y1; ++py) {
+            for (int px = x0; px <= x1; ++px) {
+                const float x = static_cast<float>(px) + 0.5f;
+                const float y = static_cast<float>(py) + 0.5f;
+                const float w0 = ((bx - x) * (cy - y) - (by - y) * (cx - x)) * inv_area;
+                const float w1 = ((cx - x) * (ay - y) - (cy - y) * (ax - x)) * inv_area;
+                const float w2 = 1.0f - w0 - w1;
+                if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f) continue;
+
+                float r = a.color[0] * w0 + b.color[0] * w1 + c.color[0] * w2;
+                float g = a.color[1] * w0 + b.color[1] * w1 + c.color[1] * w2;
+                float bl = a.color[2] * w0 + b.color[2] * w1 + c.color[2] * w2;
+                float al = a.color[3] * w0 + b.color[3] * w1 + c.color[3] * w2;
+
+                if (tex && tex->width > 0 && tex->height > 0 && !tex->rgba.empty()) {
+                    float u = std::clamp(a.uv[0] * w0 + b.uv[0] * w1 + c.uv[0] * w2, 0.0f, 1.0f);
+                    float v = std::clamp(a.uv[1] * w0 + b.uv[1] * w1 + c.uv[1] * w2, 0.0f, 1.0f);
+                    const uint32_t tx = std::min(tex->width - 1u, static_cast<uint32_t>(u * static_cast<float>(tex->width - 1u)));
+                    const uint32_t ty = std::min(tex->height - 1u, static_cast<uint32_t>(v * static_cast<float>(tex->height - 1u)));
+                    const uint8_t* tp = tex->rgba.data() + (static_cast<size_t>(ty) * tex->width + tx) * 4u;
+                    r *= tp[0] / 255.0f;
+                    g *= tp[1] / 255.0f;
+                    bl *= tp[2] / 255.0f;
+                    al *= tp[3] / 255.0f;
+                }
+
+                uint8_t* dst = fb.data() + (static_cast<size_t>(py) * W + static_cast<size_t>(px)) * 4u;
+                const float sa = std::clamp(al, 0.0f, 1.0f);
+                const float da = 1.0f - sa;
+                dst[0] = static_cast<uint8_t>(std::clamp(r * sa * 255.0f + dst[0] * da, 0.0f, 255.0f));
+                dst[1] = static_cast<uint8_t>(std::clamp(g * sa * 255.0f + dst[1] * da, 0.0f, 255.0f));
+                dst[2] = static_cast<uint8_t>(std::clamp(bl * sa * 255.0f + dst[2] * da, 0.0f, 255.0f));
+                dst[3] = 255;
+            }
+        }
+    };
+
+    if (!batches.empty()) {
+        for (const auto& batch : batches) {
+            const unative::Gx2DecodedTexture* tex = batch.tex_image_va ? gx2.find_decoded_texture(batch.tex_image_va) : nullptr;
+            const size_t end = std::min<size_t>(verts.size(), static_cast<size_t>(batch.first_vertex) + batch.vertex_count);
+            for (size_t i = batch.first_vertex; i + 2 < end; i += 3) {
+                raster_tri(verts[i], verts[i + 1], verts[i + 2], tex);
+            }
+        }
+    } else {
+        for (size_t i = 0; i + 2 < verts.size(); i += 3) {
+            raster_tri(verts[i], verts[i + 1], verts[i + 2], nullptr);
+        }
+    }
 }
 
 } // namespace
@@ -142,6 +274,89 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (cmd == "dumpframe") {
+        const uint64_t target_frames = (argc >= 4) ? std::stoull(argv[3]) : 10ull;
+        const std::filesystem::path out_dir = (argc >= 5) ? argv[4] : "dump_out";
+        const uint64_t max_steps = (argc >= 6) ? std::stoull(argv[5]) : 1'500'000'000ull;
+        std::filesystem::create_directories(out_dir);
+
+        session.cafe_os_mut().set_profile_hle(true);
+        session.gx2_mut().set_trace_draws(true);
+
+        unative::VulkanConfig vk_cfg{};
+        session.attach_graphics(nullptr, vk_cfg);
+
+        uint64_t dumped_frames = 0;
+        session.gx2_mut().set_swap_callback([&](const unative::Gx2State& gx2) {
+            const uint64_t fnum = gx2.stats().frame_count;
+            if (!gx2.frame_vertices().empty() && (dumped_frames == 0 || fnum >= target_frames)) {
+                std::vector<uint8_t> fb;
+                software_rasterize_frame(gx2, 1280, 720, fb);
+                const auto fname = out_dir / ("frame_" + std::to_string(fnum) + ".bmp");
+                write_bmp_rgba(fname, 1280, 720, fb.data());
+                std::cout << "[DUMP] Wrote " << fname.string()
+                          << " (verts=" << gx2.frame_vertices().size()
+                          << ", batches=" << gx2.frame_batches().size()
+                          << ", textures=" << gx2.decoded_textures().size() << ")\n";
+                dumped_frames++;
+            }
+            if (fnum >= target_frames) {
+                session.request_stop();
+            }
+        });
+
+        (void)session.run(max_steps);
+
+        // Dump up to 12 decoded GX2 textures so we can visually inspect detiling & formats!
+        size_t ti = 0;
+        for (const auto& [va, tex] : session.gx2().decoded_textures()) {
+            if (ti >= 12) break;
+            char tname[64];
+            std::snprintf(tname, sizeof(tname), "tex_%zu_0x%X_%ux%u.bmp", ti, va, tex.width, tex.height);
+            write_bmp_rgba(out_dir / tname, tex.width, tex.height, tex.rgba.data());
+            ti++;
+        }
+
+        const auto& diag = session.cafe_os().diagnostics();
+        std::cout << "\n=== DumpFrame Summary ===\n"
+                  << "Instructions executed: " << session.cpu().instructions_executed << "\n"
+                  << "GX2 frames swapped:    " << diag.gx2_swaps << "\n"
+                  << "GX2 draws / verts:     " << session.gx2().stats().draw_calls << " / "
+                  << session.gx2().stats().vertices_submitted << "\n"
+                  << "Decoded textures:      " << session.gx2().decoded_textures().size() << "\n"
+                  << "Audio PCM frames:      " << session.audio().frames_submitted()
+                  << " (non-silent=" << session.audio().nonzero_frames() << ")\n"
+                  << "FS reads:              " << diag.fs_reads << "\n";
+
+        // Print GX2 & Audio HLE call histogram sorted by frequency
+        std::vector<std::pair<uint64_t, std::string>> gx2_calls, audio_calls;
+        for (const auto& [k, cnt] : session.cafe_os().hle_call_counts()) {
+            if (k.rfind("gx2::", 0) == 0) gx2_calls.emplace_back(cnt, k);
+            else if (k.rfind("snd", 0) == 0) audio_calls.emplace_back(cnt, k);
+        }
+        std::sort(gx2_calls.begin(), gx2_calls.end(), std::greater<>());
+        std::sort(audio_calls.begin(), audio_calls.end(), std::greater<>());
+        std::cout << "\nTop GX2 HLE calls:\n";
+        for (size_t i = 0; i < gx2_calls.size() && i < 40; ++i) {
+            std::cout << "  " << std::setw(8) << gx2_calls[i].first << "  " << gx2_calls[i].second << "\n";
+        }
+        std::cout << "\nTop Audio HLE calls:\n";
+        for (size_t i = 0; i < audio_calls.size() && i < 30; ++i) {
+            std::cout << "  " << std::setw(8) << audio_calls[i].first << "  " << audio_calls[i].second << "\n";
+        }
+        std::cout << "\nGuest Threads:\n";
+        for (const auto& tl : session.cafe_os().debug_thread_states()) {
+            std::cout << "  " << tl << "\n";
+        }
+        if (!diag.missing_imports.empty()) {
+            std::cout << "\nMissing Cafe OS imports:\n";
+            for (const auto& [sym, cnt] : diag.missing_imports) {
+                std::cout << "  " << std::setw(8) << cnt << "  " << sym << "\n";
+            }
+        }
+        return 0;
+    }
+
     if (cmd == "run" || cmd == "trace") {
         uint64_t max_steps = 1'000'000;
         if (argc >= 4) max_steps = std::stoull(argv[3]);
@@ -174,6 +389,10 @@ int main(int argc, char** argv) {
             for (const auto& line : tail) {
                 std::cout << "  " << line << "\n";
             }
+        }
+        std::cout << "\nGuest Threads:\n";
+        for (const auto& tl : session.cafe_os().debug_thread_states()) {
+            std::cout << "  " << tl << "\n";
         }
         if (!diag.missing_imports.empty()) {
             std::cout << "Missing Cafe OS imports:\n";

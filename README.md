@@ -4,7 +4,7 @@
 
 **Ahead-of-Time (AOT) Wii U Static Recompiler & Native Vulkan Runtime for Android**
 
-[![Release](https://img.shields.io/badge/release-v0.12%20Alpha-0095C8?style=for-the-badge&logo=github)](https://github.com/1738cordless/U-Native/releases)
+[![Release](https://img.shields.io/badge/release-v0.13%20Alpha-0095C8?style=for-the-badge&logo=github)](https://github.com/1738cordless/U-Native/releases)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-2EE59D?style=for-the-badge)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Android%20ARM64-3DDC84?style=for-the-badge&logo=android&logoColor=white)](#requirements)
 [![Graphics](https://img.shields.io/badge/graphics-Vulkan%201.3-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)](#architecture)

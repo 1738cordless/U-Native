@@ -52,7 +52,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.launch
 import org.unative.app.BuildConfig
 import org.unative.app.gpu.InstalledGpuDriver
@@ -66,6 +65,7 @@ import org.unative.app.ui.components.ConsoleGlassCard
 import org.unative.app.ui.components.ConsolePrimaryButton
 import org.unative.app.ui.components.ConsoleSecondaryButton
 import org.unative.app.ui.components.ConsoleStatusPill
+import org.unative.app.ui.components.FloatingSheetHeader
 import org.unative.app.ui.components.ThemePreviewCard
 import org.unative.app.ui.components.consoleFocusable
 import org.unative.app.ui.state.FrameGenMode
@@ -111,9 +111,10 @@ fun SettingsScreen(
     onPickBuildsFolderClick: () -> Unit = {},
     onPickSavesFolderClick: () -> Unit = {},
     onResetCustomStorageFoldersClick: () -> Unit = {},
+    onCloseClick: () -> Unit = {},
+    onOpenDriverDownloaderClick: () -> Unit = {},
     onSettingsChanged: (UNativeSettings) -> Unit,
     onInstallDriverZipClick: () -> Unit,
-    onDriverDownloadedAndInstalled: (InstalledGpuDriver) -> Unit = {},
     onDeleteDriverClick: (InstalledGpuDriver) -> Unit,
     onAddGameFolderClick: () -> Unit,
     onRemoveGameFolderClick: (String) -> Unit,
@@ -124,9 +125,8 @@ fun SettingsScreen(
 ) {
     val palette = LocalUNativeColors.current
     val config = LocalConfiguration.current
-    val isWide = config.screenWidthDp >= 680
+    val isWide = config.screenWidthDp >= 640
     var activeCategory by remember { mutableStateOf(SettingsCategory.STORAGE) }
-    var showDriverDownloader by remember { mutableStateOf(false) }
     val initialCategoryFocus = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
@@ -134,31 +134,34 @@ fun SettingsScreen(
         runCatching { initialCategoryFocus.requestFocus() }
     }
 
-    if (isWide) {
-        // Landscape Handheld / Tablet Wii U-style 2-pane Settings layout
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 24.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            // Left Frosted Category Rail
-            ConsoleGlassCard(
+    Column(modifier = Modifier.fillMaxSize()) {
+        FloatingSheetHeader(
+            title = "System Settings",
+            subtitle = "U Native v${BuildConfig.VERSION_NAME}",
+            onClose = onCloseClick
+        )
+        HorizontalDivider(color = palette.divider)
+
+        if (isWide) {
+            // Landscape Floating 2-Pane Console Settings Layout
+            Row(
                 modifier = Modifier
-                    .width(216.dp)
-                    .fillMaxHeight(),
-                cornerRadius = 22.dp,
-                contentPadding = PaddingValues(12.dp)
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text(
-                    text = "System Settings",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = palette.textPrimary,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
-                )
-                Spacer(Modifier.height(4.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                // Left Category Rail
+                Column(
+                    modifier = Modifier
+                        .width(196.dp)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(palette.glassCardSubtle)
+                        .border(1.dp, palette.glassBorder, RoundedCornerShape(14.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     SettingsCategory.entries.forEachIndexed { idx, cat ->
                         val selected = activeCategory == cat
                         Row(
@@ -166,34 +169,34 @@ fun SettingsScreen(
                                 .fillMaxWidth()
                                 .then(if (idx == 0) Modifier.focusRequester(initialCategoryFocus) else Modifier)
                                 .consoleFocusable(
-                                    cornerRadius = 15.dp,
-                                    scaleOnFocus = 1.03f,
+                                    cornerRadius = 11.dp,
+                                    scaleOnFocus = 1.02f,
                                     isSelected = selected,
                                     onClick = { activeCategory = cat }
                                 )
                                 .background(
-                                    if (selected) cat.accent.copy(alpha = if (palette.isDark) 0.22f else 0.14f)
+                                    if (selected) cat.accent.copy(alpha = if (palette.isDark) 0.20f else 0.12f)
                                     else Color.Transparent,
-                                    RoundedCornerShape(15.dp)
+                                    RoundedCornerShape(11.dp)
                                 )
                                 .border(
                                     width = if (selected) 1.dp else 0.dp,
                                     color = if (selected) cat.accent.copy(alpha = 0.55f) else Color.Transparent,
-                                    shape = RoundedCornerShape(15.dp)
+                                    shape = RoundedCornerShape(11.dp)
                                 )
-                                .padding(horizontal = 12.dp, vertical = 11.dp),
+                                .padding(horizontal = 11.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(9.dp)
                         ) {
                             Icon(
                                 imageVector = cat.icon,
                                 contentDescription = null,
                                 tint = if (selected) cat.accent else palette.textSecondary,
-                                modifier = Modifier.size(19.dp)
+                                modifier = Modifier.size(18.dp)
                             )
                             Text(
                                 text = cat.label,
-                                fontSize = 13.sp,
+                                fontSize = 12.5.sp,
                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                 color = if (selected) palette.textPrimary else palette.textSecondary,
                                 maxLines = 1,
@@ -202,148 +205,130 @@ fun SettingsScreen(
                         }
                     }
                 }
-                Spacer(Modifier.weight(1f))
-                HorizontalDivider(color = palette.divider)
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    text = "U Native v${BuildConfig.VERSION_NAME}",
-                    fontSize = 11.sp,
-                    color = palette.textMuted,
-                    modifier = Modifier.padding(horizontal = 8.dp)
-                )
-            }
 
-            // Right Category Detail Content
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                SettingsCategoryBody(
-                    category = activeCategory,
-                    settings = settings,
-                    installedDrivers = installedDrivers,
-                    storageVolumes = storageVolumes,
-                    sameBuildsAndSaves = sameBuildsAndSaves,
-                    buildsLocationDisplay = buildsLocationDisplay,
-                    savesLocationDisplay = savesLocationDisplay,
-                    hasCustomStorageFolders = hasCustomStorageFolders,
-                    gameFolderUris = gameFolderUris,
-                    cacheSizeBytes = cacheSizeBytes,
-                    controllerConnected = controllerConnected,
-                    controllerName = controllerName,
-                    showControllerHints = showControllerHints,
-                    globalFrameGen = globalFrameGen,
-                    globalAsyncShaders = globalAsyncShaders,
-                    onShowControllerHintsChanged = onShowControllerHintsChanged,
-                    onGlobalFrameGenChanged = onGlobalFrameGenChanged,
-                    onGlobalAsyncShadersChanged = onGlobalAsyncShadersChanged,
-                    onSameBuildsAndSavesChanged = onSameBuildsAndSavesChanged,
-                    onPickBuildsFolderClick = onPickBuildsFolderClick,
-                    onPickSavesFolderClick = onPickSavesFolderClick,
-                    onResetCustomStorageFoldersClick = onResetCustomStorageFoldersClick,
-                    onSettingsChanged = onSettingsChanged,
-                    onInstallDriverZipClick = onInstallDriverZipClick,
-                    onOpenDriverDownloaderClick = { showDriverDownloader = true },
-                    onDeleteDriverClick = onDeleteDriverClick,
-                    onAddGameFolderClick = onAddGameFolderClick,
-                    onRemoveGameFolderClick = onRemoveGameFolderClick,
-                    onClearCacheClick = onClearCacheClick,
-                    onRescanFoldersClick = onRescanFoldersClick,
-                    onRerunSetupClick = onRerunSetupClick,
-                    onShareLogsClick = onShareLogsClick
-                )
-                Spacer(Modifier.height(12.dp))
-            }
-        }
-    } else {
-        // Portrait Phone Layout: Horizontal Category Pill Strip + Scrollable Cards
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                SettingsCategory.entries.forEachIndexed { idx, cat ->
-                    ConsoleSecondaryButton(
-                        text = cat.label,
-                        selected = activeCategory == cat,
-                        onClick = { activeCategory = cat },
-                        modifier = if (idx == 0) Modifier.focusRequester(initialCategoryFocus) else Modifier,
-                        leadingIcon = {
-                            Icon(cat.icon, contentDescription = null, modifier = Modifier.size(16.dp))
-                        }
+                // Right Category Detail Content
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    SettingsCategoryBody(
+                        category = activeCategory,
+                        settings = settings,
+                        installedDrivers = installedDrivers,
+                        storageVolumes = storageVolumes,
+                        sameBuildsAndSaves = sameBuildsAndSaves,
+                        buildsLocationDisplay = buildsLocationDisplay,
+                        savesLocationDisplay = savesLocationDisplay,
+                        hasCustomStorageFolders = hasCustomStorageFolders,
+                        gameFolderUris = gameFolderUris,
+                        cacheSizeBytes = cacheSizeBytes,
+                        controllerConnected = controllerConnected,
+                        controllerName = controllerName,
+                        showControllerHints = showControllerHints,
+                        globalFrameGen = globalFrameGen,
+                        globalAsyncShaders = globalAsyncShaders,
+                        onShowControllerHintsChanged = onShowControllerHintsChanged,
+                        onGlobalFrameGenChanged = onGlobalFrameGenChanged,
+                        onGlobalAsyncShadersChanged = onGlobalAsyncShadersChanged,
+                        onSameBuildsAndSavesChanged = onSameBuildsAndSavesChanged,
+                        onPickBuildsFolderClick = onPickBuildsFolderClick,
+                        onPickSavesFolderClick = onPickSavesFolderClick,
+                        onResetCustomStorageFoldersClick = onResetCustomStorageFoldersClick,
+                        onSettingsChanged = onSettingsChanged,
+                        onInstallDriverZipClick = onInstallDriverZipClick,
+                        onOpenDriverDownloaderClick = onOpenDriverDownloaderClick,
+                        onDeleteDriverClick = onDeleteDriverClick,
+                        onAddGameFolderClick = onAddGameFolderClick,
+                        onRemoveGameFolderClick = onRemoveGameFolderClick,
+                        onClearCacheClick = onClearCacheClick,
+                        onRescanFoldersClick = onRescanFoldersClick,
+                        onRerunSetupClick = onRerunSetupClick,
+                        onShareLogsClick = onShareLogsClick
                     )
+                    Spacer(Modifier.height(10.dp))
                 }
             }
-
+        } else {
+            // Portrait Layout: Horizontal Category Strip + Scrollable Cards
             Column(
                 modifier = Modifier
-                    .fillMaxWidth()
                     .weight(1f)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                SettingsCategoryBody(
-                    category = activeCategory,
-                    settings = settings,
-                    installedDrivers = installedDrivers,
-                    storageVolumes = storageVolumes,
-                    sameBuildsAndSaves = sameBuildsAndSaves,
-                    buildsLocationDisplay = buildsLocationDisplay,
-                    savesLocationDisplay = savesLocationDisplay,
-                    hasCustomStorageFolders = hasCustomStorageFolders,
-                    gameFolderUris = gameFolderUris,
-                    cacheSizeBytes = cacheSizeBytes,
-                    controllerConnected = controllerConnected,
-                    controllerName = controllerName,
-                    showControllerHints = showControllerHints,
-                    globalFrameGen = globalFrameGen,
-                    globalAsyncShaders = globalAsyncShaders,
-                    onShowControllerHintsChanged = onShowControllerHintsChanged,
-                    onGlobalFrameGenChanged = onGlobalFrameGenChanged,
-                    onGlobalAsyncShadersChanged = onGlobalAsyncShadersChanged,
-                    onSameBuildsAndSavesChanged = onSameBuildsAndSavesChanged,
-                    onPickBuildsFolderClick = onPickBuildsFolderClick,
-                    onPickSavesFolderClick = onPickSavesFolderClick,
-                    onResetCustomStorageFoldersClick = onResetCustomStorageFoldersClick,
-                    onSettingsChanged = onSettingsChanged,
-                    onInstallDriverZipClick = onInstallDriverZipClick,
-                    onOpenDriverDownloaderClick = { showDriverDownloader = true },
-                    onDeleteDriverClick = onDeleteDriverClick,
-                    onAddGameFolderClick = onAddGameFolderClick,
-                    onRemoveGameFolderClick = onRemoveGameFolderClick,
-                    onClearCacheClick = onClearCacheClick,
-                    onRescanFoldersClick = onRescanFoldersClick,
-                    onRerunSetupClick = onRerunSetupClick,
-                    onShareLogsClick = onShareLogsClick
-                )
-                Spacer(Modifier.height(16.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SettingsCategory.entries.forEachIndexed { idx, cat ->
+                        ConsoleSecondaryButton(
+                            text = cat.label,
+                            selected = activeCategory == cat,
+                            onClick = { activeCategory = cat },
+                            modifier = if (idx == 0) Modifier.focusRequester(initialCategoryFocus) else Modifier,
+                            leadingIcon = {
+                                Icon(cat.icon, contentDescription = null, modifier = Modifier.size(15.dp))
+                            }
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    SettingsCategoryBody(
+                        category = activeCategory,
+                        settings = settings,
+                        installedDrivers = installedDrivers,
+                        storageVolumes = storageVolumes,
+                        sameBuildsAndSaves = sameBuildsAndSaves,
+                        buildsLocationDisplay = buildsLocationDisplay,
+                        savesLocationDisplay = savesLocationDisplay,
+                        hasCustomStorageFolders = hasCustomStorageFolders,
+                        gameFolderUris = gameFolderUris,
+                        cacheSizeBytes = cacheSizeBytes,
+                        controllerConnected = controllerConnected,
+                        controllerName = controllerName,
+                        showControllerHints = showControllerHints,
+                        globalFrameGen = globalFrameGen,
+                        globalAsyncShaders = globalAsyncShaders,
+                        onShowControllerHintsChanged = onShowControllerHintsChanged,
+                        onGlobalFrameGenChanged = onGlobalFrameGenChanged,
+                        onGlobalAsyncShadersChanged = onGlobalAsyncShadersChanged,
+                        onSameBuildsAndSavesChanged = onSameBuildsAndSavesChanged,
+                        onPickBuildsFolderClick = onPickBuildsFolderClick,
+                        onPickSavesFolderClick = onPickSavesFolderClick,
+                        onResetCustomStorageFoldersClick = onResetCustomStorageFoldersClick,
+                        onSettingsChanged = onSettingsChanged,
+                        onInstallDriverZipClick = onInstallDriverZipClick,
+                        onOpenDriverDownloaderClick = onOpenDriverDownloaderClick,
+                        onDeleteDriverClick = onDeleteDriverClick,
+                        onAddGameFolderClick = onAddGameFolderClick,
+                        onRemoveGameFolderClick = onRemoveGameFolderClick,
+                        onClearCacheClick = onClearCacheClick,
+                        onRescanFoldersClick = onRescanFoldersClick,
+                        onRerunSetupClick = onRerunSetupClick,
+                        onShareLogsClick = onShareLogsClick
+                    )
+                    Spacer(Modifier.height(12.dp))
+                }
             }
         }
-    }
-
-    if (showDriverDownloader) {
-        DriverDownloaderDialog(
-            onDriverInstalled = { drv ->
-                onDriverDownloadedAndInstalled(drv)
-                showDriverDownloader = false
-            },
-            onDismiss = { showDriverDownloader = false }
-        )
     }
 }
 
 @Composable
-internal fun DriverDownloaderDialog(
+internal fun DriverDownloaderSheetContent(
     onDriverInstalled: (InstalledGpuDriver) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -386,47 +371,20 @@ internal fun DriverDownloaderDialog(
         loadSource(0)
     }
 
-    Dialog(onDismissRequest = { if (downloadingAsset == null) onDismiss() }) {
-        ConsoleGlassCard(
+    Column(modifier = Modifier.fillMaxSize()) {
+        FloatingSheetHeader(
+            title = "Download GPU Drivers",
+            subtitle = "Open-source Adreno Mesa Turnip releases",
+            onClose = { if (downloadingAsset == null) onDismiss() }
+        )
+        HorizontalDivider(color = palette.divider)
+
+        Column(
             modifier = Modifier
-                .widthIn(min = 340.dp, max = 580.dp)
-                .heightIn(max = 520.dp)
-                .onPreviewKeyEvent { ev ->
-                    if (ev.type == KeyEventType.KeyDown &&
-                        (ev.key == Key.ButtonB || ev.key == Key.Escape || ev.key == Key.Back)
-                    ) {
-                        if (downloadingAsset == null) onDismiss()
-                        true
-                    } else false
-                },
-            cornerRadius = 22.dp,
-            elevated = true,
-            contentPadding = PaddingValues(20.dp)
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 12.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Download GPU Drivers", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                    Text("Open-source Adreno Mesa Turnip releases", fontSize = 11.5.sp, color = palette.textSecondary)
-                }
-                Box(
-                    modifier = Modifier
-                        .consoleFocusable(
-                            cornerRadius = 8.dp,
-                            enabled = downloadingAsset == null,
-                            onClick = onDismiss
-                        )
-                        .padding(4.dp)
-                ) {
-                    Icon(Icons.Rounded.Close, "Close", tint = palette.textSecondary, modifier = Modifier.size(18.dp))
-                }
-            }
-
-            Spacer(Modifier.height(12.dp))
-
             // Source repository tabs
             Row(
                 modifier = Modifier
@@ -484,7 +442,7 @@ internal fun DriverDownloaderDialog(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(180.dp),
+                        .weight(1f),
                     contentAlignment = Alignment.Center
                 ) {
                     Column(
@@ -522,7 +480,7 @@ internal fun DriverDownloaderDialog(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f, fill = false)
+                        .weight(1f)
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -530,9 +488,9 @@ internal fun DriverDownloaderDialog(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
+                                .clip(RoundedCornerShape(12.dp))
                                 .background(palette.glassCardSubtle)
-                                .border(1.dp, palette.glassBorder, RoundedCornerShape(14.dp))
+                                .border(1.dp, palette.glassBorder, RoundedCornerShape(12.dp))
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {

@@ -37,6 +37,80 @@ float read_guest_float_swapped(const GuestMemory& mem, uint32_t addr, uint32_t e
 bool is_finite_f(float v) noexcept {
     return std::isfinite(v) && std::abs(v) < 1.0e6f;
 }
+
+// Clean-room AMD R600 / Wii U Latte (2 pipes, 4 banks, 256B pipe interleave) texture address calculator.
+// Returns element index (pixel index for uncompressed, 4x4 block index for BCn) or byte offset.
+uint32_t latte_micro_tile_index(uint32_t x, uint32_t y, uint32_t bpp_bits) noexcept {
+    const uint32_t x0 = (x >> 0) & 1u, x1 = (x >> 1) & 1u, x2 = (x >> 2) & 1u;
+    const uint32_t y0 = (y >> 0) & 1u, y1 = (y >> 1) & 1u, y2 = (y >> 2) & 1u;
+    switch (bpp_bits) {
+        case 8:   return (x0 << 0) | (x1 << 1) | (x2 << 2) | (y1 << 3) | (y0 << 4) | (y2 << 5);
+        case 16:  return (x0 << 0) | (x1 << 1) | (x2 << 2) | (y0 << 3) | (y1 << 4) | (y2 << 5);
+        case 32:  return (x0 << 0) | (x1 << 1) | (y0 << 2) | (x2 << 3) | (y1 << 4) | (y2 << 5);
+        case 64:  return (x0 << 0) | (y0 << 1) | (x1 << 2) | (x2 << 3) | (y1 << 4) | (y2 << 5);
+        case 128: return (y0 << 0) | (x0 << 1) | (x1 << 2) | (x2 << 3) | (y1 << 4) | (y2 << 5);
+        default:  return (x0 << 0) | (x1 << 1) | (y0 << 2) | (x2 << 3) | (y1 << 4) | (y2 << 5);
+    }
+}
+
+size_t latte_macro_tiled_byte_offset(uint32_t x, uint32_t y, uint32_t bpp_bits, uint32_t pitch,
+                                     uint32_t tile_mode, uint32_t swizzle) noexcept {
+    constexpr uint32_t NUM_PIPES = 2u;
+    constexpr uint32_t NUM_BANKS = 4u;
+    constexpr uint32_t PIPE_INTERLEAVE_BYTES = 256u;
+    constexpr uint32_t SPLIT_SIZE = 2048u;
+
+    const uint32_t micro_tile_bytes = (64u * bpp_bits + 7u) / 8u;
+    const uint32_t pixel_index = latte_micro_tile_index(x, y, bpp_bits);
+    const uint32_t elem_offset = (pixel_index * bpp_bits) >> 3;
+
+    // Determine macro tile aspect ratio for 2D_TILED_THIN1 (4/8), THIN2 (5/9), THIN4 (6/10)
+    uint32_t macro_aspect = 1u;
+    if (tile_mode == 5u || tile_mode == 9u) macro_aspect = 2u;
+    else if (tile_mode == 6u || tile_mode == 10u) macro_aspect = 4u;
+
+    const uint32_t macro_tile_width  = (8u * NUM_BANKS) / macro_aspect; // 32 for THIN1
+    const uint32_t macro_tile_height = (8u * NUM_PIPES) * macro_aspect; // 16 for THIN1
+
+    const uint32_t pipe_swizzle = (swizzle >> 8) & 1u;
+    const uint32_t bank_swizzle = (swizzle >> 9) & 3u;
+
+    // R600/Latte pipe & bank coordinate hashing (2 pipes, 4 banks)
+    const uint32_t pipe = (((y >> 3) ^ (x >> 3)) & 1u) ^ pipe_swizzle;
+    const uint32_t bank_bit0 = ((y >> 5) ^ (x >> 3)) & 1u;
+    const uint32_t bank_bit1 = ((y >> 4) ^ (x >> 4)) & 1u;
+    const uint32_t bank = ((bank_bit0 | (bank_bit1 << 1)) ^ bank_swizzle) & 3u;
+
+    const uint32_t macro_tiles_per_row = std::max(1u, pitch / macro_tile_width);
+    const uint32_t macro_tile_index = (y / macro_tile_height) * macro_tiles_per_row + (x / macro_tile_width);
+
+    // Unified R600/Latte byte address assembly for all bpp (8, 16, 32, 64, 128 bits/element):
+    // Within each (pipe, bank) channel, micro-tiles pack sequentially; then insert [bank(2) | pipe(1)] at bit 8.
+    const size_t total_offset = static_cast<size_t>(elem_offset) +
+                                static_cast<size_t>(macro_tile_index) * static_cast<size_t>(micro_tile_bytes);
+    const size_t offset_low  = total_offset & (PIPE_INTERLEAVE_BYTES - 1u);
+    const size_t offset_high = (total_offset & ~size_t(PIPE_INTERLEAVE_BYTES - 1u)) << 3;
+    (void)SPLIT_SIZE;
+
+    return offset_low
+         | (static_cast<size_t>(pipe) << 8)
+         | (static_cast<size_t>(bank) << 9)
+         | offset_high;
+}
+
+void apply_gx2_comp_map(uint8_t rgba[4], uint32_t comp_map) noexcept {
+    // Default identity map is 0x00010203 (R=0, G=1, B=2, A=3); 0 also treated as identity.
+    if (comp_map == 0u || comp_map == 0x00010203u) return;
+    const uint8_t src[6] = {rgba[0], rgba[1], rgba[2], rgba[3], 0u, 255u};
+    const uint32_t s0 = (comp_map >> 24) & 0xFFu;
+    const uint32_t s1 = (comp_map >> 16) & 0xFFu;
+    const uint32_t s2 = (comp_map >> 8)  & 0xFFu;
+    const uint32_t s3 = (comp_map >> 0)  & 0xFFu;
+    if (s0 < 6u) rgba[0] = src[s0];
+    if (s1 < 6u) rgba[1] = src[s1];
+    if (s2 < 6u) rgba[2] = src[s2];
+    if (s3 < 6u) rgba[3] = src[s3];
+}
 } // namespace
 
 void Gx2State::init(uint32_t cmd_buffer_addr, uint32_t cmd_buffer_size) {
@@ -57,6 +131,8 @@ void Gx2State::init(uint32_t cmd_buffer_addr, uint32_t cmd_buffer_size) {
     vs_uniform_regs_.fill(0.0f);
     ps_uniform_regs_.fill(0.0f);
     has_vs_uniforms_ = false;
+    last_lyt_pane_slot_ = 0;
+    last_lyt_uv_slot_ = 0;
     active_vs_hash_ = 0;
     active_ps_hash_ = 0;
     recording_dl_va_ = 0;
@@ -220,6 +296,19 @@ void Gx2State::set_vertex_uniform_reg(uint32_t offset, std::span<const float> va
         }
     }
     has_vs_uniforms_ = true;
+    // Track most recently updated nw::lyt pane-size rect (w, h, ox, oy) and UV row slots
+    if (values.size() == 4 && (offset == 56u || offset == 60u || offset == 64u)) {
+        const float pw = values[0], ph = values[1], ox = values[2], oy = values[3];
+        if (pw >= 8.0f && pw <= 4096.0f && ph >= 8.0f && ph <= 4096.0f &&
+            std::abs(ox) <= 4096.0f && std::abs(oy) <= 4096.0f) {
+            last_lyt_pane_slot_ = offset;
+        }
+    }
+    if (values.size() == 4 && (offset == 48u || offset == 52u)) {
+        if (is_finite_f(values[0]) && std::abs(values[0]) > 1.0e-4f && std::abs(values[0]) <= 32.0f) {
+            last_lyt_uv_slot_ = offset;
+        }
+    }
 }
 
 void Gx2State::set_pixel_uniform_reg(uint32_t offset, std::span<const float> values) {
@@ -247,9 +336,15 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
     const uint32_t w = mem.read32(tex_va + 0x04);
     const uint32_t h = mem.read32(tex_va + 0x08);
     const uint32_t fmt = mem.read32(tex_va + 0x14);
-    const uint32_t tile_mode = mem.read32(tex_va + 0x1C);
+    const uint32_t use = mem.read32(tex_va + 0x1C);
+    const uint32_t img_size = mem.read32(tex_va + 0x20);
     const uint32_t img_va = mem.read32(tex_va + 0x24);
+    const uint32_t tile_mode = mem.read32(tex_va + 0x30);
+    const uint32_t swizzle = mem.read32(tex_va + 0x34);
     const uint32_t pitch = std::max(w, mem.read32(tex_va + 0x3C));
+    const uint32_t comp_map = mem.read32(tex_va + 0x84);
+    (void)use;
+    (void)comp_map;
 
     if (!img_va || w == 0 || h == 0 || w > 4096 || h > 4096) {
         active_tex0_va_ = 0;
@@ -265,29 +360,45 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
 
     const uint32_t fmt_base = fmt & 0x3Fu;
     const bool is_bc1 = (fmt_base == 0x31u);
+    const bool is_bc2 = (fmt_base == 0x32u);
     const bool is_bc3 = (fmt_base == 0x33u);
+    const bool is_bc4 = (fmt_base == 0x34u);
+    const bool is_bc5 = (fmt_base == 0x35u);
+    const bool is_bc  = (is_bc1 || is_bc2 || is_bc3 || is_bc4 || is_bc5);
     uint32_t bpp = 4;
     if (fmt_base == 0x01) bpp = 1;
     else if (fmt_base == 0x07 || fmt_base == 0x08 || fmt_base == 0x0B) bpp = 2;
     else if (fmt_base == 0x1A) bpp = 4;
-    else if (is_bc1 || is_bc3) bpp = is_bc1 ? 8u : 16u; // bytes per 4x4 BC block
+    else if (is_bc) bpp = (is_bc1 || is_bc4) ? 8u : 16u; // bytes per 4x4 BC block
     else {
-        // Unsupported compressed/exotic format for now -> untextured fallback
+        if (trace_draws_) {
+            char ubuf[160];
+            std::snprintf(ubuf, sizeof(ubuf), "GX2Tex UNSUPPORTED fmt=0x%X (base=0x%X) va=0x%X %ux%u tile=%u",
+                          fmt, fmt_base, img_va, w, h, tile_mode);
+            Logger::info("GX2Tex", ubuf);
+        }
         active_tex0_va_ = 0;
         active_tex0_hash_ = 0;
         return;
     }
 
-    const uint32_t bw = (is_bc1 || is_bc3) ? ((w + 3u) >> 2) : w;
-    const uint32_t bh = (is_bc1 || is_bc3) ? ((h + 3u) >> 2) : h;
-    const uint32_t bpitch = (is_bc1 || is_bc3) ? std::max(bw, (pitch + 3u) >> 2) : pitch;
-    const size_t src_bytes = static_cast<size_t>(bpitch) * static_cast<size_t>(bh) * bpp;
+    const uint32_t bw = is_bc ? ((w + 3u) >> 2) : w;
+    const uint32_t bh = is_bc ? ((h + 3u) >> 2) : h;
+    const uint32_t bpitch = is_bc ? std::max(bw, (pitch + 3u) >> 2) : pitch;
+    const size_t calc_bytes = static_cast<size_t>(bpitch) * static_cast<size_t>(bh) * bpp;
+    const size_t src_bytes = std::max<size_t>(calc_bytes, img_size);
     const uint8_t* src = mem.translate(img_va, src_bytes);
+    size_t src_avail = src ? src_bytes : 0;
+    if (!src) {
+        src = mem.translate(img_va, calc_bytes);
+        src_avail = src ? calc_bytes : 0;
+    }
     if (!src) {
         const size_t min_bytes = (bh > 0)
             ? (static_cast<size_t>(bpitch) * static_cast<size_t>(bh - 1) * bpp + static_cast<size_t>(bw) * bpp)
             : bpp;
         src = mem.translate(img_va, min_bytes);
+        src_avail = src ? min_bytes : 0;
         if (!src) {
             active_tex0_va_ = 0;
             active_tex0_hash_ = 0;
@@ -295,17 +406,17 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
         }
     }
 
-    if (trace_draws_ && decoded_textures_.size() < 12) {
-        char tbuf[192];
-        std::snprintf(tbuf, sizeof(tbuf), "GX2Tex va=0x%X %ux%u pitch=%u fmt=0x%X tile=%u",
-                      img_va, w, h, pitch, fmt, tile_mode);
+    if (trace_draws_ && decoded_textures_.size() < 16) {
+        char tbuf[224];
+        std::snprintf(tbuf, sizeof(tbuf), "GX2Tex va=0x%X %ux%u pitch=%u fmt=0x%X tile=%u swz=0x%X imgSz=0x%X comp=0x%08X",
+                      img_va, w, h, pitch, fmt, tile_mode, swizzle, img_size, comp_map);
         Logger::info("GX2Tex", tbuf);
     }
 
     // Fast content sample hash (metadata + 64 evenly spaced 32-bit samples)
     uint64_t hval = 14695981039346656037ull;
     auto mix = [&](uint64_t v) { hval ^= v; hval *= 1099511628211ull; };
-    mix(w); mix(h); mix(fmt); mix(pitch); mix(tile_mode);
+    mix(w); mix(h); mix(fmt); mix(pitch); mix(tile_mode); mix(swizzle); mix(comp_map);
     const size_t sample_span = static_cast<size_t>(bw) * static_cast<size_t>(bh) * bpp;
     const size_t stride_s = std::max<size_t>(4, sample_span / 64);
     for (size_t off = 0; off + 4 <= sample_span; off += stride_s) {
@@ -335,56 +446,98 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
     dt.hash = hval;
     dt.rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
 
-    // Decode linear RGBA8 / R5G6B5 / RGBA4 / RG8 / R8 (and 8x8 micro-tiled fallback if tile_mode >= 2)
-    auto read_pixel_rgba = [&](uint32_t x, uint32_t y, uint8_t* out) {
-        size_t idx = static_cast<size_t>(y) * pitch + x;
-        if (tile_mode >= 2 && (pitch % 8u) == 0 && (h % 8u) == 0) {
-            // Standard R600/Latte 1D_THIN1 8x8 micro-tile addressing
-            const uint32_t tx = x >> 3;
-            const uint32_t ty = y >> 3;
-            const uint32_t tiles_per_row = pitch >> 3;
-            const uint32_t lx = x & 7u;
-            const uint32_t ly = y & 7u;
-            const uint32_t micro = ((lx & 1u) << 0) | ((lx & 2u) << 0) | ((ly & 1u) << 2) |
-                                   ((lx & 4u) << 1) | ((ly & 2u) << 3) | ((ly & 4u) << 3);
-            idx = (static_cast<size_t>(ty) * tiles_per_row + tx) * 64u + micro;
+    const uint32_t bpp_bits = bpp * 8u;
+    const bool is_macro_tiled = (tile_mode >= 4u && tile_mode <= 15u);
+    const bool is_micro_tiled = (tile_mode == 2u || tile_mode == 3u);
+
+    auto compute_elem_byte_offset = [&](uint32_t ex, uint32_t ey, uint32_t epitch) -> size_t {
+        if (is_macro_tiled) {
+            return latte_macro_tiled_byte_offset(ex, ey, bpp_bits, epitch, tile_mode, swizzle);
         }
-        const uint8_t* p = src + idx * bpp;
-        if (fmt_base == 0x1A) {
-            out[0] = p[0]; out[1] = p[1]; out[2] = p[2]; out[3] = p[3];
-        } else if (fmt_base == 0x08) { // R5G6B5
-            const uint16_t v = static_cast<uint16_t>((p[0] << 8) | p[1]);
-            out[0] = static_cast<uint8_t>(((v >> 11) & 0x1Fu) * 255u / 31u);
-            out[1] = static_cast<uint8_t>(((v >> 5)  & 0x3Fu) * 255u / 63u);
-            out[2] = static_cast<uint8_t>(( v        & 0x1Fu) * 255u / 31u);
-            out[3] = 255u;
-        } else if (fmt_base == 0x0B) { // RGBA4
-            const uint16_t v = static_cast<uint16_t>((p[0] << 8) | p[1]);
-            out[0] = static_cast<uint8_t>(((v >> 12) & 0xFu) * 17u);
-            out[1] = static_cast<uint8_t>(((v >> 8)  & 0xFu) * 17u);
-            out[2] = static_cast<uint8_t>(((v >> 4)  & 0xFu) * 17u);
-            out[3] = static_cast<uint8_t>(( v        & 0xFu) * 17u);
-        } else if (fmt_base == 0x07) { // RG8 / LA8
-            out[0] = p[0]; out[1] = p[0]; out[2] = p[0]; out[3] = p[1];
-        } else { // R8 / A8
-            out[0] = 255u; out[1] = 255u; out[2] = 255u; out[3] = p[0];
+        if (is_micro_tiled) {
+            const uint32_t tx = ex >> 3, ty = ey >> 3;
+            const uint32_t tiles_per_row = std::max(1u, epitch >> 3);
+            const uint32_t micro = latte_micro_tile_index(ex, ey, bpp_bits);
+            return (static_cast<size_t>(ty) * tiles_per_row + tx) * (64u * bpp) + static_cast<size_t>(micro) * bpp;
         }
+        return (static_cast<size_t>(ey) * epitch + ex) * bpp;
     };
 
-    if (is_bc1 || is_bc3) {
-        // Software BC1 (DXT1) / BC3 (DXT5) 4x4 block decoder (linear & 1D_THIN1 8x8 block micro-tiling)
+    // Decode linear, 1D micro-tiled, or 2D macro-tiled RGBA8 / R5G6B5 / RGBA4 / RG8 / R8
+    auto read_pixel_rgba = [&](uint32_t x, uint32_t y, uint8_t* out) {
+        const size_t boff = compute_elem_byte_offset(x, y, pitch);
+        if (boff + bpp > src_avail) {
+            out[0] = out[1] = out[2] = 0; out[3] = 255;
+            return;
+        }
+        const uint8_t* p = src + boff;
+        if (fmt_base == 0x1A) {
+            out[0] = p[0]; out[1] = p[1]; out[2] = p[2]; out[3] = p[3];
+        } else if (fmt_base == 0x08) { // R5G6B5 (Latte GPU stores 16-bit packed texels little-endian: R=bits 0..4, G=5..10, B=11..15)
+            const uint16_t v = static_cast<uint16_t>(p[0] | (p[1] << 8));
+            out[0] = static_cast<uint8_t>(( v        & 0x1Fu) * 255u / 31u);
+            out[1] = static_cast<uint8_t>(((v >> 5)  & 0x3Fu) * 255u / 63u);
+            out[2] = static_cast<uint8_t>(((v >> 11) & 0x1Fu) * 255u / 31u);
+            out[3] = 255u;
+        } else if (fmt_base == 0x0B) { // RGBA4 (little-endian 16-bit)
+            const uint16_t v = static_cast<uint16_t>(p[0] | (p[1] << 8));
+            out[0] = static_cast<uint8_t>(( v        & 0xFu) * 17u);
+            out[1] = static_cast<uint8_t>(((v >> 4)  & 0xFu) * 17u);
+            out[2] = static_cast<uint8_t>(((v >> 8)  & 0xFu) * 17u);
+            out[3] = static_cast<uint8_t>(((v >> 12) & 0xFu) * 17u);
+        } else if (fmt_base == 0x07) { // RG8 / LA8
+            out[0] = p[0]; out[1] = p[1]; out[2] = 0u; out[3] = 255u;
+        } else { // R8 / A8
+            out[0] = p[0]; out[1] = p[0]; out[2] = p[0]; out[3] = p[0];
+        }
+        apply_gx2_comp_map(out, comp_map);
+    };
+
+    if (is_bc) {
+        // Software BC1..BC5 4x4 block decoder (linear, 1D_THIN1, & 2D_THIN1 macro-tiling)
+        auto decode_bc4_chan = [](const uint8_t* blk, uint8_t out16[16]) {
+            uint8_t pal[8]{};
+            pal[0] = blk[0]; pal[1] = blk[1];
+            if (pal[0] > pal[1]) {
+                for (int k = 1; k <= 6; ++k) pal[k + 1] = static_cast<uint8_t>(((7 - k) * pal[0] + k * pal[1]) / 7);
+            } else {
+                for (int k = 1; k <= 4; ++k) pal[k + 1] = static_cast<uint8_t>(((5 - k) * pal[0] + k * pal[1]) / 5);
+                pal[6] = 0u; pal[7] = 255u;
+            }
+            uint64_t bits = 0;
+            for (int k = 0; k < 6; ++k) bits |= (static_cast<uint64_t>(blk[2 + k]) << (k * 8));
+            for (int pi = 0; pi < 16; ++pi) out16[pi] = pal[(bits >> (pi * 3)) & 7u];
+        };
+
         for (uint32_t by = 0; by < bh; ++by) {
             for (uint32_t bx = 0; bx < bw; ++bx) {
-                size_t bidx = static_cast<size_t>(by) * bpitch + bx;
-                if (tile_mode >= 2 && (bpitch % 8u) == 0 && (bh % 8u) == 0) {
-                    const uint32_t tx = bx >> 3, ty = by >> 3, tpr = bpitch >> 3;
-                    const uint32_t lx = bx & 7u, ly = by & 7u;
-                    const uint32_t micro = ((lx & 1u) << 0) | ((lx & 2u) << 0) | ((ly & 1u) << 2) |
-                                           ((lx & 4u) << 1) | ((ly & 2u) << 3) | ((ly & 4u) << 3);
-                    bidx = (static_cast<size_t>(ty) * tpr + tx) * 64u + micro;
+                const size_t boff = compute_elem_byte_offset(bx, by, bpitch);
+                if (boff + bpp > src_avail) continue;
+                const uint8_t* blk = src + boff;
+                if (is_bc4 || is_bc5) {
+                    uint8_t r16[16]{}, g16[16]{};
+                    decode_bc4_chan(blk, r16);
+                    if (is_bc5) decode_bc4_chan(blk + 8, g16);
+                    for (uint32_t py = 0; py < 4; ++py) {
+                        const uint32_t y = by * 4 + py;
+                        if (y >= h) continue;
+                        for (uint32_t px = 0; px < 4; ++px) {
+                            const uint32_t x = bx * 4 + px;
+                            if (x >= w) continue;
+                            const uint32_t pi = py * 4 + px;
+                            uint8_t* dst = dt.rgba.data() + (static_cast<size_t>(y) * w + x) * 4u;
+                            if (is_bc5) {
+                                dst[0] = r16[pi]; dst[1] = g16[pi]; dst[2] = 0u; dst[3] = 255u;
+                            } else {
+                                dst[0] = r16[pi]; dst[1] = r16[pi]; dst[2] = r16[pi]; dst[3] = r16[pi];
+                            }
+                            apply_gx2_comp_map(dst, comp_map);
+                        }
+                    }
+                    continue;
                 }
-                const uint8_t* blk = src + bidx * bpp;
-                const uint8_t* cblk = is_bc3 ? (blk + 8) : blk;
+
+                const uint8_t* cblk = (is_bc2 || is_bc3) ? (blk + 8) : blk;
                 const uint16_t c0 = static_cast<uint16_t>(cblk[0] | (cblk[1] << 8));
                 const uint16_t c1 = static_cast<uint16_t>(cblk[2] | (cblk[3] << 8));
                 uint8_t pal[4][4]{};
@@ -396,7 +549,7 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
                 };
                 unpack565(c0, pal[0]);
                 unpack565(c1, pal[1]);
-                if (c0 > c1 || is_bc3) {
+                if (c0 > c1 || is_bc2 || is_bc3) {
                     for (int k = 0; k < 3; ++k) {
                         pal[2][k] = static_cast<uint8_t>((2 * pal[0][k] + pal[1][k]) / 3);
                         pal[3][k] = static_cast<uint8_t>((pal[0][k] + 2 * pal[1][k]) / 3);
@@ -409,17 +562,14 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
                 }
                 const uint32_t cbits = static_cast<uint32_t>(cblk[4]) | (static_cast<uint32_t>(cblk[5]) << 8) |
                                        (static_cast<uint32_t>(cblk[6]) << 16) | (static_cast<uint32_t>(cblk[7]) << 24);
-                uint8_t apal[8]{};
-                uint64_t abits = 0;
+                uint8_t a16[16]{};
                 if (is_bc3) {
-                    apal[0] = blk[0]; apal[1] = blk[1];
-                    if (apal[0] > apal[1]) {
-                        for (int k = 1; k <= 6; ++k) apal[k + 1] = static_cast<uint8_t>(((7 - k) * apal[0] + k * apal[1]) / 7);
-                    } else {
-                        for (int k = 1; k <= 4; ++k) apal[k + 1] = static_cast<uint8_t>(((5 - k) * apal[0] + k * apal[1]) / 5);
-                        apal[6] = 0u; apal[7] = 255u;
+                    decode_bc4_chan(blk, a16);
+                } else if (is_bc2) {
+                    for (int pi = 0; pi < 16; ++pi) {
+                        const uint8_t nib = (blk[pi >> 1] >> ((pi & 1) * 4)) & 0xFu;
+                        a16[pi] = static_cast<uint8_t>(nib * 17u);
                     }
-                    for (int k = 0; k < 6; ++k) abits |= (static_cast<uint64_t>(blk[2 + k]) << (k * 8));
                 }
                 for (uint32_t py = 0; py < 4; ++py) {
                     const uint32_t y = by * 4 + py;
@@ -431,12 +581,13 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
                         const uint32_t ci = (cbits >> (pi * 2)) & 3u;
                         uint8_t* dst = dt.rgba.data() + (static_cast<size_t>(y) * w + x) * 4u;
                         dst[0] = pal[ci][0]; dst[1] = pal[ci][1]; dst[2] = pal[ci][2];
-                        dst[3] = is_bc3 ? apal[(abits >> (pi * 3)) & 7u] : pal[ci][3];
+                        dst[3] = (is_bc2 || is_bc3) ? a16[pi] : pal[ci][3];
+                        apply_gx2_comp_map(dst, comp_map);
                     }
                 }
             }
         }
-    } else if (fmt_base == 0x1A && tile_mode <= 1) {
+    } else if (fmt_base == 0x1A && (tile_mode <= 1u || tile_mode == 16u) && (comp_map == 0u || comp_map == 0x00010203u)) {
         // Fast path: direct row memcpy for linear RGBA8 textures (used by BADLAND & 2D titles!)
         for (uint32_t y = 0; y < h; ++y) {
             std::memcpy(dt.rgba.data() + static_cast<size_t>(y) * w * 4u,
@@ -584,7 +735,54 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
 
     const float vp_w = (viewport_.width > 1.0f) ? viewport_.width : 1280.0f;
     const float vp_h = (viewport_.height > 1.0f) ? viewport_.height : 720.0f;
-    const bool use_tex = (active_tex0_va_ != 0 && has_uv_stream && decoded_textures_.contains(active_tex0_va_));
+
+    // Detect Nintendo nw::lyt / agl unit-quad layout draws (single FLOAT2 [0..1] stream, no explicit UV stream)
+    // Layout uniforms carry pane rect (w, h, ox, oy) at reg 56/60/64 and 2x4 UV transform right before it (reg 48/52).
+    bool is_lyt_unit_quad = false;
+    float lyt_w = vp_w, lyt_h = vp_h, lyt_ox = -vp_w * 0.5f, lyt_oy = vp_h * 0.5f;
+    bool has_lyt_uv_mtx = false;
+    float lyt_u_row[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    float lyt_v_row[4] = {0.0f, -1.0f, 0.0f, 1.0f};
+    if (!use_mvp && !has_uv_stream && (pos_stream.format & 0x3Fu) == 0x0Du && count <= 6 &&
+        active_tex0_va_ != 0 && decoded_textures_.contains(active_tex0_va_)) {
+        is_lyt_unit_quad = true;
+        // Prefer the most recently written nw::lyt pane-size slot so stale slots never override a new draw
+        const uint32_t candidate_slots[4] = {last_lyt_pane_slot_, 64u, 60u, 56u};
+        for (uint32_t slot : candidate_slots) {
+            if (slot == 0u) continue;
+            const float pw = vs_uniform_regs_[slot + 0];
+            const float ph = vs_uniform_regs_[slot + 1];
+            const float ox = vs_uniform_regs_[slot + 2];
+            const float oy = vs_uniform_regs_[slot + 3];
+            if (pw >= 8.0f && pw <= 4096.0f && ph >= 8.0f && ph <= 4096.0f &&
+                std::abs(ox) <= 4096.0f && std::abs(oy) <= 4096.0f) {
+                lyt_w = pw; lyt_h = ph; lyt_ox = ox; lyt_oy = oy;
+                const uint32_t uv_base = (last_lyt_uv_slot_ != 0u)
+                    ? last_lyt_uv_slot_
+                    : ((slot == 64u) ? 48u : (slot == 60u ? 52u : 48u));
+                const float u0 = vs_uniform_regs_[uv_base + 0];
+                const float v1 = vs_uniform_regs_[uv_base + 5];
+                if (is_finite_f(u0) && is_finite_f(v1) && std::abs(u0) > 1.0e-4f && std::abs(v1) > 1.0e-4f) {
+                    has_lyt_uv_mtx = true;
+                    for (int k = 0; k < 4; ++k) {
+                        lyt_u_row[k] = vs_uniform_regs_[uv_base + k];
+                        lyt_v_row[k] = vs_uniform_regs_[uv_base + 4 + k];
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    const bool use_tex = (active_tex0_va_ != 0 && (has_uv_stream || is_lyt_unit_quad) &&
+                          decoded_textures_.contains(active_tex0_va_));
+
+    // Skip untextured, uncolored nw::lyt 2D layout helper quads (e.g., post-pass masks/fades with no texture or color stream)
+    // so we never paint opaque placeholder rectangles on top of textured game frames.
+    if (!use_tex && !has_color_stream && !use_mvp && mode == Gx2PrimitiveMode::Quads && count == 4u &&
+        (pos_stream.format & 0x3Fu) == 0x0Du && last_lyt_pane_slot_ != 0u) {
+        return;
+    }
 
     // When textured, default vertex color is pure white (1,1,1,1); otherwise subtle per-draw tint
     const uint32_t draw_id = static_cast<uint32_t>(stats_.draw_calls);
@@ -593,14 +791,14 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
     const float fallback_b = use_tex ? 1.0f : (0.60f + 0.38f * static_cast<float>((draw_id * 131u) & 255u) / 255.0f);
 
     const uint32_t max_in = std::min<uint32_t>(count, 4096u);
-    if (trace_draws_ && stats_.draw_calls <= 15) {
+    if (trace_draws_ && stats_.draw_calls <= 16) {
         char buf[320];
         std::snprintf(buf, sizeof(buf),
-            "Draw #%llu mode=%u cnt=%u idx=%d fs=0x%X posBuf=(0x%X,stride=%u) fmt=0x%X hasCol=%d hasUV=%d tex=0x%X useMvp=%d vp=(%.0fx%.0f)",
+            "Draw #%llu mode=%u cnt=%u idx=%d fs=0x%X posBuf=(0x%X,stride=%u) fmt=0x%X hasCol=%d hasUV=%d tex=0x%X useMvp=%d vp=(%.0fx%.0f) cb=(%ux%u)",
             static_cast<unsigned long long>(stats_.draw_calls), static_cast<uint32_t>(mode), count,
             indexed ? 1 : 0, active_fetch_shader_va_, pos_buf.addr, pos_buf.stride,
             pos_stream.format, has_color_stream ? 1 : 0, has_uv_stream ? 1 : 0,
-            use_tex ? active_tex0_va_ : 0u, use_mvp ? 1 : 0, vp_w, vp_h);
+            active_tex0_va_, use_mvp ? 1 : 0, vp_w, vp_h, color_buffer_.width, color_buffer_.height);
         Logger::info("GX2Draw", buf);
     }
 
@@ -650,7 +848,14 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
                 ox = x; oy = y; oz = 0.0f; ow = 1.0f;
             }
         }
-        if (!use_mvp && (std::abs(ox) > 2.5f || std::abs(oy) > 2.5f)) {
+        if (!use_mvp && is_lyt_unit_quad) {
+            const float px = x * lyt_w + lyt_ox;
+            const float py = lyt_oy - y * lyt_h;
+            ox = px / (vp_w * 0.5f);
+            oy = py / (vp_h * 0.5f);
+            oz = 0.0f;
+            ow = 1.0f;
+        } else if (!use_mvp && (std::abs(ox) > 2.5f || std::abs(oy) > 2.5f)) {
             ox = (x / vp_w) * 2.0f - 1.0f;
             oy = (y / vp_h) * 2.0f - 1.0f;
             oz = 0.0f;
@@ -659,7 +864,10 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
         oy = -oy;
 
         Gx2RenderVertex rv;
-        rv.pos[0] = ox; rv.pos[1] = oy; rv.pos[2] = std::clamp(oz, 0.0f, ow); rv.pos[3] = ow;
+        rv.pos[0] = ox;
+        rv.pos[1] = oy;
+        rv.pos[2] = (ow > 0.0f) ? std::clamp(0.5f * (oz + ow), 0.0f, ow) : 0.0f;
+        rv.pos[3] = ow;
 
         if (has_uv_stream) {
             const auto& uv_buf = attrib_buffers_[uv_stream.buffer & 15u];
@@ -669,6 +877,16 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
                 float v = read_guest_float_swapped(mem, u_va + 4, uv_stream.endian_swap);
                 rv.uv[0] = is_finite_f(u) ? u : 0.0f;
                 rv.uv[1] = is_finite_f(v) ? v : 0.0f;
+            }
+        } else if (is_lyt_unit_quad) {
+            if (has_lyt_uv_mtx) {
+                const float u_gl = lyt_u_row[0] * x + lyt_u_row[1] * y + lyt_u_row[3];
+                const float v_gl = lyt_v_row[0] * x + lyt_v_row[1] * y + lyt_v_row[3];
+                rv.uv[0] = u_gl;
+                rv.uv[1] = 1.0f - v_gl; // Convert GL bottom-up V to Vulkan top-down V
+            } else {
+                rv.uv[0] = x;
+                rv.uv[1] = y;
             }
         }
 

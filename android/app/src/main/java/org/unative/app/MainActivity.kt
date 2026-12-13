@@ -1,9 +1,12 @@
 package org.unative.app
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.hardware.input.InputManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -19,6 +22,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -28,7 +32,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 import org.unative.app.gpu.GpuDriverManager
 import org.unative.app.gpu.InstalledGpuDriver
 import org.unative.app.model.AppThemeMode
@@ -38,6 +41,8 @@ import org.unative.app.model.ScreenMode
 import org.unative.app.model.UNativeSettings
 import org.unative.app.model.WuaGameEntry
 import org.unative.app.nativebridge.UNativeBridge
+import org.unative.app.service.AotBuildCoordinator
+import org.unative.app.service.AotBuildRequest
 import org.unative.app.storage.StorageManager
 import org.unative.app.storage.StorageVolumeOption
 import org.unative.app.ui.UNativeAppShell
@@ -65,14 +70,17 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private var perGameProfilesState = mutableStateOf<Map<String, PerGameProfile>>(emptyMap())
     private var globalFrameGenState = mutableStateOf(FrameGenMode.OFF)
     private var globalAsyncShadersState = mutableStateOf(true)
-    private var activeBuildGameState = mutableStateOf<WuaGameEntry?>(null)
+    private var keepAwakeScreenOffState = mutableStateOf(true)
+    private var isSleepScreenActiveState = mutableStateOf(false)
     private var currentTabState = mutableIntStateOf(0)
-    private var isBuildingState = mutableStateOf(false)
+    private var buildSnapshotState = mutableStateOf(AotBuildCoordinator.state.value)
+    private var isLoadingLaunchState = mutableStateOf(false)
     private var lastBuildResultState = mutableStateOf<BuildResultInfo?>(null)
     private var buildHistoryState = mutableStateOf<List<BuildHistoryEntry>>(emptyList())
     private var playtimeState = mutableStateOf<Map<String, PlaytimeStats>>(emptyMap())
     private var diagnosticsState = mutableStateOf("")
     private var statusBannerState = mutableStateOf<String?>(null)
+    private var statusBannerTickState = mutableIntStateOf(0)
     private var settingsState = mutableStateOf(UNativeSettings(themeMode = AppThemeMode.LIGHT))
     private var driversState = mutableStateOf<List<InstalledGpuDriver>>(emptyList())
     private var volumesState = mutableStateOf<List<StorageVolumeOption>>(emptyList())
@@ -83,6 +91,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private var cacheBytesState = mutableLongStateOf(0L)
     private var showBuildLocationDialogState = mutableStateOf(false)
     private var showLibraryFilterDialogState = mutableStateOf(false)
+    private var showDriverDownloaderState = mutableStateOf(false)
     private var showExitPromptState = mutableStateOf(false)
     private var exitPromptTickState = mutableIntStateOf(0)
     private var homeTopBarFocusedState = mutableStateOf(false)
@@ -98,6 +107,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private var exitPromptHideJob: Job? = null
     private var homeNavSeq: Long = 0L
     private var setupNavSeq: Long = 0L
+    private var lastObservedCompletionSeq: Long = AotBuildCoordinator.state.value.completionSeq
 
     private val prefs by lazy { getSharedPreferences("unative_prefs", Context.MODE_PRIVATE) }
     private var inputManager: InputManager? = null
@@ -105,7 +115,11 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private var lastStickNavMs = 0L
     private var stickHoldRepeating = false
     private var lastDpadRepeatMs = 0L
-    private var swallowNextConfirmKeyUp = false
+    private val consumedDownKeyCodes = mutableSetOf<Int>()
+
+    private val requestNotificationPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* Permission result handled gracefully by AotBuildService */ }
 
     private val pickWuaLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -145,6 +159,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         loadSavedSettings()
         setupCompletedState.value = prefs.getBoolean("setup_completed", false)
         showControllerHintsState.value = prefs.getBoolean("show_controller_hints", false)
+        keepAwakeScreenOffState.value = prefs.getBoolean("keep_awake_screen_off", true)
         sameBuildsAndSavesState.value = prefs.getBoolean("same_builds_and_saves", true)
         customBuildsFolderUriState.value = prefs.getString("custom_builds_folder_uri", "") ?: ""
         customSavesFolderUriState.value = prefs.getString("custom_saves_folder_uri", "") ?: ""
@@ -153,6 +168,40 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         perGameProfilesState.value = PerGameProfileStore.getAll(this)
         globalFrameGenState.value = PerGameProfileStore.getGlobalFrameGen(this)
         globalAsyncShadersState.value = PerGameProfileStore.getGlobalAsyncShaders(this)
+
+        // Observe background AotBuildService seamlessly across screen-off / resume cycles
+        lifecycleScope.launch {
+            AotBuildCoordinator.state.collect { snap ->
+                buildSnapshotState.value = snap
+                if (!snap.isBuilding && isSleepScreenActiveState.value) {
+                    isSleepScreenActiveState.value = false
+                }
+                if (snap.completionSeq > lastObservedCompletionSeq) {
+                    lastObservedCompletionSeq = snap.completionSeq
+                    snap.lastResult?.let { lastBuildResultState.value = it }
+                    if (snap.lastDiagnostics.isNotBlank()) diagnosticsState.value = snap.lastDiagnostics
+                    snap.updatedHistory?.let { buildHistoryState.value = it }
+                    val builtPath = snap.completedFilePath
+                    val res = snap.lastResult
+                    if (res != null && res.success && builtPath != null) {
+                        activeCompiledPath = builtPath
+                        showToast("Build complete: ${res.titleName.ifBlank { "Game" }} is ready to play")
+                        gamesState.value = gamesState.value.map {
+                            if (it.filePath == builtPath) it.copy(isBuilt = true) else it
+                        }
+                        selectedGameState.value = selectedGameState.value?.let {
+                            if (it.filePath == builtPath) it.copy(isBuilt = true) else it
+                        }
+                        openGamePageState.value = openGamePageState.value?.let {
+                            if (it.filePath == builtPath) it.copy(isBuilt = true) else it
+                        }
+                        refreshStorageAndDrivers()
+                    } else if (res != null && !res.success) {
+                        showToast("Build failed: ${res.errorMessage ?: "Check build log"}")
+                    }
+                }
+            }
+        }
 
         inputManager = getSystemService(Context.INPUT_SERVICE) as? InputManager
         inputManager?.registerInputDeviceListener(this, Handler(Looper.getMainLooper()))
@@ -191,6 +240,8 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 showControllerHints = showControllerHintsState.value,
                 globalFrameGen = globalFrameGenState.value,
                 globalAsyncShaders = globalAsyncShadersState.value,
+                keepAwakeScreenOff = keepAwakeScreenOffState.value,
+                isSleepScreenActive = isSleepScreenActiveState.value,
                 currentTab = currentTabState.intValue,
                 openGamePage = openGamePageState.value,
                 openGamePageInitialTab = openGamePageInitialTabState.intValue,
@@ -200,13 +251,14 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 homeNavEvent = homeNavEventState.value,
                 setupNavEvent = setupNavEventState.value,
                 games = gamesState.value,
-                activeBuildGame = activeBuildGameState.value,
-                isBuilding = isBuildingState.value,
+                buildSnapshot = buildSnapshotState.value,
+                isLoadingLaunch = isLoadingLaunchState.value,
                 lastBuildResult = lastBuildResultState.value,
                 buildHistory = buildHistoryState.value,
                 playtimeByTitleId = playtimeState.value,
                 diagnosticsText = diagnosticsState.value,
                 statusBanner = statusBannerState.value,
+                statusBannerTick = statusBannerTickState.intValue,
                 buildLocationPath = buildsDisplay,
                 savesLocationPath = savesDisplay,
                 sameBuildsAndSaves = sameFolders,
@@ -221,6 +273,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 showBuildLocationDialog = showBuildLocationDialogState.value,
                 hasPendingBuildGame = pendingBuildGameState.value != null,
                 showLibraryFilterDialog = showLibraryFilterDialogState.value,
+                showDriverDownloader = showDriverDownloaderState.value,
                 showExitPrompt = showExitPromptState.value,
                 exitPromptTick = exitPromptTickState.intValue,
                 onTopBarActionClick = { action -> handleTopBarAction(action) },
@@ -251,9 +304,29 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 onClearGameShaderCache = { game ->
                     clearGameShaderCache(game)
                 },
-                onDriverDownloadedForGame = { drv ->
-                    refreshStorageAndDrivers()
-                    statusBannerState.value = "Downloaded GPU driver: ${drv.label}"
+                onOpenDriverDownloader = {
+                    showDriverDownloaderState.value = true
+                },
+                onDismissDriverDownloader = {
+                    showDriverDownloaderState.value = false
+                },
+                onDriverDownloaded = { drv ->
+                    val openGame = openGamePageState.value
+                    if (openGame != null) {
+                        val existing = PerGameProfileStore.getForTitle(this@MainActivity, openGame.titleId)
+                        perGameProfilesState.value = PerGameProfileStore.save(
+                            this@MainActivity,
+                            existing.copy(enabled = true, driverOverride = drv.folderName)
+                        )
+                        refreshStorageAndDrivers()
+                        showToast("Assigned ${drv.label} to ${openGame.titleName}")
+                    } else {
+                        val updated = settingsState.value.copy(selectedDriverFolder = drv.folderName)
+                        settingsState.value = updated
+                        saveSettings(updated)
+                        refreshStorageAndDrivers()
+                        showToast("Installed GPU driver: ${drv.label}")
+                    }
                 },
                 onSelectTab = { newTab ->
                     dismissExitPrompt()
@@ -281,6 +354,18 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     globalAsyncShadersState.value = enabled
                     PerGameProfileStore.setGlobalAsyncShaders(this@MainActivity, enabled)
                 },
+                onKeepAwakeScreenOffChanged = { enabled ->
+                    keepAwakeScreenOffState.value = enabled
+                    prefs.edit().putBoolean("keep_awake_screen_off", enabled).apply()
+                },
+                onEnterSleepScreenClick = {
+                    if (buildSnapshotState.value.isBuilding) {
+                        isSleepScreenActiveState.value = true
+                    }
+                },
+                onWakeSleepScreenClick = {
+                    isSleepScreenActiveState.value = false
+                },
                 onCompleteSetup = {
                     prefs.edit().putBoolean("setup_completed", true).apply()
                     setupCompletedState.value = true
@@ -296,12 +381,14 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     }
                 },
                 onRerunSetup = {
+                    currentTabState.intValue = 0
+                    openGamePageState.value = null
                     setupCompletedState.value = false
                 },
                 onSelectGameFolderClick = { pickGameFolderLauncher.launch(null) },
                 onImportWuaClick = { pickWuaLauncher.launch(arrayOf("*/*")) },
                 onRescanFoldersClick = {
-                    statusBannerState.value = "Rescanning linked game folders..."
+                    showToast("Rescanning linked game folders...")
                     reloadSavedWuaLibrary()
                 },
                 onRemoveGameFolderClick = { folderUri -> removeGameFolder(folderUri) },
@@ -329,13 +416,6 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 onInstallDriverZipClick = {
                     pickDriverZipLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
                 },
-                onDriverDownloadedAndInstalled = { drv ->
-                    val updated = settingsState.value.copy(selectedDriverFolder = drv.folderName)
-                    settingsState.value = updated
-                    saveSettings(updated)
-                    refreshStorageAndDrivers()
-                    statusBannerState.value = "Installed & activated GPU driver: ${drv.label}"
-                },
                 onDeleteDriverClick = { drv ->
                     GpuDriverManager.deleteDriver(this@MainActivity, drv.folderName)
                     if (settingsState.value.selectedDriverFolder == drv.folderName) {
@@ -347,7 +427,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 },
                 onClearCacheClick = {
                     val freed = StorageManager.clearCaches(this@MainActivity, settingsState.value.dataStorageVolumeId)
-                    statusBannerState.value = "Cleared ${StorageManager.formatBytes(freed)} of build & shader cache."
+                    showToast("Cleared ${StorageManager.formatBytes(freed)} of cache")
                     refreshStorageAndDrivers()
                 },
                 onSameBuildsAndSavesChanged = { same ->
@@ -367,7 +447,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                         .remove("custom_builds_folder_uri")
                         .remove("custom_saves_folder_uri")
                         .apply()
-                    statusBannerState.value = "Reset Builds & Saves to default app storage volume."
+                    showToast("Reset Builds & Saves to default storage")
                 },
                 onSelectStorageVolumeInDialog = { volId ->
                     val upd = settingsState.value.copy(dataStorageVolumeId = volId)
@@ -421,6 +501,11 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         inputManager?.unregisterInputDeviceListener(this)
     }
 
+    private fun showToast(message: String) {
+        statusBannerState.value = message
+        statusBannerTickState.intValue += 1
+    }
+
     private fun isDeterministicSetupActive(): Boolean = !setupCompletedState.value
 
     private fun emitSetupNavCommand(cmd: SetupNavCommand) {
@@ -434,7 +519,9 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             openGamePageState.value == null &&
             currentTabState.intValue == 0 &&
             !showBuildLocationDialogState.value &&
-            !showLibraryFilterDialogState.value
+            !showLibraryFilterDialogState.value &&
+            !showDriverDownloaderState.value &&
+            !isSleepScreenActiveState.value
 
     private fun handleTopBarAction(action: TopBarAction) {
         dismissExitPrompt()
@@ -493,6 +580,14 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     }
 
     private fun handleBackOrBNavigation() {
+        if (isSleepScreenActiveState.value) {
+            isSleepScreenActiveState.value = false
+            return
+        }
+        if (showDriverDownloaderState.value) {
+            showDriverDownloaderState.value = false
+            return
+        }
         if (showBuildLocationDialogState.value) {
             showBuildLocationDialogState.value = false
             pendingBuildGameState.value = null
@@ -506,13 +601,13 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             emitSetupNavCommand(SetupNavCommand.BACK)
             return
         }
-        // If inside a Game Page, close back to Library (clear stale nav event so Library never re-opens it!)
+        // If inside a floating Game Menu, close cleanly back to Library (preserving exact tile selection!)
         if (openGamePageState.value != null) {
             homeNavEventState.value = null
             openGamePageState.value = null
             return
         }
-        // If on Builds or Settings, return to Home (Library) first!
+        // If Builds or Settings floating sheet is open, close cleanly back to Home (Library)
         if (currentTabState.intValue != 0) {
             dismissExitPrompt()
             homeNavEventState.value = null
@@ -544,10 +639,24 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         }
     }
 
-    // Deterministic Setup & Home navigation + calm D-Pad pacing + Controller B/L1/R1 routing
+    // Deterministic Setup & Home navigation + calm D-Pad pacing + bulletproof B/Y/A/L1/R1 routing
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val code = event.keyCode
         val isDown = event.action == KeyEvent.ACTION_DOWN
+
+        // Consume any ACTION_UP matching a DOWN we already handled (prevents ghost-clicks in newly popped sheets!)
+        if (!isDown && consumedDownKeyCodes.remove(code)) {
+            return true
+        }
+
+        // OLED Sleep Curtain: any physical button wakes the display immediately
+        if (isSleepScreenActiveState.value && buildSnapshotState.value.isBuilding) {
+            if (isDown && event.repeatCount == 0) {
+                consumedDownKeyCodes.add(code)
+                isSleepScreenActiveState.value = false
+            }
+            return true
+        }
 
         val isDpad = code == KeyEvent.KEYCODE_DPAD_UP ||
             code == KeyEvent.KEYCODE_DPAD_DOWN ||
@@ -584,29 +693,27 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 KeyEvent.KEYCODE_ENTER,
                 KeyEvent.KEYCODE_NUMPAD_ENTER,
                 KeyEvent.KEYCODE_SPACE -> {
-                    if (isDown && event.repeatCount == 0) emitSetupNavCommand(SetupNavCommand.CONFIRM)
+                    if (isDown && event.repeatCount == 0) {
+                        consumedDownKeyCodes.add(code)
+                        emitSetupNavCommand(SetupNavCommand.CONFIRM)
+                    }
                     return true
                 }
-                KeyEvent.KEYCODE_BUTTON_B -> {
-                    if (isDown && event.repeatCount == 0) emitSetupNavCommand(SetupNavCommand.BACK)
+                KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_ESCAPE -> {
+                    if (isDown && event.repeatCount == 0) {
+                        consumedDownKeyCodes.add(code)
+                        emitSetupNavCommand(SetupNavCommand.BACK)
+                    }
                     return true
                 }
             }
             return super.dispatchKeyEvent(event)
         }
 
-        val isConfirmKey = code == KeyEvent.KEYCODE_BUTTON_A ||
-            code == KeyEvent.KEYCODE_DPAD_CENTER ||
-            code == KeyEvent.KEYCODE_ENTER ||
-            code == KeyEvent.KEYCODE_NUMPAD_ENTER ||
-            code == KeyEvent.KEYCODE_SPACE
-        if (swallowNextConfirmKeyUp && isConfirmKey && !isDown) {
-            swallowNextConfirmKeyUp = false
-            return true
-        }
-
+        // Bulletproof Back / B / Escape handling across EVERY floating sheet (impossible to get stuck!)
         if (code == KeyEvent.KEYCODE_BUTTON_B || code == KeyEvent.KEYCODE_ESCAPE) {
             if (isDown && event.repeatCount == 0) {
+                consumedDownKeyCodes.add(code)
                 handleBackOrBNavigation()
             }
             return true
@@ -614,10 +721,12 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
 
         if (openGamePageState.value == null &&
             !showBuildLocationDialogState.value &&
-            !showLibraryFilterDialogState.value
+            !showLibraryFilterDialogState.value &&
+            !showDriverDownloaderState.value
         ) {
             if (code == KeyEvent.KEYCODE_BUTTON_L1) {
                 if (isDown && event.repeatCount == 0) {
+                    consumedDownKeyCodes.add(code)
                     dismissExitPrompt()
                     homeTopBarFocusedState.value = false
                     val next = (currentTabState.intValue + 2) % 3
@@ -628,6 +737,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             }
             if (code == KeyEvent.KEYCODE_BUTTON_R1) {
                 if (isDown && event.repeatCount == 0) {
+                    consumedDownKeyCodes.add(code)
                     dismissExitPrompt()
                     homeTopBarFocusedState.value = false
                     val next = (currentTabState.intValue + 1) % 3
@@ -663,13 +773,17 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 KeyEvent.KEYCODE_NUMPAD_ENTER,
                 KeyEvent.KEYCODE_SPACE -> {
                     if (isDown && event.repeatCount == 0) {
-                        swallowNextConfirmKeyUp = true
+                        consumedDownKeyCodes.add(code)
                         handleHomeNavCommand(HomeNavCommand.CONFIRM)
                     }
                     return true
                 }
+                KeyEvent.KEYCODE_BUTTON_Y,
                 KeyEvent.KEYCODE_BUTTON_X -> {
-                    if (isDown && event.repeatCount == 0) handleHomeNavCommand(HomeNavCommand.DETAILS)
+                    if (isDown && event.repeatCount == 0) {
+                        consumedDownKeyCodes.add(code)
+                        handleHomeNavCommand(HomeNavCommand.DETAILS)
+                    }
                     return true
                 }
             }
@@ -884,11 +998,13 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 if (statusBannerState.value?.startsWith("Scanning") == true ||
                     statusBannerState.value?.startsWith("Rescanning") == true
                 ) {
-                    statusBannerState.value = if (loaded.isEmpty()) {
-                        "No games found in the selected folder(s)."
-                    } else {
-                        "Library synced: ${loaded.size} game${if (loaded.size == 1) "" else "s"} ready."
-                    }
+                    showToast(
+                        if (loaded.isEmpty()) {
+                            "No games found in the selected folder(s)"
+                        } else {
+                            "Library synced: ${loaded.size} game${if (loaded.size == 1) "" else "s"} ready"
+                        }
+                    )
                 }
             }
         }
@@ -903,7 +1019,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         stored.add(treeUri.toString())
         prefs.edit().putStringSet("game_folder_uris", stored).apply()
         gameFoldersState.value = stored.sorted()
-        statusBannerState.value = "Scanning folder for .wua games..."
+        showToast("Scanning folder for .wua games...")
         reloadSavedWuaLibrary()
     }
 
@@ -928,9 +1044,9 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         if (sameBuildsAndSavesState.value) {
             customSavesFolderUriState.value = uriStr
             prefs.edit().putString("custom_saves_folder_uri", uriStr).apply()
-            statusBannerState.value = "Builds & Saves folder set to ${StorageManager.formatTreeUriDisplay(uriStr)}"
+            showToast("Builds & Saves folder set to ${StorageManager.formatTreeUriDisplay(uriStr)}")
         } else {
-            statusBannerState.value = "Builds folder set to ${StorageManager.formatTreeUriDisplay(uriStr)}"
+            showToast("Builds folder set to ${StorageManager.formatTreeUriDisplay(uriStr)}")
         }
         reloadSavedWuaLibrary()
     }
@@ -949,12 +1065,12 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             .putString("custom_saves_folder_uri", uriStr)
             .putBoolean("same_builds_and_saves", false)
             .apply()
-        statusBannerState.value = "Saves folder set to ${StorageManager.formatTreeUriDisplay(uriStr)}"
+        showToast("Saves folder set to ${StorageManager.formatTreeUriDisplay(uriStr)}")
     }
 
     private fun installTurnipDriverZip(uri: Uri) {
         val name = queryDisplayName(uri)
-        statusBannerState.value = "Installing GPU driver $name..."
+        showToast("Installing GPU driver $name...")
         lifecycleScope.launch(Dispatchers.IO) {
             val res = GpuDriverManager.installDriverZip(this@MainActivity, contentResolver, uri, name)
             withContext(Dispatchers.Main) {
@@ -967,16 +1083,16 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                             existing.copy(enabled = true, driverOverride = drv.folderName)
                         )
                         refreshStorageAndDrivers()
-                        statusBannerState.value = "Assigned ${drv.label} to ${openGame.titleName}"
+                        showToast("Assigned ${drv.label} to ${openGame.titleName}")
                     } else {
                         val updated = settingsState.value.copy(selectedDriverFolder = drv.folderName)
                         settingsState.value = updated
                         saveSettings(updated)
                         refreshStorageAndDrivers()
-                        statusBannerState.value = "Installed & activated GPU driver: ${drv.label}"
+                        showToast("Installed GPU driver: ${drv.label}")
                     }
                 }.onFailure { err ->
-                    statusBannerState.value = "Driver install failed: ${err.message}"
+                    showToast("Driver install failed: ${err.message}")
                 }
             }
         }
@@ -989,11 +1105,13 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         shadersDir.deleteRecursively()
         shadersDir.mkdirs()
         refreshStorageAndDrivers()
-        statusBannerState.value = if (freed > 0L) {
-            "Cleared ${StorageManager.formatBytes(freed)} of shader cache for ${game.titleName}."
-        } else {
-            "Shader cache for ${game.titleName} is already clear."
-        }
+        showToast(
+            if (freed > 0L) {
+                "Cleared ${StorageManager.formatBytes(freed)} of shader cache for ${game.titleName}"
+            } else {
+                "Shader cache for ${game.titleName} is already clear"
+            }
+        )
     }
 
     private fun importWuaZeroCopy(uri: Uri) {
@@ -1002,7 +1120,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         } catch (_: SecurityException) {}
 
         val name = queryDisplayName(uri)
-        statusBannerState.value = "Inspecting $name..."
+        showToast("Inspecting $name...")
         lifecycleScope.launch(Dispatchers.IO) {
             val inspected = try {
                 UNativeBridge.inspectWuaUri(contentResolver, uri, name)
@@ -1027,12 +1145,12 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     val merged = (gamesState.value.filterNot { it.filePath == entry.filePath }) + entry
                     gamesState.value = merged
                     selectedGameState.value = entry
-                    statusBannerState.value = "Loaded ${entry.titleName} (${entry.titleId}) — ready to build!"
+                    showToast("Loaded ${entry.titleName} — ready to build")
                     val stored = prefs.getStringSet("wua_uris", emptySet())?.toMutableSet() ?: mutableSetOf()
                     stored.add(uri.toString())
                     prefs.edit().putStringSet("wua_uris", stored).apply()
                 } else {
-                    statusBannerState.value = "Could not open $name as a valid .wua archive. Tap Logs to share details."
+                    showToast("Could not open $name as a valid .wua archive")
                 }
             }
         }
@@ -1052,7 +1170,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     }
 
     private fun launchOrPrepareGame(game: WuaGameEntry) {
-        if (isBuildingState.value) return
+        if (buildSnapshotState.value.isBuilding || isLoadingLaunchState.value) return
         if (activeCompiledPath == game.filePath) {
             activeCompiledPath = null
             launchGameActivity(game)
@@ -1064,8 +1182,8 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             (!game.filePath.startsWith("content://") && File(game.filePath, "code").isDirectory)
 
         // Load clean session directly from the standalone build folder (fast POSIX I/O, no .wua needed!)
-        isBuildingState.value = true
-        statusBannerState.value = "Loading ${game.titleName}..."
+        isLoadingLaunchState.value = true
+        showToast("Loading ${game.titleName}...")
         lifecycleScope.launch(Dispatchers.IO) {
             val res = try {
                 if (hasStandalonePkg) {
@@ -1087,7 +1205,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 )
             }
             withContext(Dispatchers.Main) {
-                isBuildingState.value = false
+                isLoadingLaunchState.value = false
                 if (res.success) {
                     activeCompiledPath = null // Force clean session on next relaunch after exiting GameActivity
                     statusBannerState.value = null
@@ -1096,115 +1214,37 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     lastBuildResultState.value = res
                     selectedGameState.value = game
                     currentTabState.intValue = 1
-                    statusBannerState.value = "Failed to load build: ${res.errorMessage}"
+                    showToast("Failed to load build: ${res.errorMessage}")
                 }
             }
         }
     }
 
     private fun triggerBuild(game: WuaGameEntry) {
-        if (isBuildingState.value) return
-        activeBuildGameState.value = game
-        isBuildingState.value = true
-        val volId = settingsState.value.dataStorageVolumeId
-        val targetBuildDir = StorageManager.gameBuildDir(this, volId, game.titleId, game.titleName).apply { mkdirs() }
-        statusBannerState.value = "Building ${game.titleName}..."
-
-        // Live progress poller so big games (like Mario Kart 8) show real unpacking & build progress!
-        val progressJob = lifecycleScope.launch {
-            while (isBuildingState.value) {
-                delay(200L)
-                val prog = UNativeBridge.getBuildProgress()
-                if (prog.filesTotal > 0L) {
-                    val pct = (prog.progress * 100f).toInt().coerceIn(0, 100)
-                    val doneMb = prog.bytesDone / (1024 * 1024)
-                    val totalMb = prog.bytesTotal / (1024 * 1024)
-                    statusBannerState.value =
-                        "Building ${game.titleName} ($pct%) • ${prog.filesDone}/${prog.filesTotal} files (${doneMb}/${totalMb} MB)"
-                } else if (prog.detail.isNotBlank()) {
-                    statusBannerState.value = "Building ${game.titleName} • ${prog.detail}"
-                }
-            }
+        if (buildSnapshotState.value.isBuilding) return
+        // Request notification permission once on Android 13+ so background screen-off progress shows cleanly
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            runCatching { requestNotificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
         }
-
-        lifecycleScope.launch(Dispatchers.IO) {
-            val result = try {
-                if (game.filePath.startsWith("content://")) {
-                    UNativeBridge.buildWuaToDirectoryUri(
-                        contentResolver,
-                        Uri.parse(game.filePath),
-                        game.titleName,
-                        targetBuildDir.absolutePath
-                    )
-                } else {
-                    UNativeBridge.loadBuiltDirectory(game.filePath)
-                }
-            } catch (t: Throwable) {
-                BuildResultInfo(
-                    success = false,
-                    titleName = game.titleName,
-                    titleId = game.titleId,
-                    errorMessage = "Build failed: ${t.message ?: t.javaClass.simpleName}"
-                )
-            }
-            val diag = LogShareHelper.buildCompleteReport(this@MainActivity)
-            var savedPackDir: String? = null
-            if (result.success) {
-                val manifest = JSONObject().apply {
-                    put("appVersion", BuildConfig.VERSION_NAME)
-                    put("titleId", result.titleId)
-                    put("titleName", result.titleName)
-                    put("standalonePackage", true)
-                    put("functions", result.functions)
-                    put("instructions", result.instructions)
-                    put("decodedInstructions", result.decodedInstructions)
-                    put("nativeArm64Blocks", result.nativeArm64Blocks)
-                    put("imports", result.imports)
-                    put("compileTimeMs", result.compileTimeMs)
-                    put("builtAtEpochMs", System.currentTimeMillis())
-                }.toString(2)
-                savedPackDir = StorageManager.saveBuildPack(
-                    context = this@MainActivity,
-                    buildsVolumeId = volId,
-                    savesVolumeId = volId,
-                    titleId = result.titleId.ifBlank { game.titleId },
-                    titleName = result.titleName.ifBlank { game.titleName },
-                    manifestJson = manifest,
-                    diagnosticsReport = diag,
-                    customBuildsTreeUri = customBuildsFolderUriState.value,
-                    customSavesTreeUri = customSavesFolderUriState.value,
-                    sameBuildsAndSaves = sameBuildsAndSavesState.value
-                ).absolutePath
-            }
-            val updatedHistory = BuildHistoryStore.recordBuild(
-                context = this@MainActivity,
-                result = result,
-                fallbackTitleName = game.titleName,
-                fallbackTitleId = game.titleId,
-                outputPath = savedPackDir ?: ""
+        val volId = settingsState.value.dataStorageVolumeId
+        val started = AotBuildCoordinator.startBuild(
+            context = this,
+            request = AotBuildRequest(
+                game = game,
+                buildsVolumeId = volId,
+                savesVolumeId = volId,
+                customBuildsTreeUri = customBuildsFolderUriState.value,
+                customSavesTreeUri = customSavesFolderUriState.value,
+                sameBuildsAndSaves = sameBuildsAndSavesState.value,
+                keepAwakeScreenOff = keepAwakeScreenOffState.value
             )
-            withContext(Dispatchers.Main) {
-                progressJob.cancel()
-                isBuildingState.value = false
-                activeBuildGameState.value = null
-                lastBuildResultState.value = result
-                buildHistoryState.value = updatedHistory
-                diagnosticsState.value = diag
-                if (result.success) {
-                    activeCompiledPath = game.filePath
-                    statusBannerState.value = "Built ${game.titleName} to ${savedPackDir ?: targetBuildDir.absolutePath}"
-                    gamesState.value = gamesState.value.map {
-                        if (it.filePath == game.filePath) it.copy(isBuilt = true) else it
-                    }
-                    selectedGameState.value = selectedGameState.value?.let {
-                        if (it.filePath == game.filePath) it.copy(isBuilt = true) else it
-                    }
-                    openGamePageState.value = openGamePageState.value?.let {
-                        if (it.filePath == game.filePath) it.copy(isBuilt = true) else it
-                    }
-                    refreshStorageAndDrivers()
-                }
-            }
+        )
+        if (started) {
+            showToast("Building ${game.titleName} (safe to turn screen off)")
+        } else {
+            showToast("Could not start background build service")
         }
     }
 

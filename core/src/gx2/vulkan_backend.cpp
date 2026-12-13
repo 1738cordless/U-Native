@@ -94,6 +94,7 @@ struct AndroidVulkanImpl {
     PFN_vkCreateDescriptorPool create_desc_pool = nullptr;
     PFN_vkDestroyDescriptorPool destroy_desc_pool = nullptr;
     PFN_vkAllocateDescriptorSets alloc_desc_sets = nullptr;
+    PFN_vkFreeDescriptorSets free_desc_sets = nullptr;
     PFN_vkUpdateDescriptorSets update_desc_sets = nullptr;
     PFN_vkAllocateMemory alloc_mem = nullptr;
     PFN_vkFreeMemory free_mem = nullptr;
@@ -227,6 +228,7 @@ static bool load_device_dispatch(AndroidVulkanImpl* vk) {
     vk->create_desc_pool          = reinterpret_cast<PFN_vkCreateDescriptorPool>(load_dev("vkCreateDescriptorPool"));
     vk->destroy_desc_pool         = reinterpret_cast<PFN_vkDestroyDescriptorPool>(load_dev("vkDestroyDescriptorPool"));
     vk->alloc_desc_sets           = reinterpret_cast<PFN_vkAllocateDescriptorSets>(load_dev("vkAllocateDescriptorSets"));
+    vk->free_desc_sets            = reinterpret_cast<PFN_vkFreeDescriptorSets>(load_dev("vkFreeDescriptorSets"));
     vk->update_desc_sets          = reinterpret_cast<PFN_vkUpdateDescriptorSets>(load_dev("vkUpdateDescriptorSets"));
     vk->alloc_mem                 = reinterpret_cast<PFN_vkAllocateMemory>(load_dev("vkAllocateMemory"));
     vk->free_mem                  = reinterpret_cast<PFN_vkFreeMemory>(load_dev("vkFreeMemory"));
@@ -258,6 +260,9 @@ static uint32_t find_mem_type(AndroidVulkanImpl* vk, uint32_t type_bits, VkMemor
 }
 
 static void destroy_gpu_texture(AndroidVulkanImpl* vk, AndroidVulkanImpl::GpuTexture& gt) {
+    if (gt.desc && vk->desc_pool && vk->free_desc_sets) {
+        vk->free_desc_sets(vk->device, vk->desc_pool, 1, &gt.desc);
+    }
     if (gt.view && vk->destroy_image_view) vk->destroy_image_view(vk->device, gt.view, nullptr);
     if (gt.image && vk->destroy_image) vk->destroy_image(vk->device, gt.image, nullptr);
     if (gt.memory && vk->free_mem) vk->free_mem(vk->device, gt.memory, nullptr);
@@ -471,10 +476,11 @@ static void build_render_pass_and_pipeline(AndroidVulkanImpl* vk) {
 
         VkDescriptorPoolSize dps{};
         dps.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        dps.descriptorCount = 128;
+        dps.descriptorCount = 1024;
         VkDescriptorPoolCreateInfo dp_ci{};
         dp_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        dp_ci.maxSets = 128;
+        dp_ci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+        dp_ci.maxSets = 1024;
         dp_ci.poolSizeCount = 1;
         dp_ci.pPoolSizes = &dps;
         vk->create_desc_pool(vk->device, &dp_ci, nullptr, &vk->desc_pool);
@@ -737,9 +743,9 @@ VoidResult VulkanBackend::initialize(void* native_window, const VulkanConfig& co
     VkApplicationInfo app_info{};
     app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app_info.pApplicationName = "U Native";
-    app_info.applicationVersion = VK_MAKE_VERSION(0, 12, 0);
+    app_info.applicationVersion = VK_MAKE_VERSION(0, 13, 0);
     app_info.pEngineName = "U Native GX2-Vulkan";
-    app_info.engineVersion = VK_MAKE_VERSION(0, 12, 0);
+    app_info.engineVersion = VK_MAKE_VERSION(0, 13, 0);
     app_info.apiVersion = VK_API_VERSION_1_1;
 
     const char* extensions[] = {
@@ -1121,7 +1127,7 @@ void VulkanBackend::present_frame(const Gx2State& gx2) {
                         continue;
                     }
                 }
-                if (vk->gpu_textures.size() >= 110) continue;
+                if (vk->gpu_textures.size() >= 900) continue;
                 AndroidVulkanImpl::GpuTexture gt{};
                 if (create_gpu_texture(vk, cpu_tex->width, cpu_tex->height, cpu_tex->hash, gt)) {
                     std::memcpy(static_cast<uint8_t*>(vk->staging_mapped) + stage_off, cpu_tex->rgba.data(), bytes);

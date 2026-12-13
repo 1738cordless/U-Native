@@ -5,6 +5,7 @@
 #include <istream>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "unative/common/tga.hpp"
 #include "unative/common/types.hpp"
@@ -71,6 +72,13 @@ public:
     // Checks whether a virtual path exists (overlay-aware).
     [[nodiscard]] bool virtual_file_exists(const std::string& relative_path) const;
 
+    // Returns the byte size of a virtual file without reading its contents into RAM (returns -1 if not found).
+    [[nodiscard]] int64_t virtual_file_size(const std::string& relative_path) const;
+
+    // Reads a byte range [offset, offset + count) directly from the virtual file (zero full-file RAM allocation!).
+    [[nodiscard]] size_t read_virtual_slice(const std::string& relative_path, uint64_t offset,
+                                            size_t count, uint8_t* dst) const;
+
     // Lists all files under a relative virtual directory (e.g. "code", "content").
     std::vector<std::string> list_virtual_dir(const std::string& relative_dir) const;
 
@@ -83,6 +91,7 @@ public:
 private:
     std::unique_ptr<ZArchiveReader> reader_;
     std::string dir_root_;
+    std::unordered_map<std::string, std::string> dir_index_; // lowercase rel posix path -> actual disk path
     std::string source_path_;
     std::string base_root_;
     std::string update_root_;

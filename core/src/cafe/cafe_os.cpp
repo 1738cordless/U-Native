@@ -358,6 +358,21 @@ std::vector<std::string> CafeOsRuntime::recent_hle_trace() const {
     return std::vector<std::string>(hle_trace_tail_.begin(), hle_trace_tail_.end());
 }
 
+std::vector<std::string> CafeOsRuntime::debug_thread_states() const {
+    std::vector<std::string> out;
+    static const char* kWaitNames[] = {"None", "MsgQueue", "Event", "Sema", "Cond", "ThreadExit"};
+    for (size_t i = 0; i < threads_.size(); ++i) {
+        const auto& t = threads_[i];
+        char b[224];
+        const char* wn = kWaitNames[static_cast<size_t>(t.wait_kind) < 6 ? static_cast<size_t>(t.wait_kind) : 0];
+        std::snprintf(b, sizeof(b), "[%zu] va=0x%08X '%s' run=%d term=%d wait=%s(0x%X) PC=0x%08X LR=0x%08X",
+                      i, t.thread_va, t.name.c_str(), t.runnable ? 1 : 0, t.terminated ? 1 : 0,
+                      wn, t.wait_obj, t.ctx.pc, t.ctx.lr);
+        out.emplace_back(b);
+    }
+    return out;
+}
+
 std::shared_ptr<const std::vector<uint8_t>> CafeOsRuntime::load_virtual_file_cached(
     const std::string& raw_path, std::string* out_virt) {
     std::string virt = raw_path;
@@ -379,6 +394,58 @@ std::shared_ptr<const std::vector<uint8_t>> CafeOsRuntime::load_virtual_file_cac
     return sp;
 }
 
+int64_t CafeOsRuntime::stat_virtual_file_size(const std::string& raw_path) const {
+    std::string virt = raw_path;
+    if (virt.rfind("/vol/", 0) == 0) virt = virt.substr(5);
+    else if (virt.rfind("vol/", 0) == 0) virt = virt.substr(4);
+    if (!wua_ || virt.empty()) return -1;
+    if (auto it = file_cache_.find(virt); it != file_cache_.end()) {
+        return it->second ? static_cast<int64_t>(it->second->size()) : -1;
+    }
+    return wua_->virtual_file_size(virt);
+}
+
+bool CafeOsRuntime::open_virtual_handle(const std::string& raw_path, OpenFileHandle& out_handle, std::string* out_virt) {
+    std::string virt = raw_path;
+    if (virt.rfind("/vol/", 0) == 0) virt = virt.substr(5);
+    else if (virt.rfind("vol/", 0) == 0) virt = virt.substr(4);
+    if (out_virt) *out_virt = virt;
+    if (!wua_ || virt.empty()) return false;
+
+    const int64_t fsz = stat_virtual_file_size(raw_path);
+    if (fsz < 0) return false;
+
+    // Stream large assets (> 16 MiB, e.g. ASA's 673 MiB resources.assets) directly from disk/.wua with 0 MiB RAM overhead!
+    constexpr int64_t STREAM_THRESHOLD = 16ll * 1024ll * 1024ll;
+    if (fsz > STREAM_THRESHOLD) {
+        out_handle.data.reset();
+        out_handle.stream_virt_path = virt;
+        out_handle.total_size = static_cast<size_t>(fsz);
+        out_handle.cursor = 0;
+        return true;
+    }
+    auto data = load_virtual_file_cached(raw_path, out_virt);
+    if (!data) return false;
+    out_handle.data = std::move(data);
+    out_handle.stream_virt_path.clear();
+    out_handle.total_size = out_handle.data->size();
+    out_handle.cursor = 0;
+    return true;
+}
+
+size_t CafeOsRuntime::read_from_handle(OpenFileHandle& f, size_t offset, size_t bytes, uint8_t* dst) {
+    if (!dst || bytes == 0 || offset >= f.total_size) return 0;
+    const size_t to_read = std::min(bytes, f.total_size - offset);
+    if (f.data) {
+        std::memcpy(dst, f.data->data() + offset, to_read);
+        return to_read;
+    }
+    if (!f.stream_virt_path.empty() && wua_) {
+        return wua_->read_virtual_slice(f.stream_virt_path, offset, to_read, dst);
+    }
+    return 0;
+}
+
 bool CafeOsRuntime::is_import_implemented(const std::string& module_name,
                                           const std::string& symbol_name) const {
     return handlers_.contains(module_name + "::" + symbol_name);
@@ -388,6 +455,9 @@ void CafeOsRuntime::call_hle(const std::string& module_name, const std::string& 
                              PpcCpuState& ctx, GuestMemory& mem) {
     diag_.total_hle_calls++;
     const std::string key = module_name + "::" + symbol_name;
+    if (profile_hle_) {
+        hle_call_counts_[key]++;
+    }
     const uint32_t a3 = ctx.gpr[3], a4 = ctx.gpr[4], a5 = ctx.gpr[5];
     auto it = handlers_.find(key);
     if (it != handlers_.end()) {
@@ -1336,6 +1406,11 @@ void CafeOsRuntime::register_coreinit() {
     };
     handlers_["coreinit::OSDynLoad_Acquire"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
         const std::string raw_mod = mem.read_cstring(ctx.gpr[3], 128);
+        if (raw_mod.empty()) {
+            char eb[160];
+            std::snprintf(eb, sizeof(eb), "OSDynLoad_Acquire empty name! r3=0x%08X r4=0x%08X LR=0x%08X", ctx.gpr[3], ctx.gpr[4], ctx.lr);
+            Logger::warn("OSDynLoad", eb);
+        }
         const std::string mod = strip_rpl_suffix(raw_mod);
         if (auto existing = dynload_handle_by_name_.find(mod); existing != dynload_handle_by_name_.end()) {
             if (ctx.gpr[4]) mem.write32(ctx.gpr[4], existing->second);
@@ -1410,14 +1485,14 @@ void CafeOsRuntime::register_coreinit() {
         const std::string raw_path = mem.read_cstring(ctx.gpr[5]);
         const uint32_t out_handle_ptr = ctx.gpr[7];
         std::string virt;
-        auto data = load_virtual_file_cached(raw_path, &virt);
-        if (!data) {
+        OpenFileHandle h;
+        if (!open_virtual_handle(raw_path, h, &virt)) {
             ctx.gpr[3] = static_cast<uint32_t>(-6); // FS_STATUS_NOT_FOUND
             return;
         }
         const uint32_t fd = next_fd_++;
-        const size_t fsize = data->size();
-        open_files_[fd] = OpenFileHandle{std::move(data), 0};
+        const size_t fsize = h.total_size;
+        open_files_[fd] = std::move(h);
         mem.write32(out_handle_ptr, fd);
         if (fd <= 40 || (fd % 20 == 0)) {
             Logger::info("FS", "Opened '" + virt + "' (" + std::to_string(fsize) + " bytes) -> fd=" + std::to_string(fd));
@@ -1428,11 +1503,11 @@ void CafeOsRuntime::register_coreinit() {
     handlers_["coreinit::FSGetStat"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
         const std::string raw_path = mem.read_cstring(ctx.gpr[5]);
         const uint32_t stat_ptr = ctx.gpr[6];
-        auto data = load_virtual_file_cached(raw_path);
-        if (!data) { ctx.gpr[3] = static_cast<uint32_t>(-6); return; }
+        const int64_t fsz = stat_virtual_file_size(raw_path);
+        if (fsz < 0) { ctx.gpr[3] = static_cast<uint32_t>(-6); return; }
         if (stat_ptr) {
             mem.write32(stat_ptr + 0x00, 0); // flags (file)
-            mem.write32(stat_ptr + 0x10, static_cast<uint32_t>(data->size()));
+            mem.write32(stat_ptr + 0x10, static_cast<uint32_t>(fsz));
         }
         ctx.gpr[3] = 0;
     };
@@ -1441,10 +1516,10 @@ void CafeOsRuntime::register_coreinit() {
         const uint32_t fd = ctx.gpr[5];
         const uint32_t stat_ptr = ctx.gpr[6];
         auto it = open_files_.find(fd);
-        if (it == open_files_.end() || !it->second.data) { ctx.gpr[3] = static_cast<uint32_t>(-1); return; }
+        if (it == open_files_.end() || !it->second.valid()) { ctx.gpr[3] = static_cast<uint32_t>(-1); return; }
         if (stat_ptr) {
             mem.write32(stat_ptr + 0x00, 0);
-            mem.write32(stat_ptr + 0x10, static_cast<uint32_t>(it->second.data->size()));
+            mem.write32(stat_ptr + 0x10, static_cast<uint32_t>(it->second.total_size));
         }
         ctx.gpr[3] = 0;
     };
@@ -1456,30 +1531,78 @@ void CafeOsRuntime::register_coreinit() {
         const uint32_t fd = ctx.gpr[8];
 
         auto it = open_files_.find(fd);
-        if (it == open_files_.end() || !it->second.data || elem_size == 0) {
+        if (it == open_files_.end() || !it->second.valid() || elem_size == 0) {
             ctx.gpr[3] = static_cast<uint32_t>(-1);
             return;
         }
         auto& f = it->second;
-        const size_t avail = (f.cursor < f.data->size()) ? (f.data->size() - f.cursor) : 0;
+        const size_t avail = (f.cursor < f.total_size) ? (f.total_size - f.cursor) : 0;
         const size_t elems_to_read = std::min<size_t>(count, avail / elem_size);
         const size_t bytes_to_read = elems_to_read * elem_size;
         if (bytes_to_read > 0) {
             if (uint8_t* dp = mem.translate(dst_buf, bytes_to_read)) {
-                std::memcpy(dp, f.data->data() + f.cursor, bytes_to_read);
-                f.cursor += bytes_to_read;
+                const size_t got = read_from_handle(f, f.cursor, bytes_to_read, dp);
+                f.cursor += got;
                 diag_.fs_reads++;
+                ctx.gpr[3] = static_cast<uint32_t>(got / elem_size);
+                return;
             }
         }
         ctx.gpr[3] = static_cast<uint32_t>(elems_to_read);
     };
 
+    handlers_["coreinit::FSReadFileWithPos"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        // FSReadFileWithPos(client, block, buf, size, count, pos, fd, unk1, flags)
+        const uint32_t dst_buf = ctx.gpr[5], elem_size = ctx.gpr[6], count = ctx.gpr[7];
+        const uint32_t pos = ctx.gpr[8], fd = ctx.gpr[9];
+        auto it = open_files_.find(fd);
+        if (it == open_files_.end() || !it->second.valid() || elem_size == 0) {
+            ctx.gpr[3] = static_cast<uint32_t>(-1);
+            return;
+        }
+        auto& f = it->second;
+        const size_t start = std::min<size_t>(pos, f.total_size);
+        const size_t avail = f.total_size - start;
+        const size_t elems = std::min<size_t>(count, avail / elem_size);
+        const size_t bytes = elems * elem_size;
+        if (bytes > 0) {
+            if (uint8_t* dp = mem.translate(dst_buf, bytes)) {
+                const size_t got = read_from_handle(f, start, bytes, dp);
+                diag_.fs_reads++;
+                ctx.gpr[3] = static_cast<uint32_t>(got / elem_size);
+                return;
+            }
+        }
+        ctx.gpr[3] = static_cast<uint32_t>(elems);
+    };
+
     handlers_["coreinit::FSSetPosFile"] = [this](PpcCpuState& ctx, GuestMemory&) {
         auto it = open_files_.find(ctx.gpr[5]);
-        if (it == open_files_.end() || !it->second.data) { ctx.gpr[3] = static_cast<uint32_t>(-1); return; }
-        it->second.cursor = std::min<size_t>(ctx.gpr[6], it->second.data->size());
+        if (it == open_files_.end() || !it->second.valid()) { ctx.gpr[3] = static_cast<uint32_t>(-1); return; }
+        it->second.cursor = std::min<size_t>(ctx.gpr[6], it->second.total_size);
         ctx.gpr[3] = 0;
     };
+
+    handlers_["coreinit::FSGetPosFile"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        auto it = open_files_.find(ctx.gpr[5]);
+        if (it == open_files_.end() || !it->second.valid()) { ctx.gpr[3] = static_cast<uint32_t>(-1); return; }
+        if (ctx.gpr[6]) mem.write32(ctx.gpr[6], static_cast<uint32_t>(it->second.cursor));
+        ctx.gpr[3] = 0;
+    };
+
+    handlers_["coreinit::FSIsEof"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        auto it = open_files_.find(ctx.gpr[5]);
+        if (it == open_files_.end() || !it->second.valid()) { ctx.gpr[3] = static_cast<uint32_t>(-1); return; }
+        ctx.gpr[3] = (it->second.cursor >= it->second.total_size) ? static_cast<uint32_t>(-5) : 0u;
+    };
+    handlers_["coreinit::FSSetCmdPriority"] = noop_zero;
+    handlers_["coreinit::FSGetLastErrorCodeForViewer"] = noop_zero;
+    handlers_["coreinit::FSGetLastError"] = noop_zero;
+    handlers_["coreinit::OSInitThreadQueue"] = noop_void;
+    handlers_["coreinit::OSCreateAlarm"] = noop_void;
+    handlers_["coreinit::OSSetAlarmUserData"] = noop_void;
+    handlers_["coreinit::OSSetPeriodicAlarm"] = noop_one;
+    handlers_["coreinit::OSCancelAlarm"] = noop_void;
 
     handlers_["coreinit::FSCloseFile"] = [this](PpcCpuState& ctx, GuestMemory&) {
         open_files_.erase(ctx.gpr[5]);
@@ -1505,8 +1628,15 @@ void CafeOsRuntime::register_coreinit() {
         const uint32_t user_ctx = mem.read32(async_va + 0x04);
         const uint32_t io_queue = mem.read32(async_va + 0x08);
         if (user_cb != 0) {
-            // Spawn a lightweight cooperative callback fiber for FSAsyncCallback(client, block, status, context)
-            const uint32_t cb_stack = heap_alloc(MEM2_HEAP_HANDLE, 64u * 1024u, 16);
+            // Reuse a terminated FSAsyncCb fiber slot + stack so repeated async FS calls never leak MEM2 or bloat threads_
+            GuestThread* slot = nullptr;
+            for (auto& existing : threads_) {
+                if (existing.terminated && existing.name == "FSAsyncCb" && existing.thread_va != 0) {
+                    slot = &existing;
+                    break;
+                }
+            }
+            const uint32_t cb_stack = slot ? slot->thread_va : heap_alloc(MEM2_HEAP_HANDLE, 64u * 1024u, 16);
             if (cb_stack) {
                 GuestThread cb_t;
                 cb_t.thread_va = cb_stack;
@@ -1522,7 +1652,8 @@ void CafeOsRuntime::register_coreinit() {
                 cb_t.ctx.gpr[4] = block_va;
                 cb_t.ctx.gpr[5] = static_cast<uint32_t>(status);
                 cb_t.ctx.gpr[6] = user_ctx;
-                threads_.push_back(std::move(cb_t));
+                if (slot) *slot = std::move(cb_t);
+                else threads_.push_back(std::move(cb_t));
                 yield_requested_ = true;
             }
             return;
@@ -1564,12 +1695,15 @@ void CafeOsRuntime::register_coreinit() {
         const uint32_t async_va = ctx.gpr[9];
         std::string virt;
         int32_t status = -6;
-        if (auto data = load_virtual_file_cached(raw_path, &virt)) {
+        OpenFileHandle h;
+        if (open_virtual_handle(raw_path, h, &virt)) {
             const uint32_t fd = next_fd_++;
-            const size_t fsize = data->size();
-            open_files_[fd] = OpenFileHandle{std::move(data), 0};
+            const size_t fsize = h.total_size;
+            const bool streamed = !h.stream_virt_path.empty();
+            open_files_[fd] = std::move(h);
             if (out_handle_ptr) mem.write32(out_handle_ptr, fd);
-            Logger::info("FS", "OpenedAsync '" + virt + "' (" + std::to_string(fsize) + " bytes) -> fd=" + std::to_string(fd));
+            Logger::info("FS", "OpenedAsync '" + virt + "' (" + std::to_string(fsize) + " bytes" +
+                               (streamed ? ", streamed" : "") + ") -> fd=" + std::to_string(fd));
             status = 0;
         }
         complete_fs_async(ctx, mem, client_va, block_va, async_va, status);
@@ -1582,19 +1716,23 @@ void CafeOsRuntime::register_coreinit() {
         const uint32_t async_va = mem.read32(ctx.gpr[1] + 8); // 9th arg on PPC EABI stack!
         int32_t status = -1;
         auto it = open_files_.find(fd);
-        if (it != open_files_.end() && it->second.data && elem_size > 0) {
+        if (it != open_files_.end() && it->second.valid() && elem_size > 0) {
             auto& f = it->second;
-            const size_t avail = (f.cursor < f.data->size()) ? (f.data->size() - f.cursor) : 0;
+            const size_t avail = (f.cursor < f.total_size) ? (f.total_size - f.cursor) : 0;
             const size_t elems = std::min<size_t>(count, avail / elem_size);
             const size_t bytes = elems * elem_size;
             if (bytes > 0) {
                 if (uint8_t* dp = mem.translate(dst_buf, bytes)) {
-                    std::memcpy(dp, f.data->data() + f.cursor, bytes);
-                    f.cursor += bytes;
+                    const size_t got = read_from_handle(f, f.cursor, bytes, dp);
+                    f.cursor += got;
                     diag_.fs_reads++;
+                    status = static_cast<int32_t>(got / elem_size);
+                } else {
+                    status = 0;
                 }
+            } else {
+                status = 0;
             }
-            status = static_cast<int32_t>(elems);
         }
         complete_fs_async(ctx, mem, client_va, block_va, async_va, status);
         ctx.gpr[3] = 0;
@@ -1607,19 +1745,23 @@ void CafeOsRuntime::register_coreinit() {
         const uint32_t async_va = mem.read32(ctx.gpr[1] + 12);
         int32_t status = -1;
         auto it = open_files_.find(fd);
-        if (it != open_files_.end() && it->second.data && elem_size > 0) {
+        if (it != open_files_.end() && it->second.valid() && elem_size > 0) {
             auto& f = it->second;
-            const size_t start = std::min<size_t>(pos, f.data->size());
-            const size_t avail = f.data->size() - start;
+            const size_t start = std::min<size_t>(pos, f.total_size);
+            const size_t avail = f.total_size - start;
             const size_t elems = std::min<size_t>(count, avail / elem_size);
             const size_t bytes = elems * elem_size;
             if (bytes > 0) {
                 if (uint8_t* dp = mem.translate(dst_buf, bytes)) {
-                    std::memcpy(dp, f.data->data() + start, bytes);
+                    const size_t got = read_from_handle(f, start, bytes, dp);
                     diag_.fs_reads++;
+                    status = static_cast<int32_t>(got / elem_size);
+                } else {
+                    status = 0;
                 }
+            } else {
+                status = 0;
             }
-            status = static_cast<int32_t>(elems);
         }
         complete_fs_async(ctx, mem, client_va, block_va, async_va, status);
         ctx.gpr[3] = 0;
@@ -1633,10 +1775,11 @@ void CafeOsRuntime::register_coreinit() {
         const std::string raw_path = mem.read_cstring(ctx.gpr[5]);
         const uint32_t stat_ptr = ctx.gpr[6];
         int32_t status = -6;
-        if (auto data = load_virtual_file_cached(raw_path)) {
+        const int64_t fsz = stat_virtual_file_size(raw_path);
+        if (fsz >= 0) {
             if (stat_ptr) {
                 mem.write32(stat_ptr + 0x00, 0);
-                mem.write32(stat_ptr + 0x10, static_cast<uint32_t>(data->size()));
+                mem.write32(stat_ptr + 0x10, static_cast<uint32_t>(fsz));
             }
             status = 0;
         }
@@ -1649,10 +1792,10 @@ void CafeOsRuntime::register_coreinit() {
         const uint32_t stat_ptr = ctx.gpr[6];
         int32_t status = -1;
         auto it = open_files_.find(fd);
-        if (it != open_files_.end() && it->second.data) {
+        if (it != open_files_.end() && it->second.valid()) {
             if (stat_ptr) {
                 mem.write32(stat_ptr + 0x00, 0);
-                mem.write32(stat_ptr + 0x10, static_cast<uint32_t>(it->second.data->size()));
+                mem.write32(stat_ptr + 0x10, static_cast<uint32_t>(it->second.total_size));
             }
             status = 0;
         }
@@ -1663,8 +1806,8 @@ void CafeOsRuntime::register_coreinit() {
         // FSSetPosFileAsync(client, block, fd, pos, flags, asyncData)
         auto it = open_files_.find(ctx.gpr[5]);
         int32_t status = -1;
-        if (it != open_files_.end() && it->second.data) {
-            it->second.cursor = std::min<size_t>(ctx.gpr[6], it->second.data->size());
+        if (it != open_files_.end() && it->second.valid()) {
+            it->second.cursor = std::min<size_t>(ctx.gpr[6], it->second.total_size);
             status = 0;
         }
         complete_fs_async(ctx, mem, ctx.gpr[3], ctx.gpr[4], ctx.gpr[8], status);
@@ -1673,7 +1816,7 @@ void CafeOsRuntime::register_coreinit() {
     handlers_["coreinit::FSGetPosFileAsync"] = [this, complete_fs_async](PpcCpuState& ctx, GuestMemory& mem) {
         auto it = open_files_.find(ctx.gpr[5]);
         int32_t status = -1;
-        if (it != open_files_.end() && it->second.data) {
+        if (it != open_files_.end() && it->second.valid()) {
             if (ctx.gpr[6]) mem.write32(ctx.gpr[6], static_cast<uint32_t>(it->second.cursor));
             status = 0;
         }
@@ -1838,7 +1981,9 @@ void CafeOsRuntime::register_gx2() {
     };
     handlers_["gx2::GX2InitColorBufferRegs"] = noop;
     handlers_["gx2::GX2InitDepthBufferRegs"] = noop;
-    handlers_["gx2::GX2SetSurfaceSwizzle"]   = noop;
+    handlers_["gx2::GX2SetSurfaceSwizzle"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+        if (ctx.gpr[3]) mem.write32(ctx.gpr[3] + 0x34, ctx.gpr[4]);
+    };
     handlers_["gx2::GX2SetDRCConnectCallback"] = noop;
     handlers_["gx2::GX2CalcDepthBufferHiZInfo"] = [](PpcCpuState& ctx, GuestMemory& mem) {
         if (ctx.gpr[4]) mem.write32(ctx.gpr[4], 0x10000u);
@@ -1852,7 +1997,28 @@ void CafeOsRuntime::register_gx2() {
     handlers_["gx2::GX2InitSamplerLOD"]      = noop;
     handlers_["gx2::GX2InitSamplerDepthCompare"] = noop;
     handlers_["gx2::GX2InitSamplerBorderType"]   = noop;
-    handlers_["gx2::GX2CopySurface"]             = noop;
+    handlers_["gx2::GX2CopySurface"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+        // GX2CopySurface(GX2Surface* src, uint32_t srcMip, uint32_t srcSlice, GX2Surface* dst, uint32_t dstMip, uint32_t dstSlice)
+        const uint32_t src_va = ctx.gpr[3], src_mip = ctx.gpr[4];
+        const uint32_t dst_va = ctx.gpr[6], dst_mip = ctx.gpr[7];
+        if (!src_va || !dst_va || src_mip != 0 || dst_mip != 0) return;
+        const uint32_t src_img = mem.read32(src_va + 0x24);
+        const uint32_t dst_img = mem.read32(dst_va + 0x24);
+        const uint32_t src_sz  = mem.read32(src_va + 0x20);
+        const uint32_t dst_sz  = mem.read32(dst_va + 0x20);
+        const uint32_t copy_sz = std::min(src_sz, dst_sz);
+        if (src_img && dst_img && copy_sz > 0 && copy_sz <= 32u * 1024u * 1024u) {
+            const uint8_t* sp = mem.translate(src_img, copy_sz);
+            uint8_t* dp = mem.translate(dst_img, copy_sz);
+            if (sp && dp) {
+                std::memmove(dp, sp, copy_sz);
+                // Preserve source layout metadata so Gx2State decodes copied linear/tiled textures accurately
+                mem.write32(dst_va + 0x30, mem.read32(src_va + 0x30)); // tileMode
+                mem.write32(dst_va + 0x34, mem.read32(src_va + 0x34)); // swizzle
+                mem.write32(dst_va + 0x3C, mem.read32(src_va + 0x3C)); // pitch
+            }
+        }
+    };
     handlers_["gx2::GX2CalcGeometryShaderInputRingBufferSize"]  = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 0x10000u; };
     handlers_["gx2::GX2CalcGeometryShaderOutputRingBufferSize"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 0x10000u; };
     handlers_["gx2::GX2GetContextStateDisplayList"] = [](PpcCpuState& ctx, GuestMemory& mem) {
@@ -2070,7 +2236,19 @@ void CafeOsRuntime::register_gx2() {
             gx2_->set_pixel_uniform_reg(offset, vals);
         }
     };
-    handlers_["gx2::GX2SetVertexUniformBlock"] = noop;
+    handlers_["gx2::GX2SetVertexUniformBlock"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        if (gx2_ && ctx.gpr[5] && ctx.gpr[4] >= 4) {
+            const uint32_t loc = ctx.gpr[3];
+            const uint32_t sz = std::min<uint32_t>(ctx.gpr[4], 1024u);
+            const uint32_t ptr = ctx.gpr[5];
+            const uint32_t cnt = sz / 4u;
+            std::vector<float> vals(cnt);
+            for (uint32_t i = 0; i < cnt; ++i) vals[i] = mem.read_f32(ptr + i * 4);
+            if (loc == 0 || loc == 1) {
+                gx2_->set_vertex_uniform_reg(loc * 64u, vals);
+            }
+        }
+    };
     handlers_["gx2::GX2SetPixelUniformBlock"] = noop;
     handlers_["gx2::GX2SetPixelTexture"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
         if (gx2_) gx2_->set_pixel_texture(mem, ctx.gpr[4], ctx.gpr[3]);
@@ -2170,6 +2348,76 @@ void CafeOsRuntime::register_gx2() {
 
     handlers_["gx2::GX2GetSystemTVScanMode"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 4; /* 720p */ };
     handlers_["gx2::GX2GetSystemTVAspectRatio"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 1; /* 16:9 */ };
+    handlers_["gx2::GX2GetSystemDRCMode"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 1; /* Single DRC */ };
+    handlers_["gx2::GX2GetSurfaceFormatBits"] = [](PpcCpuState& ctx, GuestMemory&) {
+        const uint32_t fmt_base = ctx.gpr[3] & 0x3Fu;
+        uint32_t bits = 32u;
+        if (fmt_base == 0x31u || fmt_base == 0x34u) bits = 4u;        // BC1 / BC4 (4 bpp)
+        else if (fmt_base == 0x32u || fmt_base == 0x33u || fmt_base == 0x35u || fmt_base == 0x01u) bits = 8u; // BC2/BC3/BC5/R8
+        else if (fmt_base == 0x05u || fmt_base == 0x07u || fmt_base == 0x08u || fmt_base == 0x0Au || fmt_base == 0x0Bu) bits = 16u;
+        else if (fmt_base == 0x1Fu || fmt_base == 0x1Du) bits = 64u;
+        else if (fmt_base == 0x22u || fmt_base == 0x23u) bits = 128u;
+        ctx.gpr[3] = bits;
+    };
+    handlers_["gx2::GX2GetSurfaceFormatBitsPerElement"] = handlers_["gx2::GX2GetSurfaceFormatBits"];
+    handlers_["gx2::GX2CalcColorBufferAuxInfo"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+        if (ctx.gpr[4]) mem.write32(ctx.gpr[4], 0x1000u);
+        if (ctx.gpr[5]) mem.write32(ctx.gpr[5], 0x1000u);
+    };
+    handlers_["gx2::GX2CopySurfaceEx"] = handlers_["gx2::GX2CopySurface"];
+    handlers_["gx2::GX2ResolveAAColorBuffer"] = noop;
+    handlers_["gx2::GX2ExpandDepthBuffer"] = noop;
+    handlers_["gx2::GX2ConvertDepthBufferToTextureSurface"] = noop;
+    handlers_["gx2::GX2SetRasterizerClipControl"] = noop;
+    handlers_["gx2::GX2GetGPUTimeout"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 10000u; };
+    handlers_["gx2::GX2GetMiscParam"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+        if (ctx.gpr[4]) mem.write32(ctx.gpr[4], 0u);
+        ctx.gpr[3] = 1u;
+    };
+    handlers_["gx2::GX2SetMiscParam"] = one;
+    handlers_["gx2::GX2PrintGPUStatus"] = noop;
+    handlers_["gx2::GX2SetStreamOutBuffer"] = noop;
+    handlers_["gx2::GX2SetStreamOutContext"] = noop;
+    handlers_["gx2::GX2SaveStreamOutContext"] = noop;
+    // DMAE hardware memory copy engine (used by Unity / Affordable Space Adventures for GPU uploads!)
+    handlers_["dmae::DMAECopyMem"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+        // DMAECopyMem(void* dst, const void* src, uint32_t numWords, DMAESwapMode swapMode)
+        const uint32_t dst_va = ctx.gpr[3];
+        const uint32_t src_va = ctx.gpr[4];
+        const uint32_t words  = ctx.gpr[5];
+        const uint32_t swap   = ctx.gpr[6];
+        const uint32_t bytes  = words * 4u;
+        if (dst_va && src_va && bytes > 0 && bytes <= 64u * 1024u * 1024u) {
+            uint8_t* dst = mem.translate(dst_va, bytes);
+            const uint8_t* src = mem.translate(src_va, bytes);
+            if (dst && src) {
+                if (swap == 1u) { // 16-bit swap
+                    for (uint32_t i = 0; i + 1 < bytes; i += 2) {
+                        dst[i] = src[i + 1]; dst[i + 1] = src[i];
+                    }
+                } else if (swap == 2u) { // 32-bit swap
+                    for (uint32_t i = 0; i + 3 < bytes; i += 4) {
+                        dst[i] = src[i + 3]; dst[i + 1] = src[i + 2];
+                        dst[i + 2] = src[i + 1]; dst[i + 3] = src[i];
+                    }
+                } else {
+                    std::memmove(dst, src, bytes);
+                }
+            }
+        }
+        static uint64_t dmae_ts = 1;
+        const uint64_t ts = dmae_ts++;
+        ctx.gpr[3] = static_cast<uint32_t>(ts >> 32);
+        ctx.gpr[4] = static_cast<uint32_t>(ts & 0xFFFFFFFFu);
+    };
+    handlers_["dmae::DMAEWaitDone"] = one;
+    handlers_["dmae::DMAEFillMem"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t dst_va = ctx.gpr[3], val = ctx.gpr[4], words = ctx.gpr[5];
+        for (uint32_t i = 0; i < words && i < 16u * 1024u * 1024u; ++i) {
+            mem.write32(dst_va + i * 4u, val);
+        }
+        ctx.gpr[3] = 0; ctx.gpr[4] = 1;
+    };
     handlers_["gx2::GX2SetTVBuffer"] = noop;
     handlers_["gx2::GX2SetDRCBuffer"] = noop;
     handlers_["gx2::GX2SetTVEnable"] = noop;
@@ -2227,10 +2475,11 @@ void CafeOsRuntime::register_gx2() {
     handlers_["gx2::GX2SwapScanBuffers"] = [this](PpcCpuState&, GuestMemory& mem) {
         diag_.gx2_swaps++;
         if (gx2_) gx2_->swap_scan_buffers();
-        // Pump Wii U AX audio final mix callback (~5 x 3ms = 15ms stereo @ 48 kHz per 60Hz video frame)
-        if (ax_tv_final_mix_cb_ != 0 && guest_call_runner_ && audio_ && audio_->is_active() && !in_audio_callback_) {
+        // Pump Wii U AX app frame callback + final mix callback (~5 x 3ms = 15ms stereo @ 48 kHz per 60Hz video frame)
+        if ((ax_tv_final_mix_cb_ != 0 || ax_app_frame_cb_ != 0 || ax_frame_cb_ != 0) &&
+            guest_call_runner_ && audio_ && audio_->is_active() && !in_audio_callback_) {
             in_audio_callback_ = true;
-            if (!ax_mix_struct_va_) {
+            if (ax_tv_final_mix_cb_ != 0 && !ax_mix_struct_va_) {
                 ax_mix_struct_va_ = heap_alloc(MEM2_HEAP_HANDLE, 32, 16);
                 ax_ch_ptrs_va_    = heap_alloc(MEM2_HEAP_HANDLE, 32, 16);
                 ax_ch_bufs_va_    = heap_alloc(MEM2_HEAP_HANDLE, 6 * 144 * 4, 64);
@@ -2245,14 +2494,20 @@ void CafeOsRuntime::register_gx2() {
                     mem.write16(ax_mix_struct_va_ + 0x0A, 2);   // channelsOut
                 }
             }
-            if (ax_mix_struct_va_ && ax_ch_ptrs_va_ && ax_ch_bufs_va_) {
-                int16_t stereo[144 * 2];
-                for (int sub = 0; sub < 5; ++sub) {
+            int16_t stereo[144 * 2];
+            for (int sub = 0; sub < 5; ++sub) {
+                if (ax_app_frame_cb_ != 0) {
+                    guest_call_runner_(ax_app_frame_cb_, 0, 0, 0, 0);
+                } else if (ax_frame_cb_ != 0) {
+                    guest_call_runner_(ax_frame_cb_, 0, 0, 0, 0);
+                }
+                if (ax_tv_final_mix_cb_ != 0 && ax_mix_struct_va_ && ax_ch_ptrs_va_ && ax_ch_bufs_va_) {
                     if (uint8_t* p = mem.translate(ax_ch_bufs_va_, 2 * 144 * 4)) {
                         std::memset(p, 0, 2 * 144 * 4);
                     }
                     mem.write16(ax_mix_struct_va_ + 0x04, 2);
                     mem.write16(ax_mix_struct_va_ + 0x06, 144);
+                    mem.write16(ax_mix_struct_va_ + 0x0A, 2);
                     guest_call_runner_(ax_tv_final_mix_cb_, ax_mix_struct_va_, 0, 0, 0);
                     const uint32_t ch0 = ax_ch_bufs_va_;
                     const uint32_t ch1 = ax_ch_bufs_va_ + 144 * 4;
@@ -2271,7 +2526,9 @@ void CafeOsRuntime::register_gx2() {
     handlers_["gx2::GX2CopyColorBufferToScanBuffer"] = noop;
     handlers_["gx2::GX2Flush"] = noop;
     handlers_["gx2::GX2DrawDone"] = noop;
-    handlers_["gx2::GX2WaitForVsync"] = noop;
+    handlers_["gx2::GX2WaitForVsync"] = [this](PpcCpuState&, GuestMemory&) {
+        if (has_other_runnable_threads()) yield_requested_ = true;
+    };
     handlers_["gx2::GX2WaitForFlip"] = one;
     handlers_["gx2::GX2Invalidate"] = noop;
     handlers_["gx2::GX2SampleTopGPUCycle"] = [](PpcCpuState& ctx, GuestMemory& mem) {
@@ -2293,28 +2550,38 @@ void CafeOsRuntime::register_sndcore2() {
         handlers_[m + "::AXIsInit"] = one;
         handlers_[m + "::AXGetInputSamplesPerSec"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 48000; };
         handlers_[m + "::AXRegisterFrameCallback"] = [this](PpcCpuState& ctx, GuestMemory&) {
-            if (trace_hle_) {
-                char b[128]; std::snprintf(b, sizeof(b), "AXRegisterFrameCallback(cb=0x%X)", ctx.gpr[3]);
-                Logger::info("AudioTrace", b);
-            }
-            ctx.gpr[3] = 0;
+            const uint32_t prev = ax_frame_cb_;
+            ax_frame_cb_ = ctx.gpr[3];
+            ctx.gpr[3] = prev;
         };
         handlers_[m + "::AXRegisterAppFrameCallback"] = [this](PpcCpuState& ctx, GuestMemory&) {
-            if (trace_hle_) {
-                char b[128]; std::snprintf(b, sizeof(b), "AXRegisterAppFrameCallback(cb=0x%X)", ctx.gpr[3]);
-                Logger::info("AudioTrace", b);
-            }
+            ax_app_frame_cb_ = ctx.gpr[3];
             ctx.gpr[3] = 0;
         };
         handlers_[m + "::AXRegisterAuxCallback"] = zero;
+        handlers_[m + "::AXGetAuxCallback"] = zero;
+        handlers_[m + "::AXSetAuxReturnVolume"] = zero;
+        handlers_[m + "::AXInitProfile"] = zero;
+        handlers_[m + "::AXGetSwapProfile"] = zero;
+        handlers_[m + "::AXSetPpcLoadLimit"] = zero;
+        handlers_[m + "::AXSetDeviceLinearUpsampler"] = zero;
+        handlers_[m + "::AXSetDeviceCompressor"] = zero;
+        handlers_[m + "::AXSetDRCVSLC"] = zero;
+        handlers_[m + "::AXSetDRCVSSpeakerPosition"] = zero;
+        handlers_[m + "::AXSetDRCVSSurroundDepth"] = zero;
+        handlers_[m + "::AXSetDRCVSDownmixBalance"] = zero;
+        handlers_[m + "::AXSetDRCVSSurroundLevelGain"] = zero;
+        handlers_[m + "::AXSetDRCVSOutputGain"] = zero;
         handlers_[m + "::AXRegisterDeviceFinalMixCallback"] = [this](PpcCpuState& ctx, GuestMemory&) {
             const uint32_t dev = ctx.gpr[3];
             const uint32_t cb = ctx.gpr[4];
             if (dev == 0) ax_tv_final_mix_cb_ = cb;
-            if (trace_hle_) {
-                char b[128]; std::snprintf(b, sizeof(b), "AXRegisterDeviceFinalMixCallback(dev=%u, cb=0x%X)", dev, cb);
-                Logger::info("AudioTrace", b);
-            }
+            else if (dev == 1) ax_drc_final_mix_cb_ = cb;
+            ctx.gpr[3] = 0;
+        };
+        handlers_[m + "::AXGetDeviceFinalMixCallback"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+            const uint32_t dev = ctx.gpr[3];
+            if (ctx.gpr[4]) mem.write32(ctx.gpr[4], (dev == 0) ? ax_tv_final_mix_cb_ : ax_drc_final_mix_cb_);
             ctx.gpr[3] = 0;
         };
         handlers_[m + "::AXRegisterExceedCallback"] = zero;
@@ -2462,6 +2729,19 @@ void CafeOsRuntime::register_nn_save() {
     handlers_["nn_fp::IsInitialized__Q2_2nn2fpFv"] = one;
     handlers_["nsysnet::socket_lib_init"]   = zero;
     handlers_["nsysnet::socket_lib_finish"] = zero;
+    handlers_["nsysnet::NSSLInit"]          = zero;
+    handlers_["nsysnet::NSSLCreateContext"] = one;
+    handlers_["nlibcurl::curl_global_init"] = zero;
+    handlers_["nlibcurl::curl_version_info"] = zero;
+    handlers_["nsyskbd::KBDInit"]           = zero;
+    handlers_["nsyskbd::KBDInitRegionUS"]   = zero;
+    handlers_["nn_ac::GetConnectStatus__Q2_2nn2acFPQ3_2nn2ac6Status"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+        if (ctx.gpr[3]) mem.write32(ctx.gpr[3], 0); // Offline
+        ctx.gpr[3] = 0;
+    };
+    handlers_["vpadbase::VPADBASEGetHeadphoneStatus"] = zero;
+    handlers_["padscore::KPADDisableDPD"]   = zero;
+    handlers_["mic::MICInit"]               = zero;
 }
 
 } // namespace unative

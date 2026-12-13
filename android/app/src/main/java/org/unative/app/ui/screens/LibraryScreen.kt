@@ -19,7 +19,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Build
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -40,11 +39,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
@@ -53,13 +47,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.launch
 import org.unative.app.model.WuaGameEntry
 import org.unative.app.ui.components.ConsoleGlassCard
 import org.unative.app.ui.components.ConsolePrimaryButton
 import org.unative.app.ui.components.ConsoleSecondaryButton
-import org.unative.app.ui.components.consoleFocusable
+import org.unative.app.ui.components.FloatingSheetHeader
 import org.unative.app.ui.components.explicitBreathingCursor
 import org.unative.app.ui.state.PerGameProfile
 import org.unative.app.ui.state.PlaytimeStats
@@ -83,13 +76,13 @@ data class HomeNavEvent(
     val seq: Long
 )
 
-private enum class LibraryViewFilter(val label: String) {
+enum class LibraryViewFilter(val label: String) {
     ALL("All Titles"),
     COMPILED("Built"),
     PENDING("Needs Build")
 }
 
-private enum class LibrarySortOrder(val label: String) {
+enum class LibrarySortOrder(val label: String) {
     ALPHABETICAL("Alphabetical"),
     RECENTLY_PLAYED("Recently Played"),
     MOST_PLAYED("Most Played")
@@ -98,24 +91,21 @@ private enum class LibrarySortOrder(val label: String) {
 @Composable
 fun LibraryScreen(
     games: List<WuaGameEntry>,
-    statusBanner: String?,
+    activeFilter: LibraryViewFilter = LibraryViewFilter.ALL,
+    activeSort: LibrarySortOrder = LibrarySortOrder.ALPHABETICAL,
     playtimeByTitleId: Map<String, PlaytimeStats> = emptyMap(),
     perGameProfiles: Map<String, PerGameProfile> = emptyMap(),
     isGridFocused: Boolean = true,
     navEvent: HomeNavEvent? = null,
-    showFilterDialog: Boolean = false,
     onRequestFocusTopBar: () -> Unit = {},
     onRequestFocusGrid: () -> Unit = {},
-    onDismissFilterDialog: () -> Unit = {},
-    onFilterActiveChanged: (Boolean) -> Unit = {},
+    onResetFilterClick: () -> Unit = {},
     onSelectGameFolderClick: () -> Unit = {},
     onImportWuaClick: () -> Unit = {},
-    onRescanFoldersClick: () -> Unit = {},
     onShareLogsClick: () -> Unit = {},
     onOpenGamePage: (WuaGameEntry, Int) -> Unit = { _, _ -> },
     onPlayClick: (WuaGameEntry) -> Unit = {},
-    onSelectGame: (WuaGameEntry) -> Unit = {},
-    onDismissBanner: () -> Unit = {}
+    onSelectGame: (WuaGameEntry) -> Unit = {}
 ) {
     val palette = LocalUNativeColors.current
     val config = LocalConfiguration.current
@@ -125,8 +115,6 @@ fun LibraryScreen(
     val pageSize = cols * rows
     val scope = rememberCoroutineScope()
 
-    var activeFilter by remember { mutableStateOf(LibraryViewFilter.ALL) }
-    var activeSort by remember { mutableStateOf(LibrarySortOrder.ALPHABETICAL) }
     var selectedIndex by remember { mutableIntStateOf(0) }
     var emptyStateFocus by remember { mutableIntStateOf(0) } // 0 = Select Folder, 1 = Import .wua, 2 = Share Log
 
@@ -161,11 +149,6 @@ fun LibraryScreen(
         if (selectedGame != null) onSelectGame(selectedGame)
     }
 
-    val hasActiveFilterOrSort = activeFilter != LibraryViewFilter.ALL || activeSort != LibrarySortOrder.ALPHABETICAL
-    LaunchedEffect(hasActiveFilterOrSort) {
-        onFilterActiveChanged(hasActiveFilterOrSort)
-    }
-
     val pageCount = ((filteredGames.size - 1).coerceAtLeast(0) / pageSize) + 1
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { pageCount })
 
@@ -190,7 +173,7 @@ fun LibraryScreen(
         val ev = navEvent ?: return@LaunchedEffect
         if (ev.seq <= lastHandledNavSeq) return@LaunchedEffect
         lastHandledNavSeq = ev.seq
-        if (!currentIsGridFocused || showFilterDialog) return@LaunchedEffect
+        if (!currentIsGridFocused) return@LaunchedEffect
 
         val list = currentFiltered
         if (list.isEmpty()) {
@@ -198,7 +181,7 @@ fun LibraryScreen(
             if (currentGames.isNotEmpty()) {
                 when (ev.command) {
                     HomeNavCommand.UP -> onRequestFocusTopBar()
-                    HomeNavCommand.CONFIRM -> activeFilter = LibraryViewFilter.ALL
+                    HomeNavCommand.CONFIRM -> onResetFilterClick()
                     else -> Unit
                 }
                 return@LaunchedEffect
@@ -270,12 +253,13 @@ fun LibraryScreen(
                 }
             }
             HomeNavCommand.CONFIRM -> {
-                // Opens the dedicated Wii / Wii U Game Page (Pre-Build view or Play + Per-Game Profiles)
-                onOpenGamePage(list[idx], 0)
+                // Built game + A -> start game immediately; Unbuilt game + A -> pop up floating Game Menu!
+                val g = list[idx]
+                if (g.isBuilt) onPlayClick(g) else onOpenGamePage(g, 0)
             }
             HomeNavCommand.DETAILS -> {
-                val g = list[idx]
-                onOpenGamePage(g, if (g.isBuilt) 1 else 0)
+                // Y button (or X) -> pop up floating Game Menu for ANY game (built or unbuilt)
+                onOpenGamePage(list[idx], 0)
             }
         }
     }
@@ -284,39 +268,6 @@ fun LibraryScreen(
         modifier = Modifier.fillMaxSize(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Optional transient status toast
-        if (!statusBanner.isNullOrBlank()) {
-            Row(
-                modifier = Modifier
-                    .widthIn(max = 560.dp)
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 2.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(palette.pillBackground)
-                    .border(1.dp, palette.glassBorder, RoundedCornerShape(12.dp))
-                    .padding(horizontal = 14.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = statusBanner,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = palette.accentPrimary,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Box(
-                    modifier = Modifier
-                        .consoleFocusable(cornerRadius = 8.dp, onClick = onDismissBanner)
-                        .padding(3.dp)
-                ) {
-                    Icon(Icons.Rounded.Close, "Dismiss", tint = palette.textSecondary, modifier = Modifier.size(15.dp))
-                }
-            }
-        }
-
         if (games.isEmpty()) {
             // Clean, restrained console empty state (zero AI icon boxes)
             Box(
@@ -433,11 +384,11 @@ fun LibraryScreen(
                     )
                     ConsoleSecondaryButton(
                         text = "Show All Titles",
-                        onClick = { activeFilter = LibraryViewFilter.ALL },
+                        onClick = onResetFilterClick,
                         modifier = Modifier.explicitBreathingCursor(
                             active = isGridFocused,
-                            cornerRadius = 12.dp,
-                            scaleWhenActive = 1.035f
+                            cornerRadius = 10.dp,
+                            scaleWhenActive = 1.025f
                         )
                     )
                 }
@@ -499,7 +450,7 @@ fun LibraryScreen(
                                             onClick = {
                                                 onRequestFocusGrid()
                                                 if (isSelectedTile && isGridFocused) {
-                                                    onOpenGamePage(game, 0)
+                                                    if (game.isBuilt) onPlayClick(game) else onOpenGamePage(game, 0)
                                                 } else {
                                                     selectedIndex = globalIdx
                                                 }
@@ -533,36 +484,10 @@ fun LibraryScreen(
                     },
                     onPlayClick = { onPlayClick(selectedGame) },
                     onOpenGamePage = { onOpenGamePage(selectedGame, 0) },
-                    onOpenGameSettings = { onOpenGamePage(selectedGame, if (selectedGame.isBuilt) 1 else 0) }
+                    onOpenGameSettings = { onOpenGamePage(selectedGame, 0) }
                 )
             }
         }
-    }
-
-    // Clean Library Filter & Sort Modal (opened from Top Bar Filter icon)
-    if (showFilterDialog) {
-        LibraryFilterSortDialog(
-            activeFilter = activeFilter,
-            activeSort = activeSort,
-            totalGames = games.size,
-            compiledCount = games.count { it.isBuilt },
-            pendingCount = games.count { !it.isBuilt },
-            onFilterSelected = { activeFilter = it },
-            onSortSelected = { activeSort = it },
-            onSelectFolderClick = {
-                onDismissFilterDialog()
-                onSelectGameFolderClick()
-            },
-            onImportSingleWuaClick = {
-                onDismissFilterDialog()
-                onImportWuaClick()
-            },
-            onRescanClick = {
-                onDismissFilterDialog()
-                onRescanFoldersClick()
-            },
-            onDismiss = onDismissFilterDialog
-        )
     }
 }
 
@@ -917,7 +842,7 @@ private fun GeneratedTileArtwork(titleName: String) {
 }
 
 @Composable
-private fun LibraryFilterSortDialog(
+internal fun LibraryFilterSortSheetContent(
     activeFilter: LibraryViewFilter,
     activeSort: LibrarySortOrder,
     totalGames: Int,
@@ -936,38 +861,19 @@ private fun LibraryFilterSortDialog(
         withFrameNanos {}
         runCatching { initialFocus.requestFocus() }
     }
-    Dialog(onDismissRequest = onDismiss) {
-        ConsoleGlassCard(
-            modifier = Modifier
-                .widthIn(min = 310.dp, max = 460.dp)
-                .onPreviewKeyEvent { ev ->
-                    if (ev.type == KeyEventType.KeyDown &&
-                        (ev.key == Key.ButtonB || ev.key == Key.Escape || ev.key == Key.Back)
-                    ) {
-                        onDismiss()
-                        true
-                    } else false
-                },
-            cornerRadius = 20.dp,
-            elevated = true,
-            contentPadding = PaddingValues(20.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Library View", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                Box(
-                    modifier = Modifier
-                        .consoleFocusable(cornerRadius = 8.dp, onClick = onDismiss)
-                        .padding(4.dp)
-                ) {
-                    Icon(Icons.Rounded.Close, "Close", tint = palette.textSecondary, modifier = Modifier.size(18.dp))
-                }
-            }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        FloatingSheetHeader(
+            title = "Library View",
+            subtitle = "$totalGames titles  •  $compiledCount built",
+            onClose = onDismiss
+        )
+        HorizontalDivider(color = palette.divider)
 
-            Spacer(Modifier.height(14.dp))
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 14.dp)
+        ) {
             Text("Show", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
             Spacer(Modifier.height(8.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

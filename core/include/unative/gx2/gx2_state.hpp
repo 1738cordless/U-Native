@@ -173,6 +173,7 @@ public:
     [[nodiscard]] const std::vector<Gx2RenderVertex>& frame_vertices() const noexcept { return frame_vertices_; }
     [[nodiscard]] const std::vector<Gx2FrameDrawBatch>& frame_batches() const noexcept { return frame_batches_; }
     [[nodiscard]] const Gx2DecodedTexture* find_decoded_texture(uint32_t image_va) const;
+    [[nodiscard]] const std::unordered_map<uint32_t, Gx2DecodedTexture>& decoded_textures() const noexcept { return decoded_textures_; }
     [[nodiscard]] const SpirvModule* find_cached_shader(uint64_t hash) const;
     [[nodiscard]] const Gx2Stats& stats() const noexcept { return stats_; }
 
@@ -191,6 +192,8 @@ private:
     std::array<float, 1024> vs_uniform_regs_{};
     std::array<float, 1024> ps_uniform_regs_{};
     bool has_vs_uniforms_ = false;
+    uint32_t last_lyt_pane_slot_ = 0;
+    uint32_t last_lyt_uv_slot_ = 0;
     uint64_t active_vs_hash_ = 0;
     uint64_t active_ps_hash_ = 0;
     LatteToSpirvCompiler shader_compiler_{};

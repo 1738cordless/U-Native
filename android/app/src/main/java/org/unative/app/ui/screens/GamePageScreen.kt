@@ -16,10 +16,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Info
@@ -111,8 +111,8 @@ fun GamePageScreen(
     onBuildClick: () -> Unit,
     onProfileChanged: (PerGameProfile) -> Unit,
     onResetProfile: () -> Unit,
+    onOpenDriverDownloaderClick: () -> Unit,
     onInstallDriverZipClick: () -> Unit,
-    onDriverDownloadedForGame: (InstalledGpuDriver) -> Unit,
     onChangeBuildLocationClick: () -> Unit,
     onClearGameShaderCacheClick: () -> Unit,
     onShareLogsClick: () -> Unit
@@ -130,7 +130,6 @@ fun GamePageScreen(
             }
         )
     }
-    var showDriverDownloader by remember { mutableStateOf(false) }
 
     val primaryCtaFocus = remember { FocusRequester() }
     LaunchedEffect(game.titleId, game.isBuilt) {
@@ -177,26 +176,21 @@ fun GamePageScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .displayCutoutPadding()
             .onPreviewKeyEvent { ev ->
                 if (ev.type == KeyEventType.KeyDown) {
                     when (ev.key) {
                         Key.ButtonB, Key.Escape, Key.Back -> {
-                            if (showDriverDownloader) {
-                                showDriverDownloader = false
-                            } else {
-                                onBackClick()
-                            }
+                            onBackClick()
                             true
                         }
                         Key.ButtonL1 -> {
-                            if (!game.isBuilt || showDriverDownloader) return@onPreviewKeyEvent false
+                            if (!game.isBuilt) return@onPreviewKeyEvent false
                             val tabs = GamePageTab.entries
                             activeTab = tabs[(activeTab.ordinal - 1 + tabs.size) % tabs.size]
                             true
                         }
                         Key.ButtonR1 -> {
-                            if (!game.isBuilt || showDriverDownloader) return@onPreviewKeyEvent false
+                            if (!game.isBuilt) return@onPreviewKeyEvent false
                             val tabs = GamePageTab.entries
                             activeTab = tabs[(activeTab.ordinal + 1) % tabs.size]
                             true
@@ -206,7 +200,7 @@ fun GamePageScreen(
                 } else false
             }
     ) {
-        // 1. Bespoke Wii / Wii U Channel-Sheet Hero Header
+        // 1. Bespoke Wii / Wii U Floating Sheet Hero Header
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -219,23 +213,15 @@ fun GamePageScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = if (isLandscape) 24.dp else 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .padding(horizontal = if (isLandscape) 20.dp else 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(11.dp)
             ) {
-                // Top Bar: Back to Library + Status Badges
+                // Top Bar: Status Badges + Guaranteed Close (x) Button
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    ConsoleSecondaryButton(
-                        text = "Library",
-                        onClick = onBackClick,
-                        leadingIcon = {
-                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = null, modifier = Modifier.size(16.dp))
-                        }
-                    )
-
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -249,6 +235,22 @@ fun GamePageScreen(
                         }
                         if (game.hasUpdate) ConsoleStatusPill("Update", UNativeCyan)
                         if (game.hasDlc) ConsoleStatusPill("DLC", UNativeViolet)
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .consoleFocusable(
+                                cornerRadius = 10.dp,
+                                scaleOnFocus = 1.04f,
+                                onClick = onBackClick
+                            )
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.glassCard.copy(alpha = 0.88f))
+                            .border(1.dp, palette.glassBorder, RoundedCornerShape(10.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Close", tint = palette.textPrimary, modifier = Modifier.size(18.dp))
                     }
                 }
 
@@ -490,7 +492,7 @@ fun GamePageScreen(
                                 onSelectDriverOverride = { folderOrNull ->
                                     updateProfile { it.copy(driverOverride = folderOrNull) }
                                 },
-                                onOpenDownloader = { showDriverDownloader = true },
+                                onOpenDownloader = onOpenDriverDownloaderClick,
                                 onInstallZip = onInstallDriverZipClick,
                                 onChangeBuildLocation = onChangeBuildLocationClick,
                                 onClearGameShaderCache = onClearGameShaderCacheClick,
@@ -504,17 +506,6 @@ fun GamePageScreen(
 
             Spacer(Modifier.height(10.dp))
         }
-    }
-
-    if (showDriverDownloader) {
-        DriverDownloaderDialog(
-            onDriverInstalled = { drv ->
-                showDriverDownloader = false
-                onDriverDownloadedForGame(drv)
-                updateProfile { it.copy(driverOverride = drv.folderName) }
-            },
-            onDismiss = { showDriverDownloader = false }
-        )
     }
 }
 

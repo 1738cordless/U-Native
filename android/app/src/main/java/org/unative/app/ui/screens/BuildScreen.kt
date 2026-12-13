@@ -1,6 +1,11 @@
 package org.unative.app.ui.screens
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -10,7 +15,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Build
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Error
@@ -29,6 +36,8 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -38,21 +47,24 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.delay
 import org.unative.app.model.BuildResultInfo
 import org.unative.app.model.WuaGameEntry
-import org.unative.app.nativebridge.UNativeBridge
-import org.unative.app.ui.components.ConsoleGlassCard
+import org.unative.app.storage.StorageManager
 import org.unative.app.ui.components.ConsolePrimaryButton
 import org.unative.app.ui.components.ConsoleSecondaryButton
-import org.unative.app.ui.components.ConsoleStatusPill
+import org.unative.app.ui.components.FloatingSheetHeader
 import org.unative.app.ui.components.consoleFocusable
 import org.unative.app.ui.state.BuildHistoryEntry
 import org.unative.app.ui.state.PlaytimeStore
@@ -69,12 +81,12 @@ private enum class BuildTabSection(val label: String) {
     HISTORY("History")
 }
 
-private val PipelineStages = listOf(
-    "Archive" to "Open",
-    "Game Data" to "Unpack",
-    "Code & RPL" to "Analyze",
-    "Native" to "Build",
-    "Package" to "Save"
+internal val AotPipelineStages = listOf(
+    "Mount ZArchive" to "Opening .wua package in-place",
+    "Unpack RPX / RPL" to "Extracting compressed Cafe OS executables",
+    "Analyze PowerPC CFG" to "Discovering functions, jump tables & imports",
+    "Compile Native ARM64" to "Translating PowerPC blocks to ARM64 machine code",
+    "Pack & Index" to "Writing game-named Builds & Saves folders"
 )
 
 @Composable
@@ -83,10 +95,23 @@ fun BuildScreen(
     buildLocationPath: String,
     savesLocationPath: String = "",
     isBuilding: Boolean,
+    elapsedSeconds: Int = 0,
+    activeStageIndex: Int = 0,
+    buildProgress: Float = 0f,
+    buildFilesDone: Long = 0L,
+    buildFilesTotal: Long = 0L,
+    buildBytesDone: Long = 0L,
+    buildBytesTotal: Long = 0L,
+    buildDetail: String = "",
+    keepAwakeScreenOff: Boolean = true,
+    wakeLockHeld: Boolean = false,
     lastResult: BuildResultInfo?,
     diagnosticsText: String,
     allGames: List<WuaGameEntry> = emptyList(),
     buildHistory: List<BuildHistoryEntry> = emptyList(),
+    onCloseClick: () -> Unit = {},
+    onKeepAwakeScreenOffChanged: (Boolean) -> Unit = {},
+    onEnterSleepScreenClick: () -> Unit = {},
     onGoToLibraryClick: () -> Unit = {},
     onChangeBuildLocationClick: () -> Unit = {},
     onRunBuild: (WuaGameEntry) -> Unit = {},
@@ -97,6 +122,9 @@ fun BuildScreen(
     onClearHistoryClick: () -> Unit = {}
 ) {
     val palette = LocalUNativeColors.current
+    val config = LocalConfiguration.current
+    val isWide = config.screenWidthDp >= 640
+
     var section by remember { mutableStateOf(BuildTabSection.ACTIVE) }
     var wasBuilding by remember { mutableStateOf(isBuilding) }
     var showDiagnostics by remember { mutableStateOf(false) }
@@ -107,7 +135,7 @@ fun BuildScreen(
         runCatching { initialFocus.requestFocus() }
     }
 
-    // Pop into Active Build when compilation starts; smoothly move to History the instant it finishes!
+    // Focus Active Build while running; smoothly switch to History the moment compilation finishes
     LaunchedEffect(isBuilding) {
         if (isBuilding) {
             section = BuildTabSection.ACTIVE
@@ -117,242 +145,320 @@ fun BuildScreen(
         wasBuilding = isBuilding
     }
 
-    var elapsedDeciSeconds by remember { mutableIntStateOf(0) }
-    var buildProgress by remember { mutableStateOf(UNativeBridge.BuildProgressSnapshot()) }
-    LaunchedEffect(isBuilding) {
-        if (isBuilding) {
-            elapsedDeciSeconds = 0
-            buildProgress = UNativeBridge.BuildProgressSnapshot()
-            while (true) {
-                buildProgress = UNativeBridge.getBuildProgress()
-                delay(150L)
-                elapsedDeciSeconds += 1
-            }
-        }
-    }
-
-    val activeStageIndex = remember(isBuilding, buildProgress.stageIndex) {
-        if (isBuilding) buildProgress.stageIndex.coerceIn(0, PipelineStages.lastIndex) else -1
-    }
-
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .onPreviewKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyDown) {
+                    when (ev.key) {
+                        Key.ButtonL1, Key.ButtonR1 -> {
+                            section = if (section == BuildTabSection.ACTIVE) BuildTabSection.HISTORY else BuildTabSection.ACTIVE
+                            true
+                        }
+                        else -> false
+                    }
+                } else false
+            }
     ) {
-        // Clean Top Section Bar: Active Build | History + Share Logs
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Floating Sheet Header with integrated section switcher & close button
+        FloatingSheetHeader(
+            title = "AOT Builds",
+            subtitle = if (isBuilding && activeBuildGame != null) {
+                "Compiling ${activeBuildGame.titleName}"
+            } else {
+                "${buildHistory.count { it.success }} compiled  •  Background screen-off ready"
+            },
+            onClose = onCloseClick,
+            trailingContent = {
                 ConsoleSecondaryButton(
-                    text = if (isBuilding) "Active Build • Running" else BuildTabSection.ACTIVE.label,
-                    selected = section == BuildTabSection.ACTIVE,
-                    onClick = { section = BuildTabSection.ACTIVE },
-                    modifier = Modifier.focusRequester(initialFocus),
-                    leadingIcon = {
-                        Icon(Icons.Rounded.Memory, contentDescription = null, modifier = Modifier.size(16.dp))
-                    }
-                )
-                ConsoleSecondaryButton(
-                    text = "${BuildTabSection.HISTORY.label} (${buildHistory.size})",
-                    selected = section == BuildTabSection.HISTORY,
-                    onClick = { section = BuildTabSection.HISTORY },
-                    leadingIcon = {
-                        Icon(Icons.Rounded.History, contentDescription = null, modifier = Modifier.size(16.dp))
-                    }
+                    text = "Share Log",
+                    onClick = { onShareLogsClick(activeBuildGame?.titleName ?: buildHistory.firstOrNull()?.titleName) },
+                    leadingIcon = { Icon(Icons.Rounded.Share, null, Modifier.size(14.dp)) }
                 )
             }
+        )
 
+        // Sub-Tab Bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             ConsoleSecondaryButton(
-                text = "Share Log",
-                onClick = { onShareLogsClick(activeBuildGame?.titleName ?: buildHistory.firstOrNull()?.titleName) },
-                leadingIcon = {
-                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(15.dp))
-                }
+                text = if (isBuilding) "Active • Running" else BuildTabSection.ACTIVE.label,
+                selected = section == BuildTabSection.ACTIVE,
+                onClick = { section = BuildTabSection.ACTIVE },
+                modifier = Modifier.focusRequester(initialFocus),
+                leadingIcon = { Icon(Icons.Rounded.Memory, null, Modifier.size(15.dp)) }
+            )
+            ConsoleSecondaryButton(
+                text = "${BuildTabSection.HISTORY.label} (${buildHistory.size})",
+                selected = section == BuildTabSection.HISTORY,
+                onClick = { section = BuildTabSection.HISTORY },
+                leadingIcon = { Icon(Icons.Rounded.History, null, Modifier.size(15.dp)) }
             )
         }
 
-        if (section == BuildTabSection.ACTIVE) {
-            // Active Build Card — empty until a build is triggered from the Library!
-            if (isBuilding && activeBuildGame != null) {
-                ConsoleGlassCard(
-                    cornerRadius = 22.dp,
-                    elevated = true,
-                    contentPadding = PaddingValues(20.dp)
+        Spacer(Modifier.height(6.dp))
+        HorizontalDivider(color = palette.divider)
+
+        // Scrollable Sheet Content
+        AnimatedContent(
+            targetState = section,
+            transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(100)) },
+            label = "buildSectionFade",
+            modifier = Modifier.weight(1f).fillMaxWidth()
+        ) { curSection ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 18.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                if (curSection == BuildTabSection.ACTIVE) {
+                    if (isBuilding && activeBuildGame != null) {
+                        ActiveBuildWorkbench(
+                            game = activeBuildGame,
+                            isWide = isWide,
+                            elapsedSeconds = elapsedSeconds,
+                            activeStageIndex = activeStageIndex,
+                            buildProgress = buildProgress,
+                            buildFilesDone = buildFilesDone,
+                            buildFilesTotal = buildFilesTotal,
+                            buildBytesDone = buildBytesDone,
+                            buildBytesTotal = buildBytesTotal,
+                            buildDetail = buildDetail,
+                            keepAwakeScreenOff = keepAwakeScreenOff,
+                            wakeLockHeld = wakeLockHeld,
+                            buildLocationPath = buildLocationPath,
+                            savesLocationPath = savesLocationPath,
+                            onKeepAwakeScreenOffChanged = onKeepAwakeScreenOffChanged,
+                            onEnterSleepScreenClick = onEnterSleepScreenClick
+                        )
+                    } else {
+                        IdleBuildWorkbench(
+                            buildHistoryCount = buildHistory.size,
+                            keepAwakeScreenOff = keepAwakeScreenOff,
+                            buildLocationPath = buildLocationPath,
+                            savesLocationPath = savesLocationPath,
+                            onKeepAwakeScreenOffChanged = onKeepAwakeScreenOffChanged,
+                            onGoToLibraryClick = onGoToLibraryClick,
+                            onViewHistoryClick = { section = BuildTabSection.HISTORY },
+                            onChangeBuildLocationClick = onChangeBuildLocationClick
+                        )
+                    }
+
+                    // Collapsible Diagnostics Console
+                    DiagnosticsCollapsiblePanel(
+                        expanded = showDiagnostics,
+                        diagnosticsText = diagnosticsText,
+                        onToggle = { showDiagnostics = !showDiagnostics },
+                        onRefresh = onRefreshDiagnostics,
+                        onShare = { onShareLogsClick(activeBuildGame?.titleName ?: lastResult?.titleName) }
+                    )
+                } else {
+                    BuildHistorySection(
+                        history = buildHistory,
+                        allGames = allGames,
+                        onLaunchGame = onLaunchGame,
+                        onOpenGamePage = onOpenGamePage,
+                        onRebuildGame = { game ->
+                            section = BuildTabSection.ACTIVE
+                            onRunBuild(game)
+                        },
+                        onShareLogForTitle = { name -> onShareLogsClick(name) },
+                        onClearHistory = onClearHistoryClick
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActiveBuildWorkbench(
+    game: WuaGameEntry,
+    isWide: Boolean,
+    elapsedSeconds: Int,
+    activeStageIndex: Int,
+    buildProgress: Float,
+    buildFilesDone: Long,
+    buildFilesTotal: Long,
+    buildBytesDone: Long,
+    buildBytesTotal: Long,
+    buildDetail: String,
+    keepAwakeScreenOff: Boolean,
+    wakeLockHeld: Boolean,
+    buildLocationPath: String,
+    savesLocationPath: String,
+    onKeepAwakeScreenOffChanged: (Boolean) -> Unit,
+    onEnterSleepScreenClick: () -> Unit
+) {
+    val palette = LocalUNativeColors.current
+    val cachedIcon = remember(game.titleId, game.icon) { game.icon?.asImageBitmap() }
+    val folderName = remember(game.titleName, game.titleId) {
+        StorageManager.sanitizeGameFolderName(game.titleName, game.titleId)
+    }
+    val clock = "%02d:%02d".format(elapsedSeconds / 60, elapsedSeconds % 60)
+    val stagePair = AotPipelineStages[activeStageIndex.coerceIn(0, AotPipelineStages.lastIndex)]
+    val hasDeterminateProgress = buildProgress > 0f
+    val pct = (buildProgress * 100f).toInt().coerceIn(0, 100)
+    val liveProgressLine = when {
+        buildFilesTotal > 0L -> {
+            val doneMb = buildBytesDone / (1024 * 1024)
+            val totalMb = buildBytesTotal / (1024 * 1024)
+            "$pct%  •  $buildFilesDone/$buildFilesTotal files  •  $doneMb/$totalMb MB  •  $clock"
+        }
+        buildDetail.isNotBlank() -> "$buildDetail  •  $clock"
+        else -> "Elapsed $clock  •  ${stagePair.first}"
+    }
+
+    val leftTelemetry: @Composable (Modifier) -> Unit = { mod ->
+        Column(
+            modifier = mod
+                .clip(RoundedCornerShape(14.dp))
+                .background(palette.glassCardSubtle)
+                .border(1.dp, palette.glassBorder, RoundedCornerShape(14.dp))
+                .padding(15.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(palette.tileFrame)
+                        .border(1.dp, palette.glassBorder, RoundedCornerShape(11.dp))
+                        .padding(3.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(palette.tileSurface),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(60.dp)
-                                .clip(RoundedCornerShape(15.dp))
-                                .background(palette.tileSurface)
-                                .border(1.dp, palette.glassBorder, RoundedCornerShape(15.dp)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (activeBuildGame.icon != null) {
-                                Image(
-                                    bitmap = activeBuildGame.icon.asImageBitmap(),
-                                    contentDescription = activeBuildGame.titleName,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            } else {
-                                Icon(Icons.Rounded.SportsEsports, null, tint = UNativeCyan, modifier = Modifier.size(28.dp))
-                            }
-                        }
-                        Spacer(Modifier.width(14.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = activeBuildGame.titleName,
-                                fontSize = 17.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = palette.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                        if (cachedIcon != null) {
+                            Image(
+                                bitmap = cachedIcon,
+                                contentDescription = game.titleName,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
                             )
-                            Text(
-                                text = "${activeBuildGame.titleId} • ${activeBuildGame.mainRpx.ifBlank { "Main RPX" }}",
-                                fontSize = 11.5.sp,
-                                color = palette.textSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            val pct = (buildProgress.progress * 100f).toInt().coerceIn(0, 100)
-                            ConsoleStatusPill(
-                                text = if (pct > 0) "Building  •  $pct%  •  ${"%.1f".format(elapsedDeciSeconds * 0.15f)}s"
-                                       else "Building  •  ${"%.1f".format(elapsedDeciSeconds * 0.15f)}s",
-                                accentColor = palette.accentPrimary
-                            )
+                        } else {
+                            Icon(Icons.Rounded.SportsEsports, null, tint = UNativeCyan, modifier = Modifier.size(24.dp))
                         }
                     }
-
-                    Spacer(Modifier.height(16.dp))
-
-                    PipelineStepperBar(activeStageIndex = activeStageIndex)
-
-                    Spacer(Modifier.height(14.dp))
-
-                    if (buildProgress.progress > 0.01f) {
-                        LinearProgressIndicator(
-                            progress = { buildProgress.progress.coerceIn(0f, 1f) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(5.dp)
-                                .clip(RoundedCornerShape(999.dp)),
-                            color = palette.accentPrimary,
-                            trackColor = palette.glassCardSubtle
-                        )
-                    } else {
-                        LinearProgressIndicator(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(5.dp)
-                                .clip(RoundedCornerShape(999.dp)),
-                            color = palette.accentPrimary,
-                            trackColor = palette.glassCardSubtle
-                        )
-                    }
-
-                    Spacer(Modifier.height(8.dp))
-
-                    val progressDetail = if (buildProgress.filesTotal > 0L) {
-                        val doneMb = buildProgress.bytesDone / (1024L * 1024L)
-                        val totalMb = buildProgress.bytesTotal / (1024L * 1024L)
-                        "Unpacking ${buildProgress.filesDone}/${buildProgress.filesTotal} files ($doneMb / $totalMb MB)  •  ${buildProgress.detail}"
-                    } else if (buildProgress.detail.isNotBlank()) {
-                        buildProgress.detail
-                    } else {
-                        "Unpacking game files and building standalone package..."
-                    }
+                }
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        text = progressDetail,
-                        fontSize = 12.sp,
+                        text = game.titleName,
+                        fontSize = 15.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${game.titleId}  •  ${game.mainRpx.ifBlank { "Main RPX" }}",
+                        fontSize = 11.sp,
                         color = palette.textSecondary,
-                        maxLines = 2,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = liveProgressLine,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.accentPrimary,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-            } else {
-                // Clean, calm empty Active Build state (zero AI icon boxes)
-                ConsoleGlassCard(
-                    cornerRadius = 16.dp,
-                    elevated = true,
-                    contentPadding = PaddingValues(24.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalAlignment = Alignment.Start,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = "No Active Build",
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = palette.textPrimary
-                        )
-                        Text(
-                            text = "Open any game in your Library and select Build to unpack and build it here. Finished builds move into History automatically.",
-                            fontSize = 13.sp,
-                            color = palette.textSecondary,
-                            lineHeight = 19.sp
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            ConsolePrimaryButton(
-                                text = "Go to Library",
-                                onClick = onGoToLibraryClick,
-                                leadingIcon = { Icon(Icons.Rounded.GridView, null, Modifier.size(16.dp)) }
-                            )
-                            if (buildHistory.isNotEmpty()) {
-                                ConsoleSecondaryButton(
-                                    text = "View History (${buildHistory.size})",
-                                    onClick = { section = BuildTabSection.HISTORY },
-                                    leadingIcon = { Icon(Icons.Rounded.History, null, Modifier.size(16.dp)) }
-                                )
-                            }
-                        }
-                    }
-                }
             }
 
-            // Clean Builds & Saves Storage Directories Row
-            ConsoleGlassCard(
-                cornerRadius = 14.dp,
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+            if (hasDeterminateProgress) {
+                LinearProgressIndicator(
+                    progress = { buildProgress.coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(999.dp)),
+                    color = palette.accentPrimary,
+                    trackColor = palette.glassBorder
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(999.dp)),
+                    color = palette.accentPrimary,
+                    trackColor = palette.glassBorder
+                )
+            }
+
+            // Crisp Vertical 5-Stage Pipeline List
+            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                AotPipelineStages.forEachIndexed { idx, (label, detail) ->
+                    val done = idx < activeStageIndex
+                    val active = idx == activeStageIndex
+                    val badgeColor = when {
+                        done -> UNativeAccentGreen
+                        active -> palette.accentPrimary
+                        else -> palette.textMuted
+                    }
                     Row(
-                        modifier = Modifier.weight(1f).padding(end = 10.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(Icons.Rounded.SdStorage, null, tint = palette.accentPrimary, modifier = Modifier.size(20.dp))
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text("Builds & Saves Folders (Named by Game)", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-                            Text(
-                                text = "Builds: $buildLocationPath",
-                                fontSize = 11.sp,
-                                color = palette.textSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (savesLocationPath.isNotBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .size(20.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (done) UNativeAccentGreen
+                                    else if (active) palette.accentPrimary.copy(alpha = 0.16f)
+                                    else Color.Transparent
+                                )
+                                .border(
+                                    width = 1.4.dp,
+                                    color = if (done) UNativeAccentGreen else badgeColor.copy(alpha = if (active) 1f else 0.45f),
+                                    shape = CircleShape
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (done) {
+                                Icon(Icons.Rounded.Check, null, tint = Color.White, modifier = Modifier.size(12.dp))
+                            } else {
                                 Text(
-                                    text = "Saves: $savesLocationPath",
-                                    fontSize = 11.sp,
+                                    text = "${idx + 1}",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (active) palette.accentPrimary else palette.textMuted
+                                )
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = label,
+                                fontSize = 12.5.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                color = if (active || done) palette.textPrimary else palette.textMuted,
+                                maxLines = 1
+                            )
+                            if (active) {
+                                Text(
+                                    text = detail,
+                                    fontSize = 10.5.sp,
                                     color = palette.textSecondary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -360,133 +466,341 @@ fun BuildScreen(
                             }
                         }
                     }
-                    ConsoleSecondaryButton(text = "Change", onClick = onChangeBuildLocationClick)
                 }
             }
+        }
+    }
 
-            // Collapsible Runtime Diagnostics Console
-            ConsoleGlassCard(
-                cornerRadius = 18.dp,
-                contentPadding = PaddingValues(14.dp)
+    val rightControls: @Composable (Modifier) -> Unit = { mod ->
+        Column(
+            modifier = mod,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            // Screen-Off Background Build Panel
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(palette.glassCardSubtle)
+                    .border(1.dp, palette.glassBorder, RoundedCornerShape(14.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(if (wakeLockHeld || keepAwakeScreenOff) UNativeAccentGreen else palette.textMuted)
+                    )
+                    Text(
+                        text = if (wakeLockHeld || keepAwakeScreenOff) "Screen-Off Build Active" else "Screen-Off Wake Lock Off",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+                }
+
+                Text(
+                    text = "You can press your device's Power button to turn the screen completely off — U Native keeps compiling in the background and notifies you when finished.",
+                    fontSize = 11.5.sp,
+                    color = palette.textSecondary,
+                    lineHeight = 16.5.sp
+                )
+
+                ConsolePrimaryButton(
+                    text = "Turn Screen Off (OLED Sleep)",
+                    onClick = onEnterSleepScreenClick,
+                    modifier = Modifier.fillMaxWidth(),
+                    leadingIcon = { Icon(Icons.Rounded.Bedtime, null, Modifier.size(16.dp)) }
+                )
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .consoleFocusable(cornerRadius = 10.dp, scaleOnFocus = 1.01f, onClick = { showDiagnostics = !showDiagnostics })
+                        .consoleFocusable(
+                            cornerRadius = 10.dp,
+                            scaleOnFocus = 1.015f,
+                            onClick = { onKeepAwakeScreenOffChanged(!keepAwakeScreenOff) }
+                        )
                         .padding(vertical = 2.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Rounded.Terminal, null, tint = palette.accentPrimary, modifier = Modifier.size(17.dp))
-                        Text("Diagnostics & Import Audit", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-                    }
-                    Icon(
-                        imageVector = if (showDiagnostics) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                        contentDescription = null,
-                        tint = palette.textSecondary
+                    Text(
+                        text = "Keep CPU awake when screen off",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.textPrimary,
+                        modifier = Modifier.weight(1f).padding(end = 8.dp)
+                    )
+                    Switch(
+                        checked = keepAwakeScreenOff,
+                        onCheckedChange = onKeepAwakeScreenOffChanged,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = palette.accentPrimary
+                        )
                     )
                 }
+            }
 
-                AnimatedVisibility(visible = showDiagnostics) {
-                    Column(modifier = Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            ConsoleSecondaryButton(
-                                text = "Refresh",
-                                onClick = onRefreshDiagnostics,
-                                leadingIcon = { Icon(Icons.Rounded.Refresh, null, Modifier.size(14.dp)) }
-                            )
-                            ConsoleSecondaryButton(
-                                text = "Share",
-                                onClick = { onShareLogsClick(activeBuildGame?.titleName ?: lastResult?.titleName) },
-                                leadingIcon = { Icon(Icons.Rounded.Share, null, Modifier.size(14.dp)) }
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(palette.glassCardSubtle)
-                                .border(1.dp, palette.glassBorder, RoundedCornerShape(10.dp))
-                                .padding(12.dp)
-                        ) {
-                            Text(
-                                text = diagnosticsText.ifBlank { "Run a build or game session to capture Cafe OS import and GX2 diagnostics." },
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                color = palette.textSecondary
-                            )
-                        }
-                    }
+            // Output Destination Summary
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(palette.glassCardSubtle)
+                    .border(1.dp, palette.glassBorder, RoundedCornerShape(14.dp))
+                    .padding(13.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Text("Output Folders", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                Text(
+                    text = "Builds: $buildLocationPath/$folderName",
+                    fontSize = 11.sp,
+                    color = palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (savesLocationPath.isNotBlank()) {
+                    Text(
+                        text = "Saves: $savesLocationPath/$folderName",
+                        fontSize = 11.sp,
+                        color = palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
-        } else {
-            // Dedicated Build History View
-            BuildHistorySection(
-                history = buildHistory,
-                allGames = allGames,
-                onLaunchGame = onLaunchGame,
-                onOpenGamePage = onOpenGamePage,
-                onRebuildGame = { game ->
-                    section = BuildTabSection.ACTIVE
-                    onRunBuild(game)
-                },
-                onShareLogForTitle = { name -> onShareLogsClick(name) },
-                onClearHistory = onClearHistoryClick
-            )
+        }
+    }
+
+    if (isWide) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.Top
+        ) {
+            leftTelemetry(Modifier.weight(1.15f))
+            rightControls(Modifier.weight(0.85f))
+        }
+    } else {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            leftTelemetry(Modifier.fillMaxWidth())
+            rightControls(Modifier.fillMaxWidth())
         }
     }
 }
 
 @Composable
-private fun PipelineStepperBar(activeStageIndex: Int) {
+private fun IdleBuildWorkbench(
+    buildHistoryCount: Int,
+    keepAwakeScreenOff: Boolean,
+    buildLocationPath: String,
+    savesLocationPath: String,
+    onKeepAwakeScreenOffChanged: (Boolean) -> Unit,
+    onGoToLibraryClick: () -> Unit,
+    onViewHistoryClick: () -> Unit,
+    onChangeBuildLocationClick: () -> Unit
+) {
     val palette = LocalUNativeColors.current
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(palette.glassCardSubtle)
+            .border(1.dp, palette.glassBorder, RoundedCornerShape(14.dp))
+            .padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(
+            text = "No Active Build",
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Bold,
+            color = palette.textPrimary
+        )
+        Text(
+            text = "Select any unbuilt game in your Library (A) or open options on a built game (Y) to compile it here. Completed builds move to History automatically.",
+            fontSize = 12.5.sp,
+            color = palette.textSecondary,
+            lineHeight = 18.sp
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ConsolePrimaryButton(
+                text = "Back to Library",
+                onClick = onGoToLibraryClick,
+                leadingIcon = { Icon(Icons.Rounded.GridView, null, Modifier.size(15.dp)) }
+            )
+            if (buildHistoryCount > 0) {
+                ConsoleSecondaryButton(
+                    text = "History ($buildHistoryCount)",
+                    onClick = onViewHistoryClick,
+                    leadingIcon = { Icon(Icons.Rounded.History, null, Modifier.size(15.dp)) }
+                )
+            }
+        }
+    }
+
+    // Background Screen-Off Building Setting Row
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .consoleFocusable(
+                cornerRadius = 14.dp,
+                scaleOnFocus = 1.012f,
+                onClick = { onKeepAwakeScreenOffChanged(!keepAwakeScreenOff) }
+            )
+            .clip(RoundedCornerShape(14.dp))
+            .background(palette.glassCardSubtle)
+            .border(1.dp, palette.glassBorder, RoundedCornerShape(14.dp))
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            modifier = Modifier.weight(1f).padding(end = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(Icons.Rounded.Bedtime, null, tint = palette.accentPrimary, modifier = Modifier.size(19.dp))
+            Column {
+                Text(
+                    text = "Continue Builds With Screen Off",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = "Runs builds as a foreground background task with CPU wake lock",
+                    fontSize = 11.sp,
+                    color = palette.textSecondary
+                )
+            }
+        }
+        Switch(
+            checked = keepAwakeScreenOff,
+            onCheckedChange = onKeepAwakeScreenOffChanged,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = palette.accentPrimary
+            )
+        )
+    }
+
+    // Builds & Saves Folder Summary
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
             .background(palette.glassCardSubtle)
             .border(1.dp, palette.glassBorder, RoundedCornerShape(14.dp))
-            .padding(horizontal = 10.dp, vertical = 10.dp),
+            .padding(horizontal = 14.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        PipelineStages.forEachIndexed { idx, (title, sub) ->
-            val completed = activeStageIndex > idx
-            val active = activeStageIndex == idx
-            val dotColor = when {
-                completed -> UNativeAccentGreen
-                active -> palette.accentPrimary
-                else -> palette.textMuted.copy(alpha = 0.45f)
-            }
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.weight(1f)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(22.dp)
-                        .clip(CircleShape)
-                        .background(dotColor.copy(alpha = if (completed || active) 0.18f else 0.10f))
-                        .border(1.5.dp, dotColor, CircleShape),
-                    contentAlignment = Alignment.Center
-                ) {
+        Row(
+            modifier = Modifier.weight(1f).padding(end = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(Icons.Rounded.SdStorage, null, tint = palette.accentPrimary, modifier = Modifier.size(19.dp))
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Builds & Saves Folders (Named by Game)", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                Text(
+                    text = "Builds: $buildLocationPath",
+                    fontSize = 11.sp,
+                    color = palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (savesLocationPath.isNotBlank()) {
                     Text(
-                        text = "${idx + 1}",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (completed || active) dotColor else palette.textSecondary
+                        text = "Saves: $savesLocationPath",
+                        fontSize = 11.sp,
+                        color = palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = title,
-                    fontSize = 10.5.sp,
-                    fontWeight = if (active || completed) FontWeight.SemiBold else FontWeight.Medium,
-                    color = if (active || completed) palette.textPrimary else palette.textSecondary,
-                    maxLines = 1
-                )
-                Text(text = sub, fontSize = 9.sp, color = palette.textMuted, maxLines = 1)
+            }
+        }
+        ConsoleSecondaryButton(text = "Change", onClick = onChangeBuildLocationClick)
+    }
+}
+
+@Composable
+private fun DiagnosticsCollapsiblePanel(
+    expanded: Boolean,
+    diagnosticsText: String,
+    onToggle: () -> Unit,
+    onRefresh: () -> Unit,
+    onShare: () -> Unit
+) {
+    val palette = LocalUNativeColors.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(palette.glassCardSubtle)
+            .border(1.dp, palette.glassBorder, RoundedCornerShape(14.dp))
+            .padding(14.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .consoleFocusable(cornerRadius = 10.dp, scaleOnFocus = 1.01f, onClick = onToggle)
+                .padding(vertical = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Rounded.Terminal, null, tint = palette.textSecondary, modifier = Modifier.size(17.dp))
+                Text("Diagnostics & Import Audit", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+            }
+            Icon(
+                imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                contentDescription = null,
+                tint = palette.textSecondary
+            )
+        }
+
+        AnimatedVisibility(visible = expanded) {
+            Column(modifier = Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ConsoleSecondaryButton(
+                        text = "Refresh",
+                        onClick = onRefresh,
+                        leadingIcon = { Icon(Icons.Rounded.Refresh, null, Modifier.size(14.dp)) }
+                    )
+                    ConsoleSecondaryButton(
+                        text = "Share",
+                        onClick = onShare,
+                        leadingIcon = { Icon(Icons.Rounded.Share, null, Modifier.size(14.dp)) }
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(palette.glassCard)
+                        .border(1.dp, palette.glassBorder, RoundedCornerShape(10.dp))
+                        .padding(12.dp)
+                ) {
+                    Text(
+                        text = diagnosticsText.ifBlank { "Run a build or game session to capture Cafe OS import and GX2 diagnostics." },
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        color = palette.textSecondary
+                    )
+                }
             }
         }
     }
@@ -506,98 +820,114 @@ private fun BuildHistorySection(
     val succeeded = history.count { it.success }
     val failed = history.size - succeeded
 
-    ConsoleGlassCard(cornerRadius = 14.dp, contentPadding = PaddingValues(14.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = buildString {
-                    append("${history.size} builds  •  $succeeded succeeded")
-                    if (failed > 0) append("  •  $failed failed")
-                },
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.Medium,
-                color = palette.textSecondary
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(palette.glassCardSubtle)
+            .border(1.dp, palette.glassBorder, RoundedCornerShape(12.dp))
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = buildString {
+                append("${history.size} builds  •  $succeeded succeeded")
+                if (failed > 0) append("  •  $failed failed")
+            },
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = palette.textSecondary
+        )
+        if (history.isNotEmpty()) {
+            ConsoleSecondaryButton(
+                text = "Clear",
+                onClick = onClearHistory,
+                leadingIcon = { Icon(Icons.Rounded.DeleteSweep, null, Modifier.size(15.dp)) }
             )
-            if (history.isNotEmpty()) {
-                ConsoleSecondaryButton(
-                    text = "Clear",
-                    onClick = onClearHistory,
-                    leadingIcon = { Icon(Icons.Rounded.DeleteSweep, null, Modifier.size(15.dp)) }
-                )
-            }
         }
     }
 
     if (history.isEmpty()) {
-        ConsoleGlassCard(cornerRadius = 22.dp, contentPadding = PaddingValues(28.dp)) {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(Icons.Rounded.History, null, tint = palette.textMuted, modifier = Modifier.size(34.dp))
-                Text("No Build History", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
-                Text(
-                    text = "Completed builds appear here with decode coverage, ARM64 block count, and compile duration.",
-                    fontSize = 12.5.sp,
-                    color = palette.textSecondary,
-                    textAlign = TextAlign.Center
-                )
-            }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(palette.glassCardSubtle)
+                .border(1.dp, palette.glassBorder, RoundedCornerShape(14.dp))
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text("No Build History", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+            Text(
+                text = "Completed builds appear here with decode coverage, ARM64 block count, and compile duration.",
+                fontSize = 12.5.sp,
+                color = palette.textSecondary
+            )
         }
     } else {
         val dateFmt = remember { SimpleDateFormat("MMM d • HH:mm", Locale.getDefault()) }
         history.forEach { entry ->
             val matchingGame = allGames.firstOrNull { it.titleId == entry.titleId }
-            ConsoleGlassCard(cornerRadius = 18.dp, contentPadding = PaddingValues(16.dp)) {
+            val thumb = remember(matchingGame?.titleId, matchingGame?.icon) {
+                matchingGame?.icon?.asImageBitmap()
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(palette.glassCardSubtle)
+                    .border(1.dp, palette.glassBorder, RoundedCornerShape(14.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(11.dp)
                 ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    if (thumb != null) {
+                        Image(
+                            bitmap = thumb,
+                            contentDescription = entry.titleName,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .border(1.dp, palette.glassBorder, RoundedCornerShape(9.dp))
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Icon(
                                 imageVector = if (entry.success) Icons.Rounded.CheckCircle else Icons.Rounded.Error,
                                 contentDescription = null,
                                 tint = if (entry.success) UNativeAccentGreen else UNativeCoral,
-                                modifier = Modifier.size(17.dp)
+                                modifier = Modifier.size(16.dp)
                             )
                             Text(
                                 text = entry.titleName,
-                                fontSize = 14.5.sp,
+                                fontSize = 14.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = palette.textPrimary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        Spacer(Modifier.height(3.dp))
                         Text(
-                            text = "${entry.titleId} • ${dateFmt.format(Date(entry.timestampEpochMs))} (${PlaytimeStore.formatRelativeLastPlayed(entry.timestampEpochMs)})",
+                            text = "${dateFmt.format(Date(entry.timestampEpochMs))}  •  ${PlaytimeStore.formatRelativeLastPlayed(entry.timestampEpochMs)}",
                             fontSize = 11.sp,
                             color = palette.textSecondary
                         )
                     }
-                    ConsoleStatusPill(
-                        text = if (entry.success) "Success" else "Failed",
-                        accentColor = if (entry.success) UNativeAccentGreen else UNativeCoral
-                    )
                 }
-
-                Spacer(Modifier.height(10.dp))
-                HorizontalDivider(color = palette.divider)
-                Spacer(Modifier.height(10.dp))
 
                 if (entry.success) {
                     Text(
-                        text = "${"%.1f".format(entry.decodeCoveragePercent)}% PPC decoded  •  ${entry.nativeArm64Blocks} ARM64 blocks  •  ${entry.functions} functions  •  ${formatCompileDuration(entry.compileTimeMs)}",
+                        text = "${"%.1f".format(entry.decodeCoveragePercent)}% PPC  •  ${entry.nativeArm64Blocks} ARM64 blocks  •  ${entry.functions} functions  •  ${formatCompileDuration(entry.compileTimeMs)}",
                         fontSize = 11.5.sp,
                         color = palette.textSecondary
                     )
@@ -611,7 +941,6 @@ private fun BuildHistorySection(
                     )
                 }
 
-                Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (matchingGame != null && entry.success && matchingGame.isBuilt) {
                         ConsolePrimaryButton(
@@ -619,12 +948,12 @@ private fun BuildHistorySection(
                             accentStart = UNativeAccentGreen,
                             accentEnd = UNativeAccentGreen,
                             onClick = { onLaunchGame(matchingGame) },
-                            leadingIcon = { Icon(Icons.Rounded.PlayArrow, null, Modifier.size(16.dp)) }
+                            leadingIcon = { Icon(Icons.Rounded.PlayArrow, null, Modifier.size(15.dp)) }
                         )
                     }
                     if (matchingGame != null) {
                         ConsoleSecondaryButton(
-                            text = "Profile",
+                            text = "Options",
                             onClick = { onOpenGamePage(matchingGame) },
                             leadingIcon = { Icon(Icons.Rounded.Tune, null, Modifier.size(14.dp)) }
                         )
@@ -635,7 +964,7 @@ private fun BuildHistorySection(
                         )
                     }
                     ConsoleSecondaryButton(
-                        text = "Share Log",
+                        text = "Log",
                         onClick = { onShareLogForTitle(entry.titleName) },
                         leadingIcon = { Icon(Icons.Rounded.Share, null, Modifier.size(14.dp)) }
                     )

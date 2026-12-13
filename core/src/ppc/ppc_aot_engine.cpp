@@ -1187,8 +1187,13 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
             break;
         }
 
-        // Cooperative time-slicing & yield switching between guest Cafe OS threads
-        if ((slice_steps >= 4096u || os.consume_yield_request()) && os.has_other_runnable_threads()) {
+        // Cooperative time-slicing & yield switching between guest Cafe OS threads.
+        // MainThread gets 65K insns; worker threads get 65K normally, or 256K when MainThread is pacing in GX2 swaps
+        // (so SM3DW's SceneInitThread loads fast during blank VSync frames without starving ASA's MainThread during boot!).
+        const uint32_t quantum = (os.active_thread_va() == 0xE0001000u)
+            ? 65536u
+            : ((os.diagnostics().gx2_swaps > 0) ? 262144u : 16384u);
+        if ((slice_steps >= quantum || os.consume_yield_request()) && os.has_other_runnable_threads()) {
             os.schedule_next_thread(ctx, false);
             slice_steps = 0;
         }

@@ -461,8 +461,23 @@ int main() {
         UNATIVE_CHECK(dir_sess.attach_graphics(nullptr, vk_cfg2).is_ok());
         UNATIVE_CHECK(dir_sess.run(10'000).is_ok());
         UNATIVE_CHECK(dir_sess.cpu().gpr[3] == 42u);
+
+        // Verify case-insensitive lookup + zero-copy streaming slice reads on standalone directory
+        WuaArchive dir_arch;
+        UNATIVE_CHECK(dir_arch.open_directory(build_dir.string()).is_ok());
+        UNATIVE_CHECK(dir_arch.virtual_file_exists("CONTENT/HELLO.TXT"));
+        const int64_t hsz = dir_arch.virtual_file_size("CONTENT/HELLO.TXT");
+        UNATIVE_CHECK(hsz > 4);
+        std::vector<uint8_t> slice(4);
+        UNATIVE_CHECK(dir_arch.read_virtual_slice("CONTENT/HELLO.TXT", 0, 4, slice.data()) == 4u);
+        dir_arch.close();
+
+        // Verify OE=1 PowerPC XO-form decoding (e.g. divwuo. emitted by Mono AOT .rpl modules)
+        const auto divwuo = decode_ppc(0x7C832F97u, 0x060D1AA4u);
+        UNATIVE_CHECK(divwuo.op == PpcOpcode::DIVWU && divwuo.rc);
+
         std::filesystem::remove_all(build_dir, bec);
-        std::cout << "[PASS] Standalone build extraction & directory execution (verified after deleting .wua)\n";
+        std::cout << "[PASS] Standalone build, case-insensitive streaming FS, & OE=1 PPC opcodes verified\n";
     }
 
     std::error_code ec;

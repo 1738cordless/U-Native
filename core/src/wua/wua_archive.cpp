@@ -211,9 +211,40 @@ VoidResult WuaArchive::open_directory(const std::string& dir_path) {
     }
     dir_root_ = root.string();
     source_path_ = dir_root_;
+    dir_index_.clear();
+    // Build a case-insensitive relative-path index so Android Linux ext4/F2FS matches Wii U's case-insensitive FS!
+    for (const auto& entry : fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        std::error_code rel_ec;
+        auto rel = fs::relative(entry.path(), root, rel_ec);
+        if (rel_ec) continue;
+        std::string rel_posix = rel.generic_string();
+        dir_index_[to_lower(rel_posix)] = entry.path().string();
+    }
     metadata_.has_dlc = fs::exists(root / "aoc", ec);
 
     parse_meta_xml();
+    // Fallback to unative_package.ok if meta.xml lacked title_id/title_name
+    if (metadata_.title_id.empty()) {
+        if (auto ok_res = read_virtual_file("unative_package.ok"); ok_res.is_ok()) {
+            const std::string ok_txt(ok_res.value->begin(), ok_res.value->end());
+            auto parse_kv = [&](const std::string& key) -> std::string {
+                const std::string pat = key + "=";
+                size_t p = ok_txt.find(pat);
+                if (p == std::string::npos) return {};
+                p += pat.size();
+                size_t e = ok_txt.find_first_of("\r\n", p);
+                return (e == std::string::npos) ? ok_txt.substr(p) : ok_txt.substr(p, e - p);
+            };
+            const std::string tid = parse_kv("title_id");
+            const std::string tname = parse_kv("title_name");
+            if (!tid.empty()) metadata_.title_id = tid;
+            if (metadata_.title_name.empty() && !tname.empty()) {
+                metadata_.title_name = tname;
+                metadata_.short_name = tname;
+            }
+        }
+    }
     discover_binaries();
     if (metadata_.main_rpx_path.empty()) {
         close();
@@ -345,6 +376,7 @@ VoidResult WuaArchive::extract_to_directory(const std::string& out_dir, const Ex
 void WuaArchive::close() {
     reader_.reset();
     dir_root_.clear();
+    dir_index_.clear();
     source_path_.clear();
     base_root_.clear();
     update_root_.clear();
@@ -510,6 +542,14 @@ Result<std::vector<uint8_t>> WuaArchive::read_virtual_file(const std::string& re
         const fs::path root(dir_root_);
         if (auto r = try_read_disk(root / fs::path(clean)); r.is_ok()) return r;
         if (auto r = try_read_disk(root / "aoc" / fs::path(clean)); r.is_ok()) return r;
+        // Case-insensitive fallback via dir_index_ (essential on Android ext4/F2FS!)
+        const std::string lower_clean = to_lower(clean);
+        if (auto it = dir_index_.find(lower_clean); it != dir_index_.end()) {
+            if (auto r = try_read_disk(fs::path(it->second)); r.is_ok()) return r;
+        }
+        if (auto it = dir_index_.find("aoc/" + lower_clean); it != dir_index_.end()) {
+            if (auto r = try_read_disk(fs::path(it->second)); r.is_ok()) return r;
+        }
         return Result<std::vector<uint8_t>>::err("File not found in built game folder: " + clean);
     }
 
@@ -548,8 +588,12 @@ bool WuaArchive::virtual_file_exists(const std::string& relative_path) const {
         namespace fs = std::filesystem;
         std::error_code ec;
         const fs::path root(dir_root_);
-        return fs::is_regular_file(root / fs::path(clean), ec) ||
-               fs::is_regular_file(root / "aoc" / fs::path(clean), ec);
+        if (fs::is_regular_file(root / fs::path(clean), ec) ||
+            fs::is_regular_file(root / "aoc" / fs::path(clean), ec)) {
+            return true;
+        }
+        const std::string lower_clean = to_lower(clean);
+        return dir_index_.contains(lower_clean) || dir_index_.contains("aoc/" + lower_clean);
     }
 
     if (!update_root_.empty() &&
@@ -558,6 +602,90 @@ bool WuaArchive::virtual_file_exists(const std::string& relative_path) const {
     }
     const std::string base_path = base_root_.empty() ? ("/" + clean) : ("/" + base_root_ + "/" + clean);
     return reader_->LookUp(base_path, true, false) != ZARCHIVE_INVALID_NODE;
+}
+
+int64_t WuaArchive::virtual_file_size(const std::string& relative_path) const {
+    if (!reader_ && dir_root_.empty()) return -1;
+    std::string clean = relative_path;
+    while (!clean.empty() && (clean.front() == '/' || clean.front() == '\\')) clean.erase(clean.begin());
+    std::replace(clean.begin(), clean.end(), '\\', '/');
+
+    if (!dir_root_.empty()) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        auto try_sz = [&](const fs::path& p) -> int64_t {
+            if (!fs::exists(p, ec) || !fs::is_regular_file(p, ec)) return -1;
+            const auto sz = fs::file_size(p, ec);
+            return ec ? -1 : static_cast<int64_t>(sz);
+        };
+        const fs::path root(dir_root_);
+        if (auto s = try_sz(root / fs::path(clean)); s >= 0) return s;
+        if (auto s = try_sz(root / "aoc" / fs::path(clean)); s >= 0) return s;
+        const std::string lc = to_lower(clean);
+        if (auto it = dir_index_.find(lc); it != dir_index_.end()) {
+            if (auto s = try_sz(fs::path(it->second)); s >= 0) return s;
+        }
+        if (auto it = dir_index_.find("aoc/" + lc); it != dir_index_.end()) {
+            if (auto s = try_sz(fs::path(it->second)); s >= 0) return s;
+        }
+        return -1;
+    }
+
+    auto try_arch = [&](const std::string& p) -> int64_t {
+        const ZArchiveNodeHandle h = reader_->LookUp(p, true, false);
+        return (h != ZARCHIVE_INVALID_NODE) ? static_cast<int64_t>(reader_->GetFileSize(h)) : -1;
+    };
+    if (!update_root_.empty()) {
+        if (auto s = try_arch("/" + update_root_ + "/" + clean); s >= 0) return s;
+    }
+    const std::string base_path = base_root_.empty() ? ("/" + clean) : ("/" + base_root_ + "/" + clean);
+    if (auto s = try_arch(base_path); s >= 0) return s;
+    if (!dlc_root_.empty()) {
+        if (auto s = try_arch("/" + dlc_root_ + "/" + clean); s >= 0) return s;
+    }
+    return -1;
+}
+
+size_t WuaArchive::read_virtual_slice(const std::string& relative_path, uint64_t offset,
+                                      size_t count, uint8_t* dst) const {
+    if ((!reader_ && dir_root_.empty()) || !dst || count == 0) return 0;
+    std::string clean = relative_path;
+    while (!clean.empty() && (clean.front() == '/' || clean.front() == '\\')) clean.erase(clean.begin());
+    std::replace(clean.begin(), clean.end(), '\\', '/');
+
+    if (!dir_root_.empty()) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        auto try_read = [&](const fs::path& p) -> size_t {
+            if (!fs::exists(p, ec) || !fs::is_regular_file(p, ec)) return 0;
+            std::ifstream ifs(p, std::ios::binary);
+            if (!ifs.is_open()) return 0;
+            ifs.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+            if (!ifs.good()) return 0;
+            ifs.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(count));
+            return static_cast<size_t>(std::max<std::streamsize>(0, ifs.gcount()));
+        };
+        const fs::path root(dir_root_);
+        if (fs::is_regular_file(root / fs::path(clean), ec)) return try_read(root / fs::path(clean));
+        if (fs::is_regular_file(root / "aoc" / fs::path(clean), ec)) return try_read(root / "aoc" / fs::path(clean));
+        const std::string lc = to_lower(clean);
+        if (auto it = dir_index_.find(lc); it != dir_index_.end()) return try_read(fs::path(it->second));
+        if (auto it = dir_index_.find("aoc/" + lc); it != dir_index_.end()) return try_read(fs::path(it->second));
+        return 0;
+    }
+
+    auto try_arch = [&](const std::string& p) -> ZArchiveNodeHandle {
+        return reader_->LookUp(p, true, false);
+    };
+    ZArchiveNodeHandle h = ZARCHIVE_INVALID_NODE;
+    if (!update_root_.empty()) h = try_arch("/" + update_root_ + "/" + clean);
+    if (h == ZARCHIVE_INVALID_NODE) {
+        const std::string base_path = base_root_.empty() ? ("/" + clean) : ("/" + base_root_ + "/" + clean);
+        h = try_arch(base_path);
+    }
+    if (h == ZARCHIVE_INVALID_NODE && !dlc_root_.empty()) h = try_arch("/" + dlc_root_ + "/" + clean);
+    if (h == ZARCHIVE_INVALID_NODE) return 0;
+    return static_cast<size_t>(reader_->ReadFromFile(h, offset, count, dst));
 }
 
 std::vector<std::string> WuaArchive::list_virtual_dir(const std::string& relative_dir) const {
