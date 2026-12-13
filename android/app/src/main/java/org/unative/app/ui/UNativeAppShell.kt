@@ -97,6 +97,7 @@ fun UNativeAppShell(
     homeNavEvent: HomeNavEvent?,
     setupNavEvent: SetupNavEvent?,
     games: List<WuaGameEntry>,
+    isScanningLibrary: Boolean = false,
     buildSnapshot: AotBuildProgressSnapshot,
     isLoadingLaunch: Boolean,
     buildHistory: List<BuildHistoryEntry>,
@@ -249,6 +250,7 @@ fun UNativeAppShell(
                                 when (tab) {
                                     0 -> LibraryScreen(
                                         games = games,
+                                        isScanningLibrary = isScanningLibrary,
                                         activeFilter = activeFilter,
                                         activeSort = activeSort,
                                         playtimeByTitleId = playtimeByTitleId,

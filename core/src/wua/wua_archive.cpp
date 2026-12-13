@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <streambuf>
 #include <unordered_set>
 #include <zarchive/zarchivereader.h>
@@ -125,6 +126,13 @@ private:
 #endif
 
 } // namespace
+
+struct WuaArchive::StreamCache {
+    std::mutex mtx;
+    std::string disk_path;
+    std::ifstream disk_stream;
+    std::unordered_map<std::string, ZArchiveNodeHandle> zarchive_handles;
+};
 
 WuaArchive::WuaArchive() = default;
 WuaArchive::~WuaArchive() = default;
@@ -374,6 +382,7 @@ VoidResult WuaArchive::extract_to_directory(const std::string& out_dir, const Ex
 }
 
 void WuaArchive::close() {
+    stream_cache_.reset();
     reader_.reset();
     dir_root_.clear();
     dir_index_.clear();
@@ -656,34 +665,55 @@ size_t WuaArchive::read_virtual_slice(const std::string& relative_path, uint64_t
     if (!dir_root_.empty()) {
         namespace fs = std::filesystem;
         std::error_code ec;
-        auto try_read = [&](const fs::path& p) -> size_t {
-            if (!fs::exists(p, ec) || !fs::is_regular_file(p, ec)) return 0;
-            std::ifstream ifs(p, std::ios::binary);
-            if (!ifs.is_open()) return 0;
-            ifs.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-            if (!ifs.good()) return 0;
-            ifs.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(count));
-            return static_cast<size_t>(std::max<std::streamsize>(0, ifs.gcount()));
+        if (!stream_cache_) stream_cache_ = std::make_unique<StreamCache>();
+        auto try_read = [&](const std::string& path_str) -> size_t {
+            std::lock_guard<std::mutex> lock(stream_cache_->mtx);
+            if (stream_cache_->disk_path != path_str || !stream_cache_->disk_stream.is_open()) {
+                stream_cache_->disk_stream.close();
+                stream_cache_->disk_stream.clear();
+                stream_cache_->disk_stream.open(fs::path(path_str), std::ios::binary);
+                if (!stream_cache_->disk_stream.is_open()) {
+                    stream_cache_->disk_path.clear();
+                    return 0;
+                }
+                stream_cache_->disk_path = path_str;
+            } else {
+                stream_cache_->disk_stream.clear();
+            }
+            stream_cache_->disk_stream.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+            if (!stream_cache_->disk_stream.good()) return 0;
+            stream_cache_->disk_stream.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(count));
+            return static_cast<size_t>(std::max<std::streamsize>(0, stream_cache_->disk_stream.gcount()));
         };
-        const fs::path root(dir_root_);
-        if (fs::is_regular_file(root / fs::path(clean), ec)) return try_read(root / fs::path(clean));
-        if (fs::is_regular_file(root / "aoc" / fs::path(clean), ec)) return try_read(root / "aoc" / fs::path(clean));
         const std::string lc = to_lower(clean);
-        if (auto it = dir_index_.find(lc); it != dir_index_.end()) return try_read(fs::path(it->second));
-        if (auto it = dir_index_.find("aoc/" + lc); it != dir_index_.end()) return try_read(fs::path(it->second));
+        if (auto it = dir_index_.find(lc); it != dir_index_.end()) return try_read(it->second);
+        if (auto it = dir_index_.find("aoc/" + lc); it != dir_index_.end()) return try_read(it->second);
+        const fs::path root(dir_root_);
+        if (fs::is_regular_file(root / fs::path(clean), ec)) return try_read((root / fs::path(clean)).string());
+        if (fs::is_regular_file(root / "aoc" / fs::path(clean), ec)) return try_read((root / "aoc" / fs::path(clean)).string());
         return 0;
     }
 
-    auto try_arch = [&](const std::string& p) -> ZArchiveNodeHandle {
-        return reader_->LookUp(p, true, false);
-    };
+    if (!stream_cache_) stream_cache_ = std::make_unique<StreamCache>();
     ZArchiveNodeHandle h = ZARCHIVE_INVALID_NODE;
-    if (!update_root_.empty()) h = try_arch("/" + update_root_ + "/" + clean);
-    if (h == ZARCHIVE_INVALID_NODE) {
-        const std::string base_path = base_root_.empty() ? ("/" + clean) : ("/" + base_root_ + "/" + clean);
-        h = try_arch(base_path);
+    {
+        std::lock_guard<std::mutex> lock(stream_cache_->mtx);
+        if (auto it = stream_cache_->zarchive_handles.find(clean); it != stream_cache_->zarchive_handles.end()) {
+            h = it->second;
+        } else {
+            if (!update_root_.empty()) h = reader_->LookUp("/" + update_root_ + "/" + clean, true, false);
+            if (h == ZARCHIVE_INVALID_NODE) {
+                const std::string base_path = base_root_.empty() ? ("/" + clean) : ("/" + base_root_ + "/" + clean);
+                h = reader_->LookUp(base_path, true, false);
+            }
+            if (h == ZARCHIVE_INVALID_NODE && !dlc_root_.empty()) {
+                h = reader_->LookUp("/" + dlc_root_ + "/" + clean, true, false);
+            }
+            if (stream_cache_->zarchive_handles.size() < 4096u) {
+                stream_cache_->zarchive_handles.emplace(clean, h);
+            }
+        }
     }
-    if (h == ZARCHIVE_INVALID_NODE && !dlc_root_.empty()) h = try_arch("/" + dlc_root_ + "/" + clean);
     if (h == ZARCHIVE_INVALID_NODE) return 0;
     return static_cast<size_t>(reader_->ReadFromFile(h, offset, count, dst));
 }

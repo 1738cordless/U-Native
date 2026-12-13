@@ -60,12 +60,18 @@ import org.unative.app.ui.state.PerGameProfile
 import org.unative.app.ui.state.PerGameProfileStore
 import org.unative.app.ui.state.PlaytimeStats
 import org.unative.app.ui.state.PlaytimeStore
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import org.json.JSONArray
+import org.json.JSONObject
 import org.unative.app.util.LogShareHelper
 import java.io.File
+import java.io.FileOutputStream
 
 class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
 
     private var gamesState = mutableStateOf<List<WuaGameEntry>>(emptyList())
+    private var isScanningLibraryState = mutableStateOf(false)
     private var selectedGameState = mutableStateOf<WuaGameEntry?>(null)
     private var openGamePageState = mutableStateOf<WuaGameEntry?>(null)
     private var openGamePageInitialTabState = mutableIntStateOf(0)
@@ -211,6 +217,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         refreshControllerPresence()
 
         refreshStorageAndDrivers()
+        loadCachedLibrary()
         reloadSavedWuaLibrary()
 
         // Smart Back / B handling: non-Home tabs return to Home first; Home requires double-press to exit
@@ -256,6 +263,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 homeNavEvent = homeNavEventState.value,
                 setupNavEvent = setupNavEventState.value,
                 games = gamesState.value,
+                isScanningLibrary = isScanningLibraryState.value,
                 buildSnapshot = buildSnapshotState.value,
                 isLoadingLaunch = isLoadingLaunchState.value,
                 buildHistory = buildHistoryState.value,
@@ -1041,10 +1049,90 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         return uri.lastPathSegment ?: "game.wua"
     }
 
+    private fun libraryCacheDir(): File = File(cacheDir, "library_cache").apply { mkdirs() }
+
+    private fun loadCachedLibrary() {
+        try {
+            val cacheFile = File(libraryCacheDir(), "games.json")
+            if (!cacheFile.exists()) return
+            val arr = JSONArray(cacheFile.readText())
+            val iconsDir = File(libraryCacheDir(), "icons")
+            val cached = mutableListOf<WuaGameEntry>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val titleId = o.optString("titleId")
+                val filePath = o.optString("filePath")
+                if (titleId.isBlank() || filePath.isBlank()) continue
+                val iconFile = File(iconsDir, "$titleId.png")
+                val iconBmp = if (iconFile.exists()) BitmapFactory.decodeFile(iconFile.absolutePath) else null
+                cached.add(
+                    WuaGameEntry(
+                        filePath = filePath,
+                        titleId = titleId,
+                        titleName = o.optString("titleName", titleId),
+                        shortName = o.optString("shortName", o.optString("titleName", titleId)),
+                        publisher = o.optString("publisher", ""),
+                        productCode = o.optString("productCode", ""),
+                        version = o.optInt("version", 0),
+                        hasUpdate = o.optBoolean("hasUpdate", false),
+                        hasDlc = o.optBoolean("hasDlc", false),
+                        mainRpx = o.optString("mainRpx", ""),
+                        icon = iconBmp,
+                        isBuilt = o.optBoolean("isBuilt", false)
+                    )
+                )
+            }
+            if (cached.isNotEmpty()) {
+                gamesState.value = cached
+                if (selectedGameState.value == null) {
+                    selectedGameState.value = cached.first()
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun saveCachedLibrary(games: List<WuaGameEntry>) {
+        try {
+            val dir = libraryCacheDir()
+            val iconsDir = File(dir, "icons").apply { mkdirs() }
+            val arr = JSONArray()
+            for (g in games) {
+                if (g.titleId.isBlank() || g.filePath.isBlank()) continue
+                val o = JSONObject().apply {
+                    put("filePath", g.filePath)
+                    put("titleId", g.titleId)
+                    put("titleName", g.titleName)
+                    put("shortName", g.shortName)
+                    put("publisher", g.publisher)
+                    put("productCode", g.productCode)
+                    put("version", g.version)
+                    put("hasUpdate", g.hasUpdate)
+                    put("hasDlc", g.hasDlc)
+                    put("mainRpx", g.mainRpx)
+                    put("isBuilt", g.isBuilt)
+                }
+                arr.put(o)
+                val iconBmp = g.icon
+                if (iconBmp != null) {
+                    val iconFile = File(iconsDir, "${g.titleId}.png")
+                    if (!iconFile.exists()) {
+                        FileOutputStream(iconFile).use { fos ->
+                            iconBmp.compress(Bitmap.CompressFormat.PNG, 90, fos)
+                        }
+                    }
+                }
+            }
+            File(dir, "games.json").writeText(arr.toString())
+        } catch (_: Exception) {}
+    }
+
     private fun reloadSavedWuaLibrary() {
         val savedFiles = prefs.getStringSet("wua_uris", emptySet())?.toList() ?: emptyList()
         val savedFolders = prefs.getStringSet("game_folder_uris", emptySet())?.toList() ?: emptyList()
         val volId = settingsState.value.dataStorageVolumeId
+        if (savedFolders.isNotEmpty() || savedFiles.isNotEmpty()) {
+            isScanningLibraryState.value = true
+        }
 
         lifecycleScope.launch(Dispatchers.IO) {
             val entriesByTitleId = linkedMapOf<String, WuaGameEntry>()
@@ -1136,7 +1224,10 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 } catch (_: Exception) {}
             }
             publishIncremental()
+            val finalSnapshot = gamesState.value
+            saveCachedLibrary(finalSnapshot)
             withContext(Dispatchers.Main) {
+                isScanningLibraryState.value = false
                 val loaded = gamesState.value
                 if (statusBannerState.value?.startsWith("Scanning") == true ||
                     statusBannerState.value?.startsWith("Rescanning") == true

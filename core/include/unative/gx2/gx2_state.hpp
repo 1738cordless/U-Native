@@ -99,6 +99,13 @@ struct Gx2DecodedTexture {
     uint32_t width = 0;
     uint32_t height = 0;
     uint64_t hash = 0;
+    uint64_t validated_epoch = 0;
+    uint32_t raw_w = 0;
+    uint32_t raw_h = 0;
+    uint32_t raw_fmt = 0;
+    uint32_t raw_pitch = 0;
+    uint32_t raw_tile = 0;
+    uint32_t raw_comp = 0;
     std::vector<uint8_t> rgba; // Linear RGBA8 (width * height * 4)
 };
 
@@ -107,6 +114,7 @@ struct Gx2FrameDrawBatch {
     uint32_t vertex_count = 0;
     uint32_t tex_image_va = 0; // 0 = untextured (use 1x1 white fallback)
     uint64_t tex_hash = 0;
+    bool additive = false;     // true when GX2SetBlendControl selects additive dst=ONE
 };
 
 struct Gx2DrawCommand {
@@ -147,8 +155,12 @@ public:
     void set_vertex_uniform_reg(uint32_t offset, std::span<const float> values);
     void set_pixel_uniform_reg(uint32_t offset, std::span<const float> values);
     void set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t tex_va);
+    void set_additive_blend(bool additive);
+    void invalidate_textures() noexcept { tex_invalidate_epoch_++; }
     void bind_vertex_shader(std::span<const uint8_t> latte_bytecode);
     void bind_pixel_shader(std::span<const uint8_t> latte_bytecode);
+    void bind_vertex_shader_va(uint32_t prog_va, std::span<const uint8_t> latte_bytecode);
+    void bind_pixel_shader_va(uint32_t prog_va, std::span<const uint8_t> latte_bytecode);
     void draw_ex(Gx2PrimitiveMode mode, uint32_t count, uint32_t first_vertex, bool indexed = false);
     void submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32_t count,
                      uint32_t first_vertex, bool indexed, uint32_t index_type, uint32_t indices_va);
@@ -199,12 +211,16 @@ private:
     uint64_t active_ps_hash_ = 0;
     LatteToSpirvCompiler shader_compiler_{};
     std::unordered_map<uint64_t, SpirvModule> shader_cache_;
+    std::unordered_map<uint64_t, uint64_t> vs_va_cache_;
+    std::unordered_map<uint64_t, uint64_t> ps_va_cache_;
+    uint64_t tex_invalidate_epoch_ = 1;
     std::vector<Gx2DrawCommand> pending_draws_;
     std::vector<Gx2RenderVertex> frame_vertices_;
     std::vector<Gx2FrameDrawBatch> frame_batches_;
     uint32_t active_tex0_va_ = 0;
     uint64_t active_tex0_hash_ = 0;
     bool active_tex0_is_rt_ = false;
+    bool additive_blend_ = false;
     float centered_ortho_hw_ = 0.0f;
     float centered_ortho_hh_ = 0.0f;
     std::unordered_set<uint32_t> render_target_vas_;
@@ -217,7 +233,7 @@ private:
     struct DisplayListOp {
         enum class Kind : uint8_t {
             ClearColor, Viewport, Scissor, ColorBuffer, AttribBuffer,
-            FetchShader, VertexUniformReg, PixelTexture, Draw
+            FetchShader, VertexUniformReg, PixelTexture, BlendMode, Draw
         } kind = Kind::Draw;
         uint32_t u0 = 0, u1 = 0, u2 = 0, u3 = 0, u4 = 0, u5 = 0;
         float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;

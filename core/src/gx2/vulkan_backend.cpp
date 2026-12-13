@@ -137,6 +137,7 @@ struct AndroidVulkanImpl {
     VkSampler linear_sampler = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
     VkPipeline graphics_pipeline = VK_NULL_HANDLE;
+    VkPipeline additive_pipeline = VK_NULL_HANDLE;
     VkBuffer vertex_buffer = VK_NULL_HANDLE;
     VkDeviceMemory vertex_memory = VK_NULL_HANDLE;
     void* vertex_mapped = nullptr;
@@ -600,6 +601,13 @@ static void build_render_pass_and_pipeline(AndroidVulkanImpl* vk) {
                                               &vk->graphics_pipeline) == VK_SUCCESS) {
                 Logger::info("Vulkan", "Created GX2->Vulkan graphics pipeline & TBDR RenderPass");
             }
+            // Secondary additive-blending pipeline for GX2 lens flares, bloom, and glow sprites
+            cb_att.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+            cb_att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            cb_att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            cb_att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            vk->create_graphics_pipelines(vk->device, VK_NULL_HANDLE, 1, &gp_ci, nullptr,
+                                          &vk->additive_pipeline);
         }
     }
     if (vs_mod && vk->destroy_shader_module) vk->destroy_shader_module(vk->device, vs_mod, nullptr);
@@ -1189,11 +1197,19 @@ void VulkanBackend::present_frame(const Gx2State& gx2) {
                     vk->cmd_bind_vertex_buffers(vk->cmd_buf, 0, 1, &vk->vertex_buffer, &zero_off);
 
                     VkDescriptorSet bound_ds = VK_NULL_HANDLE;
+                    VkPipeline bound_pipe = vk->graphics_pipeline;
                     if (!batches.empty() && vk->cmd_bind_desc_sets && vk->white_tex.desc != VK_NULL_HANDLE) {
                         for (const auto& b : batches) {
                             if (b.first_vertex >= draw_verts || b.vertex_count == 0) continue;
                             const uint32_t cnt = static_cast<uint32_t>(
                                 std::min<size_t>(b.vertex_count, draw_verts - b.first_vertex));
+                            VkPipeline want_pipe = (b.additive && vk->additive_pipeline != VK_NULL_HANDLE)
+                                ? vk->additive_pipeline
+                                : vk->graphics_pipeline;
+                            if (want_pipe != bound_pipe) {
+                                vk->cmd_bind_pipeline(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, want_pipe);
+                                bound_pipe = want_pipe;
+                            }
                             VkDescriptorSet ds = vk->white_tex.desc;
                             if (b.tex_image_va != 0) {
                                 if (auto it = vk->gpu_textures.find(b.tex_image_va);
@@ -1325,6 +1341,7 @@ void VulkanBackend::shutdown() {
             }
             if (vk->vertex_buffer && vk->destroy_buffer) vk->destroy_buffer(vk->device, vk->vertex_buffer, nullptr);
             if (vk->vertex_memory && vk->free_mem) vk->free_mem(vk->device, vk->vertex_memory, nullptr);
+            if (vk->additive_pipeline && vk->destroy_pipeline) vk->destroy_pipeline(vk->device, vk->additive_pipeline, nullptr);
             if (vk->graphics_pipeline && vk->destroy_pipeline) vk->destroy_pipeline(vk->device, vk->graphics_pipeline, nullptr);
             if (vk->pipeline_layout && vk->destroy_pipeline_layout) vk->destroy_pipeline_layout(vk->device, vk->pipeline_layout, nullptr);
             for (auto fb : vk->framebuffers) {

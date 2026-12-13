@@ -98,6 +98,7 @@ fun LibraryScreen(
     activeSort: LibrarySortOrder = LibrarySortOrder.ALPHABETICAL,
     playtimeByTitleId: Map<String, PlaytimeStats> = emptyMap(),
     perGameProfiles: Map<String, PerGameProfile> = emptyMap(),
+    isScanningLibrary: Boolean = false,
     isGridFocused: Boolean = true,
     navEvent: HomeNavEvent? = null,
     onRequestFocusTopBar: () -> Unit = {},
@@ -168,6 +169,7 @@ fun LibraryScreen(
     // Handle deterministic controller commands for the Library grid (100% predictable spatial traversal!)
     val currentGames by rememberUpdatedState(games)
     val currentFiltered by rememberUpdatedState(filteredGames)
+    val currentProfiles by rememberUpdatedState(perGameProfiles)
     val currentIsGridFocused by rememberUpdatedState(isGridFocused)
 
     var lastHandledNavSeq by remember { mutableLongStateOf(navEvent?.seq ?: 0L) }
@@ -256,9 +258,10 @@ fun LibraryScreen(
                 }
             }
             HomeNavCommand.CONFIRM -> {
-                // Built game + A -> start game immediately; Unbuilt game + A -> pop up floating Game Menu!
+                // Built game OR Play Direct enabled + A -> start game immediately; otherwise pop up floating Game Menu!
                 val g = list[idx]
-                if (g.isBuilt) onPlayClick(g) else onOpenGamePage(g, 0)
+                val playDirect = currentProfiles[g.titleId]?.playDirect == true
+                if (g.isBuilt || playDirect) onPlayClick(g) else onOpenGamePage(g, 0)
             }
             HomeNavCommand.DETAILS -> {
                 // Y button (or X) -> pop up floating Game Menu for ANY game (built or unbuilt)
@@ -271,7 +274,41 @@ fun LibraryScreen(
         modifier = Modifier.fillMaxSize(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        if (games.isEmpty()) {
+        if (games.isEmpty() && isScanningLibrary) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(horizontal = 24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                ConsoleGlassCard(
+                    modifier = Modifier.widthIn(max = 420.dp),
+                    cornerRadius = 16.dp,
+                    elevated = true,
+                    contentPadding = PaddingValues(24.dp)
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.Start,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Loading Your Library...",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 18.sp,
+                            color = palette.textPrimary
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "Scanning your linked game folders and built titles from storage.",
+                            color = palette.textSecondary,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp
+                        )
+                    }
+                }
+            }
+        } else if (games.isEmpty()) {
             // Clean, restrained console empty state (zero AI icon boxes)
             Box(
                 modifier = Modifier
@@ -453,7 +490,8 @@ fun LibraryScreen(
                                             onClick = {
                                                 onRequestFocusGrid()
                                                 if (isSelectedTile && isGridFocused) {
-                                                    if (game.isBuilt) onPlayClick(game) else onOpenGamePage(game, 0)
+                                                    val playDirect = perGameProfiles[game.titleId]?.playDirect == true
+                                                    if (game.isBuilt || playDirect) onPlayClick(game) else onOpenGamePage(game, 0)
                                                 } else {
                                                     selectedIndex = globalIdx
                                                 }

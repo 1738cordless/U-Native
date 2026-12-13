@@ -98,6 +98,10 @@ private:
     std::string dlc_root_;
     WuaTitleMetadata metadata_;
 
+    // Streaming FS cache (pimpl keeps WuaArchive movable and avoids re-opening streams / LookUp on every read)
+    struct StreamCache;
+    mutable std::unique_ptr<StreamCache> stream_cache_;
+
     VoidResult scan_title_roots();
     void parse_meta_xml();
     void discover_binaries();

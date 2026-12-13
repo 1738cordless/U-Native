@@ -15,7 +15,7 @@ namespace {
 
 void print_usage() {
     std::cout
-        << "U Native CLI v0.14-alpha - Wii U (.wua) Static Recompiler & Diagnostic Tool\n"
+        << "U Native CLI v0.15-alpha - Wii U (.wua) Static Recompiler & Diagnostic Tool\n"
         << "Usage:\n"
         << "  unative-cli inspect <game.wua>                 Inspect .wua metadata, RPX imports & PPC coverage\n"
         << "  unative-cli audit   <game.wua>                 Print full unknown (op,xo) & missing Cafe OS imports\n"
@@ -81,7 +81,8 @@ void software_rasterize_frame(const unative::Gx2State& gx2, uint32_t W, uint32_t
     auto raster_tri = [&](const unative::Gx2RenderVertex& a,
                           const unative::Gx2RenderVertex& b,
                           const unative::Gx2RenderVertex& c,
-                          const unative::Gx2DecodedTexture* tex) {
+                          const unative::Gx2DecodedTexture* tex,
+                          bool additive) {
         if (a.pos[3] <= 1e-5f || b.pos[3] <= 1e-5f || c.pos[3] <= 1e-5f) return;
         const float ax = (a.pos[0] / a.pos[3] * 0.5f + 0.5f) * static_cast<float>(W);
         const float ay = (a.pos[1] / a.pos[3] * 0.5f + 0.5f) * static_cast<float>(H);
@@ -127,10 +128,16 @@ void software_rasterize_frame(const unative::Gx2State& gx2, uint32_t W, uint32_t
 
                 uint8_t* dst = fb.data() + (static_cast<size_t>(py) * W + static_cast<size_t>(px)) * 4u;
                 const float sa = std::clamp(al, 0.0f, 1.0f);
-                const float da = 1.0f - sa;
-                dst[0] = static_cast<uint8_t>(std::clamp(r * sa * 255.0f + dst[0] * da, 0.0f, 255.0f));
-                dst[1] = static_cast<uint8_t>(std::clamp(g * sa * 255.0f + dst[1] * da, 0.0f, 255.0f));
-                dst[2] = static_cast<uint8_t>(std::clamp(bl * sa * 255.0f + dst[2] * da, 0.0f, 255.0f));
+                if (additive) {
+                    dst[0] = static_cast<uint8_t>(std::clamp(r * sa * 255.0f + dst[0], 0.0f, 255.0f));
+                    dst[1] = static_cast<uint8_t>(std::clamp(g * sa * 255.0f + dst[1], 0.0f, 255.0f));
+                    dst[2] = static_cast<uint8_t>(std::clamp(bl * sa * 255.0f + dst[2], 0.0f, 255.0f));
+                } else {
+                    const float da = 1.0f - sa;
+                    dst[0] = static_cast<uint8_t>(std::clamp(r * sa * 255.0f + dst[0] * da, 0.0f, 255.0f));
+                    dst[1] = static_cast<uint8_t>(std::clamp(g * sa * 255.0f + dst[1] * da, 0.0f, 255.0f));
+                    dst[2] = static_cast<uint8_t>(std::clamp(bl * sa * 255.0f + dst[2] * da, 0.0f, 255.0f));
+                }
                 dst[3] = 255;
             }
         }
@@ -141,12 +148,12 @@ void software_rasterize_frame(const unative::Gx2State& gx2, uint32_t W, uint32_t
             const unative::Gx2DecodedTexture* tex = batch.tex_image_va ? gx2.find_decoded_texture(batch.tex_image_va) : nullptr;
             const size_t end = std::min<size_t>(verts.size(), static_cast<size_t>(batch.first_vertex) + batch.vertex_count);
             for (size_t i = batch.first_vertex; i + 2 < end; i += 3) {
-                raster_tri(verts[i], verts[i + 1], verts[i + 2], tex);
+                raster_tri(verts[i], verts[i + 1], verts[i + 2], tex, batch.additive);
             }
         }
     } else {
         for (size_t i = 0; i + 2 < verts.size(); i += 3) {
-            raster_tri(verts[i], verts[i + 1], verts[i + 2], nullptr);
+            raster_tri(verts[i], verts[i + 1], verts[i + 2], nullptr, false);
         }
     }
 }

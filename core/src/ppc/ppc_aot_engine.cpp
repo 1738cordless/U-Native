@@ -35,19 +35,30 @@ inline uint32_t ppc_mask_only(uint8_t mb, uint8_t me) noexcept {
 }
 
 #if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
-// Minimal clean-room AArch64 AOT emitter for pure leaf integer functions:
-// Signature: void fn(PpcCpuState* ctx) -> x0 holds &ctx.gpr[0]
-// Uses w9, w10 as scratch registers to keep ARM64 ABI callee-saved registers untouched.
+// Clean-room AArch64 AOT Basic-Block Compiler with Inline Fastmem:
+// Signature: uint32_t block(PpcCpuState* ctx, uint8_t* const* page_table)
+//   X0 = PpcCpuState* ctx
+//   X1 = uint8_t* const* page_table (1M-entry 4 KiB fastmem table)
+//   W0 (return) = exact number of PowerPC instructions executed before block end or fastmem bailout.
+// Uses only AAPCS64 caller-saved scratch registers W9..W13 (X9..X13) -> zero stack frame, zero callee-save overhead!
 inline void emit_u32(std::vector<uint32_t>& buf, uint32_t insn) { buf.push_back(insn); }
 
+inline void emit_ldr_ctx32(std::vector<uint32_t>& buf, uint32_t wt, size_t byte_off) {
+    // LDR Wt, [X0, #byte_off] (byte_off must be 4-byte aligned, < 16384)
+    emit_u32(buf, 0xB9400000u | (static_cast<uint32_t>(byte_off >> 2) << 10) | (0u << 5) | (wt & 31u));
+}
+
+inline void emit_str_ctx32(std::vector<uint32_t>& buf, uint32_t wt, size_t byte_off) {
+    // STR Wt, [X0, #byte_off]
+    emit_u32(buf, 0xB9000000u | (static_cast<uint32_t>(byte_off >> 2) << 10) | (0u << 5) | (wt & 31u));
+}
+
 inline void emit_ldr_gpr(std::vector<uint32_t>& buf, uint32_t wt, uint8_t ppc_r) {
-    // LDR Wt, [X0, #(ppc_r * 4)]
-    emit_u32(buf, 0xB9400000u | (static_cast<uint32_t>(ppc_r) << 10) | (0u << 5) | (wt & 31u));
+    emit_ldr_ctx32(buf, wt, static_cast<size_t>(ppc_r) * 4u);
 }
 
 inline void emit_str_gpr(std::vector<uint32_t>& buf, uint32_t wt, uint8_t ppc_r) {
-    // STR Wt, [X0, #(ppc_r * 4)]
-    emit_u32(buf, 0xB9000000u | (static_cast<uint32_t>(ppc_r) << 10) | (0u << 5) | (wt & 31u));
+    emit_str_ctx32(buf, wt, static_cast<size_t>(ppc_r) * 4u);
 }
 
 inline void emit_mov_imm32(std::vector<uint32_t>& buf, uint32_t wt, uint32_t imm) {
@@ -60,6 +71,55 @@ inline void emit_mov_imm32(std::vector<uint32_t>& buf, uint32_t wt, uint32_t imm
         emit_u32(buf, 0x72A00000u | (hi << 5) | (wt & 31u));
     }
 }
+
+inline bool is_arm64_block_supported(const PpcInsn& in) noexcept {
+    if (in.rc) return false; // CR0-updating instructions stay on the exact C++ path
+    switch (in.op) {
+        case PpcOpcode::ADDI:
+        case PpcOpcode::ADDIS:
+        case PpcOpcode::ADD:
+        case PpcOpcode::SUBF:
+        case PpcOpcode::MULLW:
+        case PpcOpcode::MULLI:
+        case PpcOpcode::NEG:
+        case PpcOpcode::OR:
+        case PpcOpcode::ORC:
+        case PpcOpcode::XOR:
+        case PpcOpcode::AND:
+        case PpcOpcode::ANDC:
+        case PpcOpcode::NOR:
+        case PpcOpcode::ORI:
+        case PpcOpcode::ORIS:
+        case PpcOpcode::XORI:
+        case PpcOpcode::XORIS:
+        case PpcOpcode::EXTSB:
+        case PpcOpcode::EXTSH:
+        case PpcOpcode::CNTLZW:
+        case PpcOpcode::RLWINM:
+        case PpcOpcode::MFSPR:
+        case PpcOpcode::MTSPR:
+            return in.spr == 8u || in.spr == 9u; // LR (8) & CTR (9)
+        case PpcOpcode::LWZ:
+        case PpcOpcode::LWZU:
+        case PpcOpcode::LWZX:
+        case PpcOpcode::STW:
+        case PpcOpcode::STWU:
+        case PpcOpcode::STWX:
+        case PpcOpcode::LBZ:
+        case PpcOpcode::LBZU:
+        case PpcOpcode::LBZX:
+        case PpcOpcode::STB:
+        case PpcOpcode::STBU:
+        case PpcOpcode::STBX:
+        case PpcOpcode::LHZ:
+        case PpcOpcode::LHZX:
+        case PpcOpcode::STH:
+        case PpcOpcode::STHX:
+            return true;
+        default:
+            return false;
+    }
+}
 #endif
 
 } // namespace
@@ -67,145 +127,400 @@ inline void emit_mov_imm32(std::vector<uint32_t>& buf, uint32_t wt, uint32_t imm
 PpcAotEngine::PpcAotEngine() = default;
 
 PpcAotEngine::~PpcAotEngine() {
-    release_code_slab();
+    release_code_slabs();
 }
 
-void PpcAotEngine::release_code_slab() {
+void PpcAotEngine::release_code_slabs() {
 #if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
-    if (code_slab_) {
-        munmap(code_slab_, code_slab_size_);
+    for (auto& slab : code_slabs_) {
+        if (slab.ptr) {
+            munmap(slab.ptr, slab.size);
+        }
     }
 #endif
-    code_slab_ = nullptr;
-    code_slab_size_ = 0;
-    code_slab_used_ = 0;
+    code_slabs_.clear();
 }
 
-void PpcAotEngine::try_emit_arm64_leaf(CompiledFunc& fn) {
+void PpcAotEngine::emit_arm64_blocks_for_flat(uint32_t base, uint32_t end,
+                                              const std::vector<PpcInsn>& insns,
+                                              std::vector<uint8_t>& flags,
+                                              std::vector<void*>& arm64_entries,
+                                              size_t slab_bytes) {
 #if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
-    if (fn.insns.empty() || !is_ppc_return(fn.insns.back())) return;
+    if (base >= end || insns.empty() || slab_bytes == 0) return;
 
-    // Verify all instructions in this leaf function are supported by the fast native ARM64 emitter
-    for (size_t i = 0; i + 1 < fn.insns.size(); ++i) {
-        const auto& in = fn.insns[i];
-        switch (in.op) {
-            case PpcOpcode::ADDI:
-            case PpcOpcode::ADDIS:
-            case PpcOpcode::ADD:
-            case PpcOpcode::SUBF:
-            case PpcOpcode::MULLW:
-            case PpcOpcode::OR:
-            case PpcOpcode::XOR:
-            case PpcOpcode::AND:
-            case PpcOpcode::ORI:
-                if (in.rc) return; // Keep CR-modifying instructions in full path for now
-                break;
-            default:
-                return;
-        }
-    }
+    void* slab_mem = mmap(nullptr, slab_bytes, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (slab_mem == MAP_FAILED) return;
+
+    CodeSlab slab{slab_mem, slab_bytes, 0};
+    arm64_entries.assign(insns.size(), nullptr);
+
+    constexpr size_t OFF_LR  = offsetof(PpcCpuState, lr);
+    constexpr size_t OFF_CTR = offsetof(PpcCpuState, ctr);
+    static_assert((OFF_LR & 3u) == 0 && OFF_LR < 16384u);
+    static_assert((OFF_CTR & 3u) == 0 && OFF_CTR < 16384u);
 
     std::vector<uint32_t> code;
-    code.reserve(fn.insns.size() * 4 + 4);
+    struct BailPatch {
+        size_t br_idx;       // Index of B.HI or CBZ instruction to patch
+        uint32_t done_count; // Exact PPC insns completed before this bailing insn
+        bool is_cbz;         // true = CBZ X12, false = B.HI
+    };
+    std::vector<BailPatch> patches;
+    code.reserve(512);
+    patches.reserve(64);
 
-    for (size_t i = 0; i + 1 < fn.insns.size(); ++i) {
-        const auto& in = fn.insns[i];
-        switch (in.op) {
-            case PpcOpcode::ADDI:
-                if (in.ra == 0) {
-                    emit_mov_imm32(code, 9, static_cast<uint32_t>(in.simm));
+    const size_t n_slots = insns.size();
+    size_t i = 0;
+    while (i < n_slots) {
+        if (flags[i] != 1u || !is_arm64_block_supported(insns[i])) {
+            ++i;
+            continue;
+        }
+        // Scan maximal straight-line run of supported instructions (up to 48 insns per block)
+        size_t len = 0;
+        while (i + len < n_slots && len < 48u &&
+               flags[i + len] == 1u &&
+               is_arm64_block_supported(insns[i + len])) {
+            ++len;
+        }
+        if (len < 3u) {
+            i += std::max<size_t>(1u, len);
+            continue;
+        }
+
+        code.clear();
+        patches.clear();
+
+        auto emit_fastmem_ea_and_lookup = [&](uint8_t ra, bool indexed, uint8_t rb, int32_t simm,
+                                              uint32_t access_size, uint32_t done_count) {
+            // Compute 32-bit guest EA into W9
+            if (indexed) {
+                if (ra == 0) {
+                    emit_ldr_gpr(code, 9, rb);
                 } else {
+                    emit_ldr_gpr(code, 9, ra);
+                    emit_ldr_gpr(code, 10, rb);
+                    emit_u32(code, 0x0B0A0129u); // ADD W9, W9, W10
+                }
+            } else {
+                if (ra == 0) {
+                    emit_mov_imm32(code, 9, static_cast<uint32_t>(simm));
+                } else {
+                    emit_ldr_gpr(code, 9, ra);
+                    if (simm != 0) {
+                        emit_mov_imm32(code, 10, static_cast<uint32_t>(simm));
+                        emit_u32(code, 0x0B0A0129u); // ADD W9, W9, W10
+                    }
+                }
+            }
+            // W10 = W9 >> 12 (page index, upper 32 bits of X10 guaranteed zero)
+            emit_u32(code, 0x530C7D2Au); // LSR W10, W9, #12
+            // W11 = W9 & 0xFFF (page offset, upper 32 bits of X11 guaranteed zero)
+            emit_u32(code, 0x12002D2Bu); // AND W11, W9, #0xFFF
+            if (access_size == 4u) {
+                // CMP W11, #4092 (0xFFC); B.HI bailout
+                emit_u32(code, 0x713FF17Fu);
+                patches.push_back({code.size(), done_count, false});
+                emit_u32(code, 0x54000008u); // placeholder B.HI
+            } else if (access_size == 2u) {
+                // CMP W11, #4094 (0xFFE); B.HI bailout
+                emit_u32(code, 0x713FF97Fu);
+                patches.push_back({code.size(), done_count, false});
+                emit_u32(code, 0x54000008u); // placeholder B.HI
+            }
+            // X12 = page_table[X10] -> LDR X12, [X1, X10, LSL #3]
+            emit_u32(code, 0xF86A782Cu);
+            // CBZ X12, bailout
+            patches.push_back({code.size(), done_count, true});
+            emit_u32(code, 0xB400000Cu); // placeholder CBZ X12
+        };
+
+        for (size_t k = 0; k < len; ++k) {
+            const auto& in = insns[i + k];
+            const uint32_t done_k = static_cast<uint32_t>(k);
+            switch (in.op) {
+                case PpcOpcode::ADDI:
+                    if (in.ra == 0) {
+                        emit_mov_imm32(code, 9, static_cast<uint32_t>(in.simm));
+                    } else {
+                        emit_ldr_gpr(code, 9, in.ra);
+                        if (in.simm != 0) {
+                            emit_mov_imm32(code, 10, static_cast<uint32_t>(in.simm));
+                            emit_u32(code, 0x0B0A0129u); // ADD W9, W9, W10
+                        }
+                    }
+                    emit_str_gpr(code, 9, in.rd);
+                    break;
+                case PpcOpcode::ADDIS:
+                    if (in.ra == 0) {
+                        emit_mov_imm32(code, 9, in.uimm << 16);
+                    } else {
+                        emit_ldr_gpr(code, 9, in.ra);
+                        if (in.uimm != 0) {
+                            emit_mov_imm32(code, 10, in.uimm << 16);
+                            emit_u32(code, 0x0B0A0129u); // ADD W9, W9, W10
+                        }
+                    }
+                    emit_str_gpr(code, 9, in.rd);
+                    break;
+                case PpcOpcode::ADD:
+                    emit_ldr_gpr(code, 9, in.ra);
+                    emit_ldr_gpr(code, 10, in.rb);
+                    emit_u32(code, 0x0B0A0129u); // ADD W9, W9, W10
+                    emit_str_gpr(code, 9, in.rd);
+                    break;
+                case PpcOpcode::SUBF:
+                    emit_ldr_gpr(code, 9, in.rb);
+                    emit_ldr_gpr(code, 10, in.ra);
+                    emit_u32(code, 0x4B0A0129u); // SUB W9, W9, W10
+                    emit_str_gpr(code, 9, in.rd);
+                    break;
+                case PpcOpcode::MULLW:
+                    emit_ldr_gpr(code, 9, in.ra);
+                    emit_ldr_gpr(code, 10, in.rb);
+                    emit_u32(code, 0x1B0A7D29u); // MUL W9, W9, W10
+                    emit_str_gpr(code, 9, in.rd);
+                    break;
+                case PpcOpcode::MULLI:
                     emit_ldr_gpr(code, 9, in.ra);
                     emit_mov_imm32(code, 10, static_cast<uint32_t>(in.simm));
-                    emit_u32(code, 0x0B0A0129u); // ADD W9, W9, W10
-                }
-                emit_str_gpr(code, 9, in.rd);
-                break;
-            case PpcOpcode::ADDIS:
-                if (in.ra == 0) {
-                    emit_mov_imm32(code, 9, in.uimm << 16);
-                } else {
+                    emit_u32(code, 0x1B0A7D29u); // MUL W9, W9, W10
+                    emit_str_gpr(code, 9, in.rd);
+                    break;
+                case PpcOpcode::NEG:
                     emit_ldr_gpr(code, 9, in.ra);
-                    emit_mov_imm32(code, 10, in.uimm << 16);
-                    emit_u32(code, 0x0B0A0129u); // ADD W9, W9, W10
-                }
-                emit_str_gpr(code, 9, in.rd);
-                break;
-            case PpcOpcode::ADD:
-                emit_ldr_gpr(code, 9, in.ra);
-                emit_ldr_gpr(code, 10, in.rb);
-                emit_u32(code, 0x0B0A0129u); // ADD W9, W9, W10
-                emit_str_gpr(code, 9, in.rd);
-                break;
-            case PpcOpcode::SUBF:
-                emit_ldr_gpr(code, 9, in.rb);
-                emit_ldr_gpr(code, 10, in.ra);
-                emit_u32(code, 0x4B0A0129u); // SUB W9, W9, W10
-                emit_str_gpr(code, 9, in.rd);
-                break;
-            case PpcOpcode::MULLW:
-                emit_ldr_gpr(code, 9, in.ra);
-                emit_ldr_gpr(code, 10, in.rb);
-                emit_u32(code, 0x1B0A7D29u); // MUL W9, W9, W10
-                emit_str_gpr(code, 9, in.rd);
-                break;
-            case PpcOpcode::OR:
-                emit_ldr_gpr(code, 9, in.rd);
-                emit_ldr_gpr(code, 10, in.rb);
-                emit_u32(code, 0x2A0A0129u); // ORR W9, W9, W10
-                emit_str_gpr(code, 9, in.ra);
-                break;
-            case PpcOpcode::XOR:
-                emit_ldr_gpr(code, 9, in.rd);
-                emit_ldr_gpr(code, 10, in.rb);
-                emit_u32(code, 0x4A0A0129u); // EOR W9, W9, W10
-                emit_str_gpr(code, 9, in.ra);
-                break;
-            case PpcOpcode::AND:
-                emit_ldr_gpr(code, 9, in.rd);
-                emit_ldr_gpr(code, 10, in.rb);
-                emit_u32(code, 0x0A0A0129u); // AND W9, W9, W10
-                emit_str_gpr(code, 9, in.ra);
-                break;
-            case PpcOpcode::ORI:
-                if (!(in.rd == 0 && in.ra == 0 && in.uimm == 0)) {
+                    emit_u32(code, 0x4B0903E9u); // NEG W9, W9 (SUB W9, WZR, W9)
+                    emit_str_gpr(code, 9, in.rd);
+                    break;
+                case PpcOpcode::OR:
                     emit_ldr_gpr(code, 9, in.rd);
-                    emit_mov_imm32(code, 10, in.uimm);
-                    emit_u32(code, 0x2A0A0129u); // ORR W9, W9, W10
+                    if (in.rd != in.rb) {
+                        emit_ldr_gpr(code, 10, in.rb);
+                        emit_u32(code, 0x2A0A0129u); // ORR W9, W9, W10
+                    }
                     emit_str_gpr(code, 9, in.ra);
+                    break;
+                case PpcOpcode::ORC:
+                    emit_ldr_gpr(code, 9, in.rd);
+                    emit_ldr_gpr(code, 10, in.rb);
+                    emit_u32(code, 0x2A2A0129u); // ORN W9, W9, W10
+                    emit_str_gpr(code, 9, in.ra);
+                    break;
+                case PpcOpcode::XOR:
+                    emit_ldr_gpr(code, 9, in.rd);
+                    emit_ldr_gpr(code, 10, in.rb);
+                    emit_u32(code, 0x4A0A0129u); // EOR W9, W9, W10
+                    emit_str_gpr(code, 9, in.ra);
+                    break;
+                case PpcOpcode::AND:
+                    emit_ldr_gpr(code, 9, in.rd);
+                    if (in.rd != in.rb) {
+                        emit_ldr_gpr(code, 10, in.rb);
+                        emit_u32(code, 0x0A0A0129u); // AND W9, W9, W10
+                    }
+                    emit_str_gpr(code, 9, in.ra);
+                    break;
+                case PpcOpcode::ANDC:
+                    emit_ldr_gpr(code, 9, in.rd);
+                    emit_ldr_gpr(code, 10, in.rb);
+                    emit_u32(code, 0x0A2A0129u); // BIC W9, W9, W10
+                    emit_str_gpr(code, 9, in.ra);
+                    break;
+                case PpcOpcode::NOR:
+                    emit_ldr_gpr(code, 9, in.rd);
+                    if (in.rd != in.rb) {
+                        emit_ldr_gpr(code, 10, in.rb);
+                        emit_u32(code, 0x2A0A0129u); // ORR W9, W9, W10
+                    }
+                    emit_u32(code, 0x2A2903E9u); // MVN W9, W9 (ORN W9, WZR, W9)
+                    emit_str_gpr(code, 9, in.ra);
+                    break;
+                case PpcOpcode::ORI:
+                    if (!(in.rd == 0 && in.ra == 0 && in.uimm == 0)) {
+                        emit_ldr_gpr(code, 9, in.rd);
+                        if (in.uimm != 0) {
+                            emit_mov_imm32(code, 10, in.uimm);
+                            emit_u32(code, 0x2A0A0129u); // ORR W9, W9, W10
+                        }
+                        emit_str_gpr(code, 9, in.ra);
+                    }
+                    break;
+                case PpcOpcode::ORIS:
+                    emit_ldr_gpr(code, 9, in.rd);
+                    if (in.uimm != 0) {
+                        emit_mov_imm32(code, 10, in.uimm << 16);
+                        emit_u32(code, 0x2A0A0129u); // ORR W9, W9, W10
+                    }
+                    emit_str_gpr(code, 9, in.ra);
+                    break;
+                case PpcOpcode::XORI:
+                    emit_ldr_gpr(code, 9, in.rd);
+                    if (in.uimm != 0) {
+                        emit_mov_imm32(code, 10, in.uimm);
+                        emit_u32(code, 0x4A0A0129u); // EOR W9, W9, W10
+                    }
+                    emit_str_gpr(code, 9, in.ra);
+                    break;
+                case PpcOpcode::XORIS:
+                    emit_ldr_gpr(code, 9, in.rd);
+                    if (in.uimm != 0) {
+                        emit_mov_imm32(code, 10, in.uimm << 16);
+                        emit_u32(code, 0x4A0A0129u); // EOR W9, W9, W10
+                    }
+                    emit_str_gpr(code, 9, in.ra);
+                    break;
+                case PpcOpcode::EXTSB:
+                    emit_ldr_gpr(code, 9, in.rd);
+                    emit_u32(code, 0x13001D29u); // SXTB W9, W9
+                    emit_str_gpr(code, 9, in.ra);
+                    break;
+                case PpcOpcode::EXTSH:
+                    emit_ldr_gpr(code, 9, in.rd);
+                    emit_u32(code, 0x13003D29u); // SXTH W9, W9
+                    emit_str_gpr(code, 9, in.ra);
+                    break;
+                case PpcOpcode::CNTLZW:
+                    emit_ldr_gpr(code, 9, in.rd);
+                    emit_u32(code, 0x5AC01129u); // CLZ W9, W9
+                    emit_str_gpr(code, 9, in.ra);
+                    break;
+                case PpcOpcode::RLWINM: {
+                    emit_ldr_gpr(code, 9, in.rd);
+                    const uint32_t sh = in.sh & 31u;
+                    if (sh != 0u) {
+                        const uint32_t ror_amt = 32u - sh;
+                        // EXTR W9, W9, W9, #ror_amt  (ROR W9, W9, #ror_amt)
+                        emit_u32(code, 0x13890129u | (ror_amt << 10));
+                    }
+                    const uint32_t mask = ppc_mask_only(in.mb, in.me);
+                    if (mask != 0xFFFFFFFFu) {
+                        emit_mov_imm32(code, 10, mask);
+                        emit_u32(code, 0x0A0A0129u); // AND W9, W9, W10
+                    }
+                    emit_str_gpr(code, 9, in.ra);
+                    break;
                 }
-                break;
-            default:
-                return;
+                case PpcOpcode::MFSPR:
+                    emit_ldr_ctx32(code, 9, (in.spr == 8u) ? OFF_LR : OFF_CTR);
+                    emit_str_gpr(code, 9, in.rd);
+                    break;
+                case PpcOpcode::MTSPR:
+                    emit_ldr_gpr(code, 9, in.rd);
+                    emit_str_ctx32(code, 9, (in.spr == 8u) ? OFF_LR : OFF_CTR);
+                    break;
+                case PpcOpcode::LWZ:
+                case PpcOpcode::LWZU:
+                case PpcOpcode::LWZX:
+                    emit_fastmem_ea_and_lookup(in.ra, in.op == PpcOpcode::LWZX, in.rb, in.simm, 4u, done_k);
+                    emit_u32(code, 0xB86B698Du); // LDR W13, [X12, X11]
+                    emit_u32(code, 0x5AC009ADu); // REV W13, W13
+                    emit_str_gpr(code, 13, in.rd);
+                    if (in.op == PpcOpcode::LWZU && in.ra != 0) emit_str_gpr(code, 9, in.ra);
+                    break;
+                case PpcOpcode::STW:
+                case PpcOpcode::STWU:
+                case PpcOpcode::STWX:
+                    emit_fastmem_ea_and_lookup(in.ra, in.op == PpcOpcode::STWX, in.rb, in.simm, 4u, done_k);
+                    emit_ldr_gpr(code, 13, in.rd);
+                    emit_u32(code, 0x5AC009ADu); // REV W13, W13
+                    emit_u32(code, 0xB82B698Du); // STR W13, [X12, X11]
+                    if (in.op == PpcOpcode::STWU && in.ra != 0) emit_str_gpr(code, 9, in.ra);
+                    break;
+                case PpcOpcode::LBZ:
+                case PpcOpcode::LBZU:
+                case PpcOpcode::LBZX:
+                    emit_fastmem_ea_and_lookup(in.ra, in.op == PpcOpcode::LBZX, in.rb, in.simm, 1u, done_k);
+                    emit_u32(code, 0x386B698Du); // LDRB W13, [X12, X11]
+                    emit_str_gpr(code, 13, in.rd);
+                    if (in.op == PpcOpcode::LBZU && in.ra != 0) emit_str_gpr(code, 9, in.ra);
+                    break;
+                case PpcOpcode::STB:
+                case PpcOpcode::STBU:
+                case PpcOpcode::STBX:
+                    emit_fastmem_ea_and_lookup(in.ra, in.op == PpcOpcode::STBX, in.rb, in.simm, 1u, done_k);
+                    emit_ldr_gpr(code, 13, in.rd);
+                    emit_u32(code, 0x382B698Du); // STRB W13, [X12, X11]
+                    if (in.op == PpcOpcode::STBU && in.ra != 0) emit_str_gpr(code, 9, in.ra);
+                    break;
+                case PpcOpcode::LHZ:
+                case PpcOpcode::LHZX:
+                    emit_fastmem_ea_and_lookup(in.ra, in.op == PpcOpcode::LHZX, in.rb, in.simm, 2u, done_k);
+                    emit_u32(code, 0x786B698Du); // LDRH W13, [X12, X11]
+                    emit_u32(code, 0x5AC005ADu); // REV16 W13, W13
+                    emit_u32(code, 0x53003DADu); // UXTH W13, W13 (UBFM W13, W13, #0, #15)
+                    emit_str_gpr(code, 13, in.rd);
+                    break;
+                case PpcOpcode::STH:
+                case PpcOpcode::STHX:
+                    emit_fastmem_ea_and_lookup(in.ra, in.op == PpcOpcode::STHX, in.rb, in.simm, 2u, done_k);
+                    emit_ldr_gpr(code, 13, in.rd);
+                    emit_u32(code, 0x5AC005ADu); // REV16 W13, W13
+                    emit_u32(code, 0x782B698Du); // STRH W13, [X12, X11]
+                    break;
+                default:
+                    break;
+            }
         }
-    }
-    emit_u32(code, 0xD65F03C0u); // RET
 
-    const size_t bytes = code.size() * sizeof(uint32_t);
-    if (!code_slab_) {
-        code_slab_size_ = 4u * 1024u * 1024u; // 4 MiB AOT slab
-        void* mem = mmap(nullptr, code_slab_size_, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (mem == MAP_FAILED) return;
-        code_slab_ = mem;
-        code_slab_used_ = 0;
-    }
-    if (code_slab_used_ + bytes > code_slab_size_) return;
+        // Normal block exit: return len in W0
+        emit_mov_imm32(code, 0, static_cast<uint32_t>(len));
+        emit_u32(code, 0xD65F03C0u); // RET
 
-    auto* dst = static_cast<uint8_t*>(code_slab_) + code_slab_used_;
-    std::memcpy(dst, code.data(), bytes);
-    code_slab_used_ += (bytes + 15u) & ~15u;
-    fn.arm64_entry = dst;
-    report_.native_arm64_blocks++;
-    report_.used_native_arm64_codegen = true;
+        // Emit deduplicated bailout stubs for any fastmem checks
+        uint32_t last_done = UINT32_MAX;
+        size_t last_stub_idx = 0;
+        for (const auto& p : patches) {
+            size_t stub_idx = last_stub_idx;
+            if (p.done_count != last_done) {
+                stub_idx = code.size();
+                emit_mov_imm32(code, 0, p.done_count);
+                emit_u32(code, 0xD65F03C0u); // RET
+                last_done = p.done_count;
+                last_stub_idx = stub_idx;
+            }
+            const int32_t rel = static_cast<int32_t>(stub_idx) - static_cast<int32_t>(p.br_idx);
+            const uint32_t imm19 = (static_cast<uint32_t>(rel) & 0x7FFFFu) << 5;
+            if (p.is_cbz) {
+                code[p.br_idx] = 0xB400000Cu | imm19; // CBZ X12, stub
+            } else {
+                code[p.br_idx] = 0x54000008u | imm19; // B.HI stub
+            }
+        }
+
+        const size_t bytes = code.size() * sizeof(uint32_t);
+        if (slab.used + bytes > slab.size) {
+            break; // Slab full; remaining blocks use O(1) flat interpreter
+        }
+
+        auto* dst = static_cast<uint8_t*>(slab.ptr) + slab.used;
+        std::memcpy(dst, code.data(), bytes);
+        slab.used += (bytes + 15u) & ~15u;
+        arm64_entries[i] = dst;
+        flags[i] = 2u;
+        report_.native_arm64_blocks++;
+        report_.used_native_arm64_codegen = true;
+
+        i += len;
+    }
+
+    if (slab.used > 0) {
+        mprotect(slab.ptr, slab.size, PROT_READ | PROT_EXEC);
+        __builtin___clear_cache(static_cast<char*>(slab.ptr),
+                                static_cast<char*>(slab.ptr) + slab.used);
+        code_slabs_.push_back(slab);
+    } else {
+        munmap(slab.ptr, slab.size);
+    }
 #else
-    (void)fn;
+    (void)base; (void)end; (void)insns; (void)flags; (void)arm64_entries; (void)slab_bytes;
 #endif
 }
 
 AotCompilationReport PpcAotEngine::compile_module(const RpxModule& mod, const PpcProgramCfg& cfg) {
     const auto t0 = std::chrono::steady_clock::now();
-    release_code_slab();
+    release_code_slabs();
     funcs_.clear();
     func_by_addr_.clear();
     imports_by_addr_.clear();
@@ -213,6 +528,8 @@ AotCompilationReport PpcAotEngine::compile_module(const RpxModule& mod, const Pp
     flat_end_ = 0;
     flat_insns_.clear();
     flat_flags_.clear();
+    flat_arm64_entries_.clear();
+    rpl_segments_.clear();
     min_import_va_ = UINT32_MAX;
     max_import_va_ = 0;
     null_bctrl_recoveries_ = 0;
@@ -247,7 +564,6 @@ AotCompilationReport PpcAotEngine::compile_module(const RpxModule& mod, const Pp
             }
         }
         report_.instructions_compiled += cf.insns.size();
-        try_emit_arm64_leaf(cf);
 
         if (cf.start_addr < cf.end_addr && cf.start_addr >= 0x02000000u && cf.end_addr <= 0x10000000u) {
             min_code = std::min(min_code, cf.start_addr);
@@ -274,25 +590,17 @@ AotCompilationReport PpcAotEngine::compile_module(const RpxModule& mod, const Pp
                     flat_flags_[slot] = 1u;
                 }
             }
-            if (cf.arm64_entry != nullptr && cf.start_addr >= flat_base_ && cf.start_addr < flat_end_) {
-                flat_flags_[static_cast<size_t>((cf.start_addr - flat_base_) >> 2)] = 2u;
-            }
         }
+        // Emit native ARM64 basic blocks with inline fastmem (32 MiB slab on Android ARM64)
+        emit_arm64_blocks_for_flat(flat_base_, flat_end_, flat_insns_, flat_flags_,
+                                   flat_arm64_entries_, 32u * 1024u * 1024u);
     }
-
-#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
-    if (code_slab_ && code_slab_used_ > 0) {
-        mprotect(code_slab_, code_slab_size_, PROT_READ | PROT_EXEC);
-        __builtin___clear_cache(static_cast<char*>(code_slab_),
-                                static_cast<char*>(code_slab_) + code_slab_used_);
-    }
-#endif
 
     report_.functions_compiled = funcs_.size();
     const auto t1 = std::chrono::steady_clock::now();
     report_.compile_time_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-    // Keep functions sorted by start_addr for fallback binary search (e.g. dynamic RPLs outside flat_base_)
+    // Keep functions sorted by start_addr for fallback binary search (e.g. dynamically generated code)
     std::sort(funcs_.begin(), funcs_.end(),
               [](const CompiledFunc& a, const CompiledFunc& b) { return a.start_addr < b.start_addr; });
     func_by_addr_.clear();
@@ -320,6 +628,10 @@ void PpcAotEngine::append_module(const RpxModule& mod, const PpcProgramCfg& cfg)
             }
         }
     }
+    uint32_t min_code = UINT32_MAX;
+    uint32_t max_code = 0;
+    const size_t start_idx = funcs_.size();
+    funcs_.reserve(funcs_.size() + cfg.functions.size());
     for (const auto& src_fn : cfg.functions) {
         CompiledFunc cf;
         cf.start_addr = src_fn.start_addr;
@@ -328,8 +640,38 @@ void PpcAotEngine::append_module(const RpxModule& mod, const PpcProgramCfg& cfg)
         for (size_t i = 0; i < cf.insns.size(); ++i) {
             cf.addr_to_index[cf.insns[i].addr] = i;
         }
+        if (cf.start_addr < cf.end_addr) {
+            min_code = std::min(min_code, cf.start_addr);
+            max_code = std::max(max_code, cf.end_addr);
+        }
         funcs_.push_back(std::move(cf));
     }
+
+    // Build an O(1) flat segment for this dynamic .rpl module (eliminates O(log N) binary search in Unity C# / MK8 RPLs!)
+    if (min_code < max_code && (max_code - min_code) <= (64u * 1024u * 1024u)) {
+        FlatSegment seg;
+        seg.base = min_code;
+        seg.end = max_code;
+        const size_t n_slots = static_cast<size_t>((seg.end - seg.base) >> 2);
+        seg.insns.resize(n_slots);
+        seg.flags.assign(n_slots, 0u);
+        for (size_t fi = start_idx; fi < funcs_.size(); ++fi) {
+            for (const auto& in : funcs_[fi].insns) {
+                if (in.addr >= seg.base && in.addr < seg.end) {
+                    const size_t slot = static_cast<size_t>((in.addr - seg.base) >> 2);
+                    seg.insns[slot] = in;
+                    seg.flags[slot] = 1u;
+                }
+            }
+        }
+        // Emit native ARM64 basic blocks for this RPL too (up to 4 MiB per RPL, capped at 16 slabs total)
+        if (code_slabs_.size() < 16u) {
+            emit_arm64_blocks_for_flat(seg.base, seg.end, seg.insns, seg.flags,
+                                       seg.arm64_entries, 4u * 1024u * 1024u);
+        }
+        rpl_segments_.push_back(std::move(seg));
+    }
+
     std::sort(funcs_.begin(), funcs_.end(),
               [](const CompiledFunc& a, const CompiledFunc& b) { return a.start_addr < b.start_addr; });
     func_by_addr_.clear();
@@ -1091,10 +1433,12 @@ void PpcAotEngine::exec_single(const PpcInsn& in, PpcCpuState& ctx, GuestMemory&
         case PpcOpcode::B:
             if (in.lk) {
                 ctx.lr = in.addr + 4;
-                if (auto imp_it = imports_by_addr_.find(in.branch_target); imp_it != imports_by_addr_.end()) {
-                    os.call_hle(imp_it->second.module_name, imp_it->second.symbol_name, ctx, mem);
-                    next_pc = in.addr + 4;
-                    return;
+                if (in.branch_target >= min_import_va_ && in.branch_target <= max_import_va_) {
+                    if (auto imp_it = imports_by_addr_.find(in.branch_target); imp_it != imports_by_addr_.end()) {
+                        os.call_hle(imp_it->second.module_name, imp_it->second.symbol_name, ctx, mem);
+                        next_pc = in.addr + 4;
+                        return;
+                    }
                 }
             }
             next_pc = in.branch_target;
@@ -1172,9 +1516,13 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
     uint32_t slice_steps = 0;
     const PpcInsn* flat_insns_ptr = flat_insns_.data();
     const uint8_t* flat_flags_ptr = flat_flags_.data();
+    void* const* flat_arm64_ptr = flat_arm64_entries_.data();
+    uint8_t* const* page_tbl = mem.page_table();
+    size_t last_rpl_seg = 0;
+    using NativeBlockFn = uint32_t (*)(PpcCpuState*, uint8_t* const*);
 
     while (steps < max_steps) {
-        if ((steps & 255u) == 0 && stop_flag && stop_flag->load(std::memory_order_relaxed)) {
+        if ((steps & 4095u) == 0 && stop_flag && stop_flag->load(std::memory_order_relaxed)) {
             ctx.halted = true;
             return VoidResult::ok();
         }
@@ -1200,7 +1548,7 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
 
         const uint32_t pc = ctx.pc;
 
-        // Ultra-fast O(1) flat path for 99.9% of main .text instructions (zero hash/binary searches!)
+        // Ultra-fast O(1) flat path for main .text instructions (zero hash/binary searches!)
         if (pc >= flat_base_ && pc < flat_end_) [[likely]] {
             const size_t slot = static_cast<size_t>((pc - flat_base_) >> 2);
             const uint8_t flag = flat_flags_ptr[slot];
@@ -1214,19 +1562,74 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
                 slice_steps++;
                 continue;
             } else if (flag == 2u) {
-                auto fn_it = func_by_addr_.find(pc);
-                if (fn_it != func_by_addr_.end()) {
-                    const CompiledFunc& cf = funcs_[fn_it->second];
-                    if (cf.arm64_entry != nullptr) {
-                        using NativeLeafFn = void (*)(PpcCpuState*);
-                        auto native_fn = reinterpret_cast<NativeLeafFn>(cf.arm64_entry);
-                        native_fn(&ctx);
-                        ctx.instructions_executed += cf.insns.size();
-                        steps += cf.insns.size();
-                        slice_steps += static_cast<uint32_t>(cf.insns.size());
-                        ctx.pc = ctx.lr;
+                auto native_fn = reinterpret_cast<NativeBlockFn>(flat_arm64_ptr[slot]);
+                const uint32_t ran = native_fn(&ctx, page_tbl);
+                if (ran > 0u) {
+                    ctx.pc = pc + (ran << 2);
+                    ctx.instructions_executed += ran;
+                    steps += ran;
+                    slice_steps += ran;
+                    continue;
+                }
+                // Immediate bailout on first instruction (e.g. unmapped/page-crossing fastmem): fall through to exact C++ path
+                uint32_t next_pc = pc + 4;
+                bool returned = false;
+                exec_single(flat_insns_ptr[slot], ctx, mem, os, next_pc, returned);
+                ctx.pc = next_pc;
+                ctx.instructions_executed++;
+                steps++;
+                slice_steps++;
+                continue;
+            }
+        }
+
+        // Fast O(1) MRU flat segment lookup for dynamically loaded .rpl modules (Unity C# assemblies, MK8 RPLs, etc.)
+        if (!rpl_segments_.empty()) {
+            const size_t seg_count = rpl_segments_.size();
+            size_t hit_idx = seg_count;
+            if (last_rpl_seg < seg_count &&
+                pc >= rpl_segments_[last_rpl_seg].base && pc < rpl_segments_[last_rpl_seg].end) {
+                hit_idx = last_rpl_seg;
+            } else {
+                for (size_t si = 0; si < seg_count; ++si) {
+                    if (pc >= rpl_segments_[si].base && pc < rpl_segments_[si].end) {
+                        hit_idx = si;
+                        last_rpl_seg = si;
+                        break;
+                    }
+                }
+            }
+            if (hit_idx < seg_count) {
+                const auto& seg = rpl_segments_[hit_idx];
+                const size_t slot = static_cast<size_t>((pc - seg.base) >> 2);
+                const uint8_t flag = seg.flags[slot];
+                if (flag == 1u) {
+                    uint32_t next_pc = pc + 4;
+                    bool returned = false;
+                    exec_single(seg.insns[slot], ctx, mem, os, next_pc, returned);
+                    ctx.pc = next_pc;
+                    ctx.instructions_executed++;
+                    steps++;
+                    slice_steps++;
+                    continue;
+                } else if (flag == 2u) {
+                    auto native_fn = reinterpret_cast<NativeBlockFn>(seg.arm64_entries[slot]);
+                    const uint32_t ran = native_fn(&ctx, page_tbl);
+                    if (ran > 0u) {
+                        ctx.pc = pc + (ran << 2);
+                        ctx.instructions_executed += ran;
+                        steps += ran;
+                        slice_steps += ran;
                         continue;
                     }
+                    uint32_t next_pc = pc + 4;
+                    bool returned = false;
+                    exec_single(seg.insns[slot], ctx, mem, os, next_pc, returned);
+                    ctx.pc = next_pc;
+                    ctx.instructions_executed++;
+                    steps++;
+                    slice_steps++;
+                    continue;
                 }
             }
         }
@@ -1236,6 +1639,8 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
             if (auto imp_it = imports_by_addr_.find(pc); imp_it != imports_by_addr_.end()) {
                 os.call_hle(imp_it->second.module_name, imp_it->second.symbol_name, ctx, mem);
                 ctx.pc = ctx.lr;
+                steps++;
+                slice_steps++;
                 continue;
             }
         }
@@ -1305,47 +1710,60 @@ VoidResult PpcAotEngine::execute(uint32_t entry_addr, PpcCpuState& ctx, GuestMem
 
 void PpcAotEngine::execute_callback(uint32_t entry_addr, PpcCpuState& sub_ctx, GuestMemory& mem, CafeOsRuntime& os,
                                     uint64_t max_steps, const std::atomic<bool>* stop_flag) {
+    if (in_callback_) return;
+    in_callback_ = true;
     sub_ctx.pc = entry_addr;
     sub_ctx.lr = RETURN_SENTINEL_LR;
     sub_ctx.halted = false;
     uint64_t steps = 0;
+    const PpcInsn* flat_insns_ptr = flat_insns_.data();
+    const uint8_t* flat_flags_ptr = flat_flags_.data();
     while (steps < max_steps && !sub_ctx.halted && sub_ctx.pc != RETURN_SENTINEL_LR) {
-        if (stop_flag && stop_flag->load(std::memory_order_relaxed)) break;
-        if (auto imp_it = imports_by_addr_.find(sub_ctx.pc); imp_it != imports_by_addr_.end()) {
-            os.call_hle(imp_it->second.module_name, imp_it->second.symbol_name, sub_ctx, mem);
-            sub_ctx.pc = sub_ctx.lr;
-            continue;
+        if ((steps & 4095u) == 0 && stop_flag && stop_flag->load(std::memory_order_relaxed)) break;
+        const uint32_t pc = sub_ctx.pc;
+        if (pc >= flat_base_ && pc < flat_end_) [[likely]] {
+            const size_t slot = static_cast<size_t>((pc - flat_base_) >> 2);
+            if (flat_flags_ptr[slot] != 0u) [[likely]] {
+                uint32_t next_pc = pc + 4;
+                bool returned = false;
+                exec_single(flat_insns_ptr[slot], sub_ctx, mem, os, next_pc, returned);
+                sub_ctx.pc = next_pc;
+                steps++;
+                continue;
+            }
         }
-        if (sub_ctx.pc == 0 || sub_ctx.pc < 0x01000000u) break;
+        if (pc >= min_import_va_ && pc <= max_import_va_) {
+            if (auto imp_it = imports_by_addr_.find(pc); imp_it != imports_by_addr_.end()) {
+                os.call_hle(imp_it->second.module_name, imp_it->second.symbol_name, sub_ctx, mem);
+                sub_ctx.pc = sub_ctx.lr;
+                steps++;
+                continue;
+            }
+        }
+        if (pc == 0 || pc < 0x01000000u) break;
         PpcInsn in{};
         bool found = false;
-        if (!funcs_.empty()) {
-            auto it = std::upper_bound(funcs_.begin(), funcs_.end(), sub_ctx.pc,
-                                       [](uint32_t pc_val, const CompiledFunc& f) { return pc_val < f.start_addr; });
-            if (it != funcs_.begin()) {
-                --it;
-                if (sub_ctx.pc >= it->start_addr && sub_ctx.pc < it->end_addr) {
-                    const size_t direct_idx = static_cast<size_t>((sub_ctx.pc - it->start_addr) >> 2);
-                    if (direct_idx < it->insns.size() && it->insns[direct_idx].addr == sub_ctx.pc) {
-                        in = it->insns[direct_idx];
-                        found = true;
-                    } else if (auto idx_it = it->addr_to_index.find(sub_ctx.pc); idx_it != it->addr_to_index.end()) {
-                        in = it->insns[idx_it->second];
-                        found = true;
-                    }
+        for (const auto& seg : rpl_segments_) {
+            if (pc >= seg.base && pc < seg.end) {
+                const size_t slot = static_cast<size_t>((pc - seg.base) >> 2);
+                if (seg.flags[slot] != 0u) {
+                    in = seg.insns[slot];
+                    found = true;
                 }
+                break;
             }
         }
         if (!found) {
-            if (!mem.translate(sub_ctx.pc, 4)) break;
-            in = decode_ppc(mem.read32(sub_ctx.pc), sub_ctx.pc);
+            if (!mem.translate(pc, 4)) break;
+            in = decode_ppc(mem.read32(pc), pc);
         }
-        uint32_t next_pc = sub_ctx.pc + 4;
+        uint32_t next_pc = pc + 4;
         bool returned = false;
         exec_single(in, sub_ctx, mem, os, next_pc, returned);
         sub_ctx.pc = next_pc;
         steps++;
     }
+    in_callback_ = false;
 }
 
 } // namespace unative

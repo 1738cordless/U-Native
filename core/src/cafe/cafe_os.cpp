@@ -174,7 +174,7 @@ uint32_t gx2_format_bpp(uint32_t fmt) {
 
 CafeOsRuntime::CafeOsRuntime() {
     heaps_[MEM1_HEAP_HANDLE] = GuestHeap{0xF4000040u, 0xF6000000u, 0xF4000040u, 0xF6000000u, {}, {}, {}};
-    heaps_[MEM2_HEAP_HANDLE] = GuestHeap{0x18010000u, 0x48000000u, 0x18010000u, 0x48000000u, {}, {}, {}};
+    heaps_[MEM2_HEAP_HANDLE] = GuestHeap{0x18010000u, 0x4F000000u, 0x18010000u, 0x4F000000u, {}, {}, {}};
     heaps_[FG_HEAP_HANDLE]   = GuestHeap{0xE0100000u, 0xE4000000u, 0xE0100000u, 0xE4000000u, {}, {}, {}};
     register_coreinit();
     register_vpad();
@@ -323,10 +323,25 @@ uint32_t CafeOsRuntime::heap_allocatable(uint32_t handle, uint32_t align) {
 
 void CafeOsRuntime::set_vpad_input(const VpadInputState& input) {
     std::lock_guard<std::mutex> lock(input_mutex_);
+    // Synthesize Wii U VPAD stick-emulation button bits so menus & games reading stick-as-dpad work seamlessly
+    uint32_t held = input.buttons_held;
+    if (input.left_stick_x < -0.5f)  held |= 0x40000000u; // VPAD_STICK_L_EMULATION_LEFT
+    if (input.left_stick_x >  0.5f)  held |= 0x20000000u; // VPAD_STICK_L_EMULATION_RIGHT
+    if (input.left_stick_y >  0.5f)  held |= 0x10000000u; // VPAD_STICK_L_EMULATION_UP
+    if (input.left_stick_y < -0.5f)  held |= 0x08000000u; // VPAD_STICK_L_EMULATION_DOWN
+    if (input.right_stick_x < -0.5f) held |= 0x04000000u; // VPAD_STICK_R_EMULATION_LEFT
+    if (input.right_stick_x >  0.5f) held |= 0x02000000u; // VPAD_STICK_R_EMULATION_RIGHT
+    if (input.right_stick_y >  0.5f) held |= 0x01000000u; // VPAD_STICK_R_EMULATION_UP
+    if (input.right_stick_y < -0.5f) held |= 0x00800000u; // VPAD_STICK_R_EMULATION_DOWN
+
+    // Accumulate rising/falling edges so quick taps between frames are NEVER lost, and VPADRead consumes them once
+    const uint32_t acc_trig = vpad_.buttons_triggered | (held & ~prev_buttons_);
+    const uint32_t acc_rel  = vpad_.buttons_released  | (prev_buttons_ & ~held);
     vpad_ = input;
-    vpad_.buttons_triggered = input.buttons_held & ~prev_buttons_;
-    vpad_.buttons_released = prev_buttons_ & ~input.buttons_held;
-    prev_buttons_ = input.buttons_held;
+    vpad_.buttons_held = held;
+    vpad_.buttons_triggered = acc_trig;
+    vpad_.buttons_released = acc_rel;
+    prev_buttons_ = held;
 }
 
 bool CafeOsRuntime::has_fatal_error() const {
@@ -677,7 +692,7 @@ void CafeOsRuntime::register_coreinit() {
         const uint32_t dst = ctx.gpr[3];
         const uint8_t val = static_cast<uint8_t>(ctx.gpr[4] & 0xFFu);
         const uint32_t size = ctx.gpr[5];
-        if (size > 0) {
+        if (dst != 0 && size > 0 && size <= 0x20000000u) {
             if (uint8_t* dp = mem.translate(dst, size)) {
                 std::memset(dp, val, size);
             } else {
@@ -690,7 +705,7 @@ void CafeOsRuntime::register_coreinit() {
         const uint32_t dst = ctx.gpr[3];
         const uint32_t src = ctx.gpr[4];
         const uint32_t size = ctx.gpr[5];
-        if (size > 0) {
+        if (dst != 0 && src != 0 && size > 0 && size <= 0x20000000u) {
             uint8_t* dp = mem.translate(dst, size);
             const uint8_t* sp = mem.translate(src, size);
             if (dp && sp) {
@@ -707,7 +722,7 @@ void CafeOsRuntime::register_coreinit() {
     handlers_["coreinit::DCZeroRange"] = [](PpcCpuState& ctx, GuestMemory& mem) {
         const uint32_t dst = ctx.gpr[3];
         const uint32_t size = ctx.gpr[4];
-        if (size > 0) {
+        if (dst != 0 && size > 0 && size <= 0x20000000u) {
             if (uint8_t* dp = mem.translate(dst, size)) {
                 std::memset(dp, 0, size);
             } else {
@@ -1229,7 +1244,7 @@ void CafeOsRuntime::register_coreinit() {
             if (out_size) mem.write32(out_size, 32u * 1024u * 1024u);
         } else { // OS_MEM2
             if (out_addr) mem.write32(out_addr, GuestMemory::HEAP_BASE);
-            if (out_size) mem.write32(out_size, 768u * 1024u * 1024u);
+            if (out_size) mem.write32(out_size, 880u * 1024u * 1024u);
         }
         ctx.gpr[3] = 0;
     };
@@ -1982,6 +1997,11 @@ void CafeOsRuntime::register_vpad() {
         {
             std::lock_guard<std::mutex> lock(input_mutex_);
             snap = vpad_;
+            vpad_.buttons_triggered = 0;
+            vpad_.buttons_released = 0;
+        }
+        if (uint8_t* p = mem.translate(buf_ptr, 0xAC)) {
+            std::memset(p, 0, 0xAC);
         }
         mem.write32(buf_ptr + 0x00, snap.buttons_held);
         mem.write32(buf_ptr + 0x04, snap.buttons_triggered);
@@ -1996,10 +2016,14 @@ void CafeOsRuntime::register_vpad() {
         mem.write_f32(buf_ptr + 0x34, snap.gyro_x);
         mem.write_f32(buf_ptr + 0x38, snap.gyro_y);
         mem.write_f32(buf_ptr + 0x3C, snap.gyro_z);
-        mem.write16(buf_ptr + 0x54, snap.touch_x);
-        mem.write16(buf_ptr + 0x56, snap.touch_y);
-        mem.write16(buf_ptr + 0x58, snap.touch_active ? 1u : 0u);
-        mem.write16(buf_ptr + 0x5A, 0u);
+        // Write normal + filtered touch points (tpNormal +0x54, tpFiltered1 +0x60, tpFiltered2 +0x6C)
+        for (uint32_t tp_off : {0x54u, 0x60u, 0x6Cu}) {
+            mem.write16(buf_ptr + tp_off + 0, snap.touch_x);
+            mem.write16(buf_ptr + tp_off + 2, snap.touch_y);
+            mem.write16(buf_ptr + tp_off + 4, snap.touch_active ? 1u : 0u);
+            mem.write16(buf_ptr + tp_off + 6, 0u); // validity = VALID
+        }
+        mem.write8(buf_ptr + 0x94, 6u); // Full battery (VPAD_BATTERY_LEVEL_6)
 
         if (err_ptr) mem.write32(err_ptr, 0);
         ctx.gpr[3] = 1;
@@ -2031,6 +2055,9 @@ void CafeOsRuntime::register_vpad() {
     handlers_["padscore::KPADGetMplsWorkSize"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 0x1000u; };
     handlers_["padscore::KPADSetMplsWorkarea"] = [](PpcCpuState&, GuestMemory&) {};
     handlers_["padscore::WPADSetAcceptConnection"] = [](PpcCpuState&, GuestMemory&) {};
+    handlers_["padscore::WPADControlMotor"] = [](PpcCpuState&, GuestMemory&) {};
+    handlers_["vpad::VPADControlMotor"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 0; };
+    handlers_["vpad::VPADStopMotor"] = [](PpcCpuState&, GuestMemory&) {};
     handlers_["erreula::ErrEulaSetVersion__3RplFi"] = [](PpcCpuState&, GuestMemory&) {};
     handlers_["erreula::ErrEulaCreate__3RplFPUcQ3_2nn7erreula10RegionTypeQ3_2nn7erreula8LangTypeP8FSClient"] =
         [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 1; };
@@ -2165,12 +2192,29 @@ void CafeOsRuntime::register_gx2() {
         ctx.gpr[4] = static_cast<uint32_t>(ts & 0xFFFFFFFFu);
     };
     handlers_["gx2::GX2GetRetiredTimeStamp"] = handlers_["gx2::GX2GetLastSubmittedTimeStamp"];
-    handlers_["gx2::GX2InitBlendControlReg"] = noop;
+    handlers_["gx2::GX2InitBlendControlReg"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+        // GX2InitBlendControlReg(reg, target, colorSrc, colorDst, colorComb, ...)
+        if (ctx.gpr[3]) {
+            const uint32_t packed = ((ctx.gpr[4] & 0xFFu) << 24) | ((ctx.gpr[7] & 0xFFu) << 16) |
+                                    ((ctx.gpr[6] & 0xFFu) << 8)  | (ctx.gpr[5] & 0xFFu);
+            mem.write32(ctx.gpr[3], packed);
+        }
+    };
     handlers_["gx2::GX2InitTargetChannelMasksReg"] = noop;
     handlers_["gx2::GX2InitDepthStencilControlReg"] = noop;
     handlers_["gx2::GX2InitPolygonControlReg"] = noop;
     handlers_["gx2::GX2InitPolygonOffsetReg"] = noop;
-    handlers_["gx2::GX2SetBlendControlReg"] = noop;
+    handlers_["gx2::GX2SetBlendControlReg"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        if (gx2_ && ctx.gpr[3]) {
+            const uint32_t packed = mem.read32(ctx.gpr[3]);
+            const uint32_t target = (packed >> 24) & 0xFFu;
+            const uint32_t comb   = (packed >> 16) & 0xFFu;
+            const uint32_t dst    = (packed >> 8)  & 0xFFu;
+            if (target == 0u) {
+                gx2_->set_additive_blend(dst == 1u && comb == 0u);
+            }
+        }
+    };
     handlers_["gx2::GX2SetDepthStencilControlReg"] = noop;
     handlers_["gx2::GX2SetPolygonOffsetReg"] = noop;
     handlers_["gx2::GX2SetTargetChannelMasksReg"] = noop;
@@ -2229,7 +2273,14 @@ void CafeOsRuntime::register_gx2() {
     handlers_["gx2::GX2SetDepthOnlyControl"] = noop;
     handlers_["gx2::GX2SetDepthStencilControl"] = noop;
     handlers_["gx2::GX2SetStencilMask"]      = noop;
-    handlers_["gx2::GX2SetBlendControl"]     = noop;
+    handlers_["gx2::GX2SetBlendControl"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        // GX2SetBlendControl(target, colorSrc, colorDst, colorComb, ...)
+        if (gx2_ && ctx.gpr[3] == 0u) {
+            const uint32_t color_dst  = ctx.gpr[5];
+            const uint32_t color_comb = ctx.gpr[6];
+            gx2_->set_additive_blend(color_dst == 1u && color_comb == 0u);
+        }
+    };
     handlers_["gx2::GX2SetBlendConstantColor"] = noop;
     handlers_["gx2::GX2SetAlphaToMask"]      = noop;
     handlers_["gx2::GX2SetColorControl"]     = noop;
@@ -2248,7 +2299,7 @@ void CafeOsRuntime::register_gx2() {
             const uint32_t prog = mem.read32(ctx.gpr[3] + 0xD4);
             if (prog && sz >= 8 && sz <= 0x100000u) {
                 if (const uint8_t* p = mem.translate(prog, sz)) {
-                    gx2_->bind_vertex_shader(std::span<const uint8_t>(p, sz));
+                    gx2_->bind_vertex_shader_va(prog, std::span<const uint8_t>(p, sz));
                 }
             }
         }
@@ -2259,7 +2310,7 @@ void CafeOsRuntime::register_gx2() {
             const uint32_t prog = mem.read32(ctx.gpr[3] + 0xA8);
             if (prog && sz >= 8 && sz <= 0x100000u) {
                 if (const uint8_t* p = mem.translate(prog, sz)) {
-                    gx2_->bind_pixel_shader(std::span<const uint8_t>(p, sz));
+                    gx2_->bind_pixel_shader_va(prog, std::span<const uint8_t>(p, sz));
                 }
             }
         }
@@ -2628,7 +2679,15 @@ void CafeOsRuntime::register_gx2() {
         if (has_other_runnable_threads()) yield_requested_ = true;
     };
     handlers_["gx2::GX2WaitForFlip"] = one;
-    handlers_["gx2::GX2Invalidate"] = noop;
+    handlers_["gx2::GX2Invalidate"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        if (gx2_) {
+            const uint32_t mode = ctx.gpr[3];
+            // Bump texture validation epoch on GX2_INVALIDATE_MODE_TEXTURE (0x02) or CPU_TEXTURE (0x40) or ALL (0)
+            if (mode == 0u || (mode & 0x42u) != 0u) {
+                gx2_->invalidate_textures();
+            }
+        }
+    };
     handlers_["gx2::GX2SampleTopGPUCycle"] = [](PpcCpuState& ctx, GuestMemory& mem) {
         if (ctx.gpr[3]) mem.write64(ctx.gpr[3], 1000000ull);
     };
@@ -2706,6 +2765,14 @@ void CafeOsRuntime::register_sndcore2() {
         handlers_[m + "::AXSetVoiceState"] = [](PpcCpuState&, GuestMemory&) {};
         handlers_[m + "::AXSetVoiceVe"] = [](PpcCpuState&, GuestMemory&) {};
         handlers_[m + "::AXSetVoiceOffsets"] = [](PpcCpuState&, GuestMemory&) {};
+        handlers_[m + "::AXGetVoiceOffsets"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+            // AXGetVoiceOffsets(AXVoice* voice, AXVoiceOffsets* out)
+            if (ctx.gpr[4]) {
+                if (uint8_t* p = mem.translate(ctx.gpr[4], 24)) std::memset(p, 0, 24);
+            }
+        };
+        handlers_[m + "::AXSetVoiceCurrentOffset"] = [](PpcCpuState&, GuestMemory&) {};
+        handlers_[m + "::AXSetVoiceEndOffset"] = [](PpcCpuState&, GuestMemory&) {};
         handlers_[m + "::AXSetVoiceSrc"] = [](PpcCpuState&, GuestMemory&) {};
         handlers_[m + "::AXSetVoiceSrcRatio"] = zero;
         handlers_[m + "::AXSetVoiceSrcType"] = [](PpcCpuState&, GuestMemory&) {};
@@ -2764,6 +2831,7 @@ void CafeOsRuntime::register_nn_save() {
     handlers_["nn_save::SAVERemove"]        = zero;
     handlers_["nn_act::Initialize__Q2_2nn3actFv"] = zero;
     handlers_["nn_act::Finalize__Q2_2nn3actFv"] = zero;
+    handlers_["nn_act::GetErrorCode__Q2_2nn3actFRCQ2_2nn6Result"] = zero;
     handlers_["nn_act::GetNumOfAccounts__Q2_2nn3actFv"] = one;
     handlers_["nn_act::GetSlotNo__Q2_2nn3actFv"] = one;
     handlers_["nn_act::IsSlotOccupied__Q2_2nn3actFUc"] = one;

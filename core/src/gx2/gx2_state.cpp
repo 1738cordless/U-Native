@@ -126,8 +126,11 @@ void Gx2State::init(uint32_t cmd_buffer_addr, uint32_t cmd_buffer_size) {
     active_tex0_va_ = 0;
     active_tex0_hash_ = 0;
     active_tex0_is_rt_ = false;
-    render_target_vas_.clear();
+    additive_blend_ = false;
     shader_cache_.clear();
+    vs_va_cache_.clear();
+    ps_va_cache_.clear();
+    tex_invalidate_epoch_ = 1;
     fetch_shaders_.clear();
     active_fetch_shader_va_ = 0;
     vs_uniform_regs_.fill(0.0f);
@@ -198,6 +201,9 @@ void Gx2State::call_display_list(const GuestMemory& mem, uint32_t dl_va) {
                 break;
             case DisplayListOp::Kind::PixelTexture:
                 set_pixel_texture(mem, op.u0, op.u1);
+                break;
+            case DisplayListOp::Kind::BlendMode:
+                set_additive_blend(op.u0 != 0);
                 break;
             case DisplayListOp::Kind::Draw:
                 submit_draw(mem, static_cast<Gx2PrimitiveMode>(op.u0), op.u1, op.u2,
@@ -330,6 +336,14 @@ void Gx2State::set_pixel_uniform_reg(uint32_t offset, std::span<const float> val
     }
 }
 
+void Gx2State::set_additive_blend(bool additive) {
+    if (recording_dl_va_) {
+        display_lists_[recording_dl_va_].push_back(DisplayListOp{DisplayListOp::Kind::BlendMode, additive ? 1u : 0u, 0, 0, 0, 0, 0, 0, 0, 0, 0, {}});
+        return;
+    }
+    additive_blend_ = additive;
+}
+
 void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t tex_va) {
     if (recording_dl_va_) {
         if (slot == 0) {
@@ -374,6 +388,18 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
         return;
     }
     active_tex0_is_rt_ = false;
+
+    // Ultra-fast O(1) texture cache hit when GX2Invalidate hasn't modified GPU textures since last decode
+    if (auto it = decoded_textures_.find(img_va);
+        it != decoded_textures_.end() &&
+        it->second.validated_epoch == tex_invalidate_epoch_ &&
+        it->second.raw_w == w && it->second.raw_h == h &&
+        it->second.raw_fmt == fmt && it->second.raw_pitch == pitch &&
+        it->second.raw_tile == tile_mode && it->second.raw_comp == comp_map) {
+        active_tex0_va_ = img_va;
+        active_tex0_hash_ = it->second.hash;
+        return;
+    }
 
     const uint32_t fmt_base = fmt & 0x3Fu;
     const bool is_bc1 = (fmt_base == 0x31u);
@@ -423,13 +449,6 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
         }
     }
 
-    if (trace_draws_ && decoded_textures_.size() < 16) {
-        char tbuf[224];
-        std::snprintf(tbuf, sizeof(tbuf), "GX2Tex va=0x%X %ux%u pitch=%u fmt=0x%X tile=%u swz=0x%X imgSz=0x%X comp=0x%08X",
-                      img_va, w, h, pitch, fmt, tile_mode, swizzle, img_size, comp_map);
-        Logger::info("GX2Tex", tbuf);
-    }
-
     // Fast content sample hash (metadata + 64 evenly spaced 32-bit samples)
     uint64_t hval = 14695981039346656037ull;
     auto mix = [&](uint64_t v) { hval ^= v; hval *= 1099511628211ull; };
@@ -446,7 +465,21 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
     active_tex0_hash_ = hval;
 
     if (auto it = decoded_textures_.find(img_va); it != decoded_textures_.end() && it->second.hash == hval) {
+        it->second.validated_epoch = tex_invalidate_epoch_;
+        it->second.raw_w = w;
+        it->second.raw_h = h;
+        it->second.raw_fmt = fmt;
+        it->second.raw_pitch = pitch;
+        it->second.raw_tile = tile_mode;
+        it->second.raw_comp = comp_map;
         return; // Cache hit!
+    }
+
+    if (trace_draws_ && decoded_textures_.size() < 32) {
+        char tbuf[224];
+        std::snprintf(tbuf, sizeof(tbuf), "GX2Tex va=0x%X %ux%u pitch=%u fmt=0x%X tile=%u swz=0x%X imgSz=0x%X comp=0x%08X",
+                      img_va, w, h, pitch, fmt, tile_mode, swizzle, img_size, comp_map);
+        Logger::info("GX2Tex", tbuf);
     }
 
     // Evict cache if over 192 MiB budget
@@ -463,6 +496,13 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
     dt.width = w;
     dt.height = h;
     dt.hash = hval;
+    dt.validated_epoch = tex_invalidate_epoch_;
+    dt.raw_w = w;
+    dt.raw_h = h;
+    dt.raw_fmt = fmt;
+    dt.raw_pitch = pitch;
+    dt.raw_tile = tile_mode;
+    dt.raw_comp = comp_map;
     dt.rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
 
     const uint32_t bpp_bits = bpp * 8u;
@@ -656,12 +696,48 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
     decoded_textures_[img_va] = std::move(dt);
 }
 
+void Gx2State::bind_vertex_shader_va(uint32_t prog_va, std::span<const uint8_t> latte_bytecode) {
+    if (latte_bytecode.size() < 8) return;
+    const uint64_t va_key = (static_cast<uint64_t>(prog_va) << 32) | static_cast<uint32_t>(latte_bytecode.size());
+    if (auto it = vs_va_cache_.find(va_key); it != vs_va_cache_.end()) {
+        active_vs_hash_ = it->second;
+        stats_.shader_cache_hits++;
+        return;
+    }
+    bind_vertex_shader(latte_bytecode);
+    if (vs_va_cache_.size() < 16384u) {
+        vs_va_cache_.emplace(va_key, active_vs_hash_);
+    }
+}
+
+void Gx2State::bind_pixel_shader_va(uint32_t prog_va, std::span<const uint8_t> latte_bytecode) {
+    if (latte_bytecode.size() < 8) return;
+    const uint64_t va_key = (static_cast<uint64_t>(prog_va) << 32) | static_cast<uint32_t>(latte_bytecode.size());
+    if (auto it = ps_va_cache_.find(va_key); it != ps_va_cache_.end()) {
+        active_ps_hash_ = it->second;
+        stats_.shader_cache_hits++;
+        return;
+    }
+    bind_pixel_shader(latte_bytecode);
+    if (ps_va_cache_.size() < 16384u) {
+        ps_va_cache_.emplace(va_key, active_ps_hash_);
+    }
+}
+
 void Gx2State::bind_vertex_shader(std::span<const uint8_t> latte_bytecode) {
     if (latte_bytecode.size() < 8) return;
-    const uint64_t key = fnv1a_span(latte_bytecode, 0x5653u);
+    const auto head = latte_bytecode.subspan(0, std::min<size_t>(latte_bytecode.size(), 256u));
+    const uint64_t key = fnv1a_span(head, 0x5653u ^ (static_cast<uint64_t>(latte_bytecode.size()) << 16));
     active_vs_hash_ = key;
     if (shader_cache_.contains(key)) {
         stats_.shader_cache_hits++;
+        return;
+    }
+    // Compile full SPIR-V for initial shaders; for huge shader archive preloads (e.g. MK8's 6,800+ sharc shaders),
+    // defer heavy offline compilation to eliminate multi-second startup stalls.
+    if (shader_cache_.size() >= 64u) {
+        stats_.shader_compilations++;
+        shader_cache_.emplace(key, SpirvModule{});
         return;
     }
     auto res = shader_compiler_.compile(latte_bytecode, LatteShaderStage::Vertex);
@@ -673,10 +749,16 @@ void Gx2State::bind_vertex_shader(std::span<const uint8_t> latte_bytecode) {
 
 void Gx2State::bind_pixel_shader(std::span<const uint8_t> latte_bytecode) {
     if (latte_bytecode.size() < 8) return;
-    const uint64_t key = fnv1a_span(latte_bytecode, 0x5053u);
+    const auto head = latte_bytecode.subspan(0, std::min<size_t>(latte_bytecode.size(), 256u));
+    const uint64_t key = fnv1a_span(head, 0x5053u ^ (static_cast<uint64_t>(latte_bytecode.size()) << 16));
     active_ps_hash_ = key;
     if (shader_cache_.contains(key)) {
         stats_.shader_cache_hits++;
+        return;
+    }
+    if (shader_cache_.size() >= 64u) {
+        stats_.shader_compilations++;
+        shader_cache_.emplace(key, SpirvModule{});
         return;
     }
     auto res = shader_compiler_.compile(latte_bytecode, LatteShaderStage::Fragment);
@@ -1069,13 +1151,15 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
     if (added > 0) {
         const uint32_t b_tex = use_tex ? active_tex0_va_ : 0u;
         const uint64_t b_hash = use_tex ? active_tex0_hash_ : 0ull;
+        const bool b_add = additive_blend_;
         if (!frame_batches_.empty() &&
             frame_batches_.back().tex_image_va == b_tex &&
             frame_batches_.back().tex_hash == b_hash &&
+            frame_batches_.back().additive == b_add &&
             frame_batches_.back().first_vertex + frame_batches_.back().vertex_count == batch_start) {
             frame_batches_.back().vertex_count += added;
         } else {
-            frame_batches_.push_back(Gx2FrameDrawBatch{batch_start, added, b_tex, b_hash});
+            frame_batches_.push_back(Gx2FrameDrawBatch{batch_start, added, b_tex, b_hash, b_add});
         }
     }
 }

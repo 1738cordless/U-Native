@@ -606,6 +606,20 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                 KeyEvent.KEYCODE_BUTTON_THUMBL,
                 KeyEvent.KEYCODE_BUTTON_THUMBR -> return true
             }
+            return super.dispatchKeyEvent(event)
+        }
+
+        // In-game: route gamepad buttons directly to the Wii U VPAD BEFORE Compose's focus tree can swallow D-Pad / A / B!
+        if ((event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) &&
+            code != KeyEvent.KEYCODE_BACK && code != KeyEvent.KEYCODE_VOLUME_UP && code != KeyEvent.KEYCODE_VOLUME_DOWN
+        ) {
+            if (event.repeatCount == 0 || !isDown) {
+                if (controllerManager.handleKeyEvent(code, isDown)) {
+                    return true
+                }
+            } else if (controllerManager.handleKeyEvent(code, true)) {
+                return true
+            }
         }
         return super.dispatchKeyEvent(event)
     }
@@ -673,6 +687,8 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                 }
                 return true
             }
+        } else if (controllerManager.handleMotionEvent(event)) {
+            return true
         }
         return super.dispatchGenericMotionEvent(event)
     }

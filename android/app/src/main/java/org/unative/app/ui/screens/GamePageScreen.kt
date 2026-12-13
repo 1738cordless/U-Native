@@ -183,7 +183,7 @@ fun GamePageScreen(
     val curIsBuilding by rememberUpdatedState(isBuilding)
 
     fun maxRowForTab(tab: GamePageTab): Int {
-        if (!curGame.isBuilt) return 2 // 0: Build, 1: Change Storage, 2: Close
+        if (!curGame.isBuilt) return 3 // 0: Play Direct / Build, 1: Play Direct Toggle, 2: Change Storage, 3: Close
         return when (tab) {
             GamePageTab.OVERVIEW -> 3 // 0: Play/Rebuild, 1: Sub-tabs, 2: Per-Game Settings, 3: Drivers & Storage
             GamePageTab.SETTINGS -> if (curProfile.enabled) 15 else 14
@@ -235,6 +235,8 @@ fun GamePageScreen(
                 if (!g.isBuilt) {
                     if (focusedRow == 0) {
                         focusedCol = if (focusedCol == 0) 1 else 0
+                    } else if (focusedRow == 1) {
+                        onProfileChanged(p.copy(playDirect = !p.playDirect))
                     }
                     return@LaunchedEffect
                 }
@@ -304,8 +306,9 @@ fun GamePageScreen(
                         0 -> if (!curIsBuilding) {
                             if (focusedCol == 0) onPlayClick() else onBuildClick()
                         }
-                        1 -> onChangeBuildLocationClick()
-                        2 -> onBackClick()
+                        1 -> onProfileChanged(p.copy(playDirect = !p.playDirect))
+                        2 -> onChangeBuildLocationClick()
+                        3 -> onBackClick()
                     }
                     return@LaunchedEffect
                 }
@@ -449,7 +452,7 @@ fun GamePageScreen(
                         modifier = Modifier
                             .size(34.dp)
                             .explicitBreathingCursor(
-                                active = !game.isBuilt && focusedRow == 2,
+                                active = !game.isBuilt && focusedRow == 3,
                                 cornerRadius = 10.dp,
                                 scaleWhenActive = 1.05f
                             )
@@ -725,9 +728,9 @@ fun GamePageScreen(
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("Ready for Ahead-of-Time Compilation", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+                    Text("Ready to Build or Play Direct", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
                     Text(
-                        text = "Compiles this .wua archive once into native ARM64 code directly from its folder. Once built, this menu unlocks Per-Game Profiles, Frame Generation, and GPU Drivers.",
+                        text = "Launch directly from the .wua archive with Play Direct, or Build once into a standalone folder to unlock full Per-Game Profiles, Frame Generation, and GPU Drivers.",
                         fontSize = 12.5.sp,
                         color = palette.textSecondary,
                         lineHeight = 18.sp
@@ -742,19 +745,36 @@ fun GamePageScreen(
                     }
                 }
 
-                // Row 1: Change Builds & Saves Output Folder
+                // Row 1: Play Direct (Skip Game Menu on A / Tap)
+                GameMenuToggleRow(
+                    title = "Play Direct from Library",
+                    subtitle = if (profile.playDirect) {
+                        "Pressing A on this game launches directly from .wua (press Y for this menu)"
+                    } else {
+                        "When enabled, pressing A launches directly without opening this menu"
+                    },
+                    checked = profile.playDirect,
+                    focused = focusedRow == 1,
+                    onToggle = {
+                        focusedRow = 1
+                        onProfileChanged(profile.copy(playDirect = !profile.playDirect))
+                    },
+                    modifier = Modifier.onGloballyPositioned { rowYMap[1] = it.positionInParent().y.roundToInt() }
+                )
+
+                // Row 2: Change Builds & Saves Output Folder
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .onGloballyPositioned { rowYMap[1] = it.positionInParent().y.roundToInt() }
-                        .explicitBreathingCursor(active = focusedRow == 1, cornerRadius = 14.dp, scaleWhenActive = 1.015f)
+                        .onGloballyPositioned { rowYMap[2] = it.positionInParent().y.roundToInt() }
+                        .explicitBreathingCursor(active = focusedRow == 2, cornerRadius = 14.dp, scaleWhenActive = 1.015f)
                         .clip(RoundedCornerShape(14.dp))
                         .background(palette.glassCardSubtle)
                         .border(1.dp, palette.glassBorder, RoundedCornerShape(14.dp))
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
-                            onClick = { focusedRow = 1; onChangeBuildLocationClick() }
+                            onClick = { focusedRow = 2; onChangeBuildLocationClick() }
                         )
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,

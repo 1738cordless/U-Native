@@ -69,6 +69,20 @@ private:
         void* arm64_entry = nullptr; // Native ARM64 JIT/AOT leaf function pointer when available
     };
 
+    struct FlatSegment {
+        uint32_t base = 0;
+        uint32_t end = 0;
+        std::vector<PpcInsn> insns;
+        std::vector<uint8_t> flags;        // 0=empty, 1=decoded PpcInsn, 2=native ARM64 basic block
+        std::vector<void*> arm64_entries;  // O(1) native ARM64 entry pointer per slot (Android ARM64)
+    };
+
+    struct CodeSlab {
+        void* ptr = nullptr;
+        size_t size = 0;
+        size_t used = 0;
+    };
+
     std::vector<CompiledFunc> funcs_;
     std::unordered_map<uint32_t, size_t> func_by_addr_;
     std::unordered_map<uint32_t, RpxImportSymbol> imports_by_addr_;
@@ -76,19 +90,25 @@ private:
     uint32_t flat_base_ = 0;
     uint32_t flat_end_ = 0;
     std::vector<PpcInsn> flat_insns_;
-    std::vector<uint8_t> flat_flags_; // 0=empty, 1=decoded PpcInsn, 2=native ARM64 leaf entry
+    std::vector<uint8_t> flat_flags_;       // 0=empty, 1=decoded PpcInsn, 2=native ARM64 basic block
+    std::vector<void*> flat_arm64_entries_; // O(1) native ARM64 basic-block entry pointer
+    // O(1) flat decoded-instruction segments for dynamically loaded .rpl modules (Unity C# assemblies, MK8 RPLs, etc.)
+    std::vector<FlatSegment> rpl_segments_;
     uint32_t min_import_va_ = UINT32_MAX;
     uint32_t max_import_va_ = 0;
     uint32_t null_bctrl_recoveries_ = 0;
+    bool in_callback_ = false;
     AotCompilationReport report_;
 
-    // Executable memory slab for native ARM64 AOT codegen on Android ARM64
-    void* code_slab_ = nullptr;
-    size_t code_slab_size_ = 0;
-    size_t code_slab_used_ = 0;
+    // Executable memory slabs for native ARM64 AOT codegen on Android ARM64
+    std::vector<CodeSlab> code_slabs_;
 
-    void release_code_slab();
-    void try_emit_arm64_leaf(CompiledFunc& fn);
+    void release_code_slabs();
+    void emit_arm64_blocks_for_flat(uint32_t base, uint32_t end,
+                                    const std::vector<PpcInsn>& insns,
+                                    std::vector<uint8_t>& flags,
+                                    std::vector<void*>& arm64_entries,
+                                    size_t slab_bytes);
     bool eval_branch_cond(const PpcInsn& in, PpcCpuState& ctx) noexcept;
     void exec_single(const PpcInsn& in, PpcCpuState& ctx, GuestMemory& mem, CafeOsRuntime& os,
                      uint32_t& next_pc, bool& returned);

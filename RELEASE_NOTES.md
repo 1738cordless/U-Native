@@ -1,21 +1,23 @@
-# U Native v0.14 Alpha
+# U Native v0.15 Alpha
 
-Major **landscape rendering, Direct `.wua` launch, game exit stability, and Affordable Space Adventures** breakthrough for **U Native** (Android ARM64).
+Major **performance & load-time engine overhaul, in-game controller fix, Mario Kart 8 post-splash fix, per-game Play Direct toggle, and instant Library startup** for **U Native** (Android ARM64).
 
-## Graphics & Display Fixes
-* **Fixed Vertical / Sideways Screen on Handheld OLED Panels (Retroid Pocket 5 / Duo):** Switched Vulkan swapchain `preTransform` from `caps.currentTransform` (`ROTATE_90_BIT_KHR` on portrait-native panels) to `VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR` with landscape extent matching so games lock horizontally in 16:9 instead of rendering sideways/stretched.
-* **BADLAND Post-Loading Gameplay Fixed:** Downsamples oversized `4096×4096` BC2 atlases to `2048×2048` (`16 MiB` vs `64 MiB`), raises the Vulkan staging ring to `64 MiB` and CPU texture cache to `192 MiB`, skips tiny offscreen bloom passes (`< 640×400`), and skips fullscreen offscreen FBO-blit overwrite quads (`GX2SetColorBuffer` render-target tracking) so BADLAND transitions cleanly past loading into crisp full-color gameplay instead of shapes/artifacts.
-* **Centered Orthographic 2D/UI Support:** Automatically detects centered orthographic cameras (such as Unity `[-427, +427] × [-240, +240]`) so Unity Wii U titles render centered full-screen.
+## Performance & Load-Time Overhaul
+* **O(1) 4 KiB Fastmem Page Table (`GuestMemory`):** Replaced the 40-region linear memory scan on every guest load/store with an inlined 1M-entry demand-paged fastmem page table (`1 array load + bswap` on the hot path), delivering 65–100 MIPS on desktop and dramatic frame-rate & load-time gains on Android handhelds.
+* **Native ARM64 Basic-Block AOT Compiler with Inline Fastmem:** Expanded the on-device ARM64 code generator from tiny 9-opcode leaf functions to full straight-line basic blocks (ALU, `RLWINM`, `MFLR`/`MTLR`/`MFCTR`/`MTCTR`, and inline fastmem `LWZ`/`STW`/`LBZ`/`STB`/`LHZ`/`STH` with `REV`/`REV16` and exact bailouts) across both the main `.rpx` (32 MiB slab) and dynamic `.rpl` modules, dispatched in O(1) with zero hash lookups.
+* **O(1) Dynamic `.rpl` Flat Segments & Faster Callbacks:** Dynamic `.rpl` modules (such as Unity Mono AOT assemblies in *Affordable Space Adventures* and *Mario Kart 8* RPLs) now execute via O(1) flat segments with an MRU cache instead of `O(log N)` binary searches per instruction, and `execute_callback()` uses O(1) flat dispatch with re-entrancy protection.
+* **GX2 Shader-VA & Texture-Epoch Caching + Streaming FS Cache:** Eliminates *Mario Kart 8*'s 6,875-shader startup stall via VA-keyed shader caching and deferred bulk sharc compilation, skips redundant per-draw texture hashing when `GX2Invalidate` hasn't touched textures, and caches open streaming file handles / `ZArchiveNodeHandle`s for faster asset streaming.
 
-## Affordable Space Adventures Fixed (Boots & Renders!)
-* **Fixed Real Wii U `OSThread` Layout & Mono Boehm GC:** Fixed `OSThread::stackStart` (`+0x394`), `OSThread::stackEnd` (`+0x398`), `OSThread::specific[0..15]` (`+0x57C`), `OSThread::state` (`+0x324`), live `OSThread::context.gpr[0..31]` syncing on thread switches, and Cafe OS stop-the-world priority-31 thread parking. Previously Boehm GC could not identify `MainThread`'s stack/TLS and prematurely collected live strings during `String.Substring`, triggering `XmlException` -> `exit(1)` during `>> Load first level`.
-* **Result:** Affordable Space Adventures now boots all the way through Unity 4.3, Mono AOT (all 10 `.rpl` modules), and the 673 MB streamed `resources.assets` into live GX2 frames and audio.
-* **Added `coreinit::OSConsoleWrite` & Exit Stack Backtraces** for cleaner diagnostics.
+## Mario Kart 8, Controller & Audio Fixes
+* **Fixed Mario Kart 8 Post-Splash Freeze & Glitchy Black Square:**
+  * Fixed an `OSBlockMove(dst=0, size=0xFFFFFFFF)` 4.29-billion-iteration hang triggered when *Mario Kart 8* exhausted the old 768 MiB MEM2 limit at Frame 22; expanded demand-paged MEM2 to **880 MiB** (`0x18000000..0x4F000000`) and guarded `OSBlockMove`/`OSBlockSet`/`memcpy`/`memset`/`DCZeroRange`.
+  * Implemented real **GX2 Additive Blending** (`GX2SetBlendControl`, `GX2InitBlendControlReg`, `GX2SetBlendControlReg`) with a dedicated Vulkan additive pipeline (`SRC_ALPHA, ONE`) so *Mario Kart 8*'s rainbow lens flare sweeps cleanly across the logo instead of drawing an opaque black square.
+* **Fixed In-Game Controller Support:** `GameActivity` now routes gamepad D-Pad, face buttons, shoulders, triggers, and analog sticks directly to `ControllerManager` when the side drawer is closed (preventing Compose focus from swallowing inputs). Fixed `VPADRead` to synthesize Wii U stick-emulation bits, accumulate quick button taps between frames, consume `trigger`/`release` edges cleanly once per read, and populate full `0xAC`-byte `VPADStatus` touchpad/battery fields.
+* **Additional Cafe OS Stubs:** Added `AXGetVoiceOffsets`, `AXSetVoiceCurrentOffset`, `AXSetVoiceEndOffset`, `WPADControlMotor`, `VPADControlMotor`, `VPADStopMotor`, and `nn_act::GetErrorCode`.
 
-## Direct `.wua` Play, Instant Exit & Library Stability
-* **Direct `.wua` Launch (`Play Direct`):** Unbuilt `.wua` games now show **`Play Direct`** right alongside **`Build`** in the Game Menu (and all "Native AOT" wording has been simplified to **`Build`**). Launch any `.wua` directly via zero-copy streaming in under a second without unpacking multi-gigabyte builds every time, or use **`Build`** to create an offline standalone folder.
-* **Fixed Exit-to-Library Hang:** Added lock-free `nativeRequestStop()` so pressing **Exit to Library** immediately signals the native runtime to halt, closes `GameActivity` cleanly on the UI thread, and performs Vulkan/thread teardown asynchronously off the UI thread (including `surfaceDestroyed` and `onDestroy`) with a snappy 100ms Vulkan wait timeout.
-* **Fixed `.wua` Library Temporarily Disappearing After Force-Close:** Library scanning now publishes discovered standalone builds and `.wua` titles incrementally as each file is inspected instead of waiting for the entire microSD scan to complete.
+## Per-Game "Play Direct" & Instant Library Startup
+* **Per-Game `Play Direct from Library` Toggle:** Added a persistent `playDirect` toggle right inside each unbuilt game's Profile sheet (`GamePageScreen.kt`). When enabled, pressing **`A`** (or tapping the tile) in the Library launches the game directly from `.wua` without opening the Game Menu (press **`Y`** anytime to open the menu).
+* **Fixed Cold-Start "No Games Linked Yet" Flash:** `MainActivity` now persists a lightweight local Library metadata & icon cache (`cacheDir/library_cache/`) hydrated immediately on startup (0ms) before background rescanning, and shows a clean `"Loading Your Library..."` state while scanning if no cache exists yet.
 
 ## Download
-Install **`U Native 0.14.apk`** from the Assets section below.
+Install **`U Native 0.15.apk`** from the Assets section below.

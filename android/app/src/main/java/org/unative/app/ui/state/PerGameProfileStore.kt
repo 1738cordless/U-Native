@@ -36,6 +36,8 @@ enum class FpsCapMode(
 data class PerGameProfile(
     val titleId: String,
     val enabled: Boolean = false,
+    // When true, pressing A / tapping this game in the Library launches it directly from .wua without opening the Game Menu
+    val playDirect: Boolean = false,
     // null = Follow Global; "" = System Vulkan; non-empty = custom driver folder
     val driverOverride: String? = null,
     val resolutionScale: Float? = null,
@@ -276,6 +278,7 @@ object PerGameProfileStore {
     private fun fromJson(titleId: String, o: JSONObject): PerGameProfile = PerGameProfile(
         titleId = titleId,
         enabled = o.optBoolean("enabled", false),
+        playDirect = o.optBoolean("playDirect", false),
         driverOverride = if (o.has("driverOverride") && !o.isNull("driverOverride")) o.optString("driverOverride") else null,
         resolutionScale = if (o.has("resolutionScale") && !o.isNull("resolutionScale")) o.optDouble("resolutionScale").toFloat() else null,
         frameGenMode = FrameGenMode.entries.firstOrNull { it.id == o.optInt("frameGenMode", FrameGenMode.OFF.id) } ?: FrameGenMode.OFF,
@@ -297,6 +300,7 @@ object PerGameProfileStore {
 
     private fun toJson(p: PerGameProfile): JSONObject = JSONObject().apply {
         put("enabled", p.enabled)
+        put("playDirect", p.playDirect)
         if (p.driverOverride != null) put("driverOverride", p.driverOverride)
         if (p.resolutionScale != null) put("resolutionScale", p.resolutionScale.toDouble())
         put("frameGenMode", p.frameGenMode.id)
