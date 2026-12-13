@@ -118,6 +118,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private var pendingBuildGameState = mutableStateOf<WuaGameEntry?>(null)
     private var setupCompletedState = mutableStateOf(false)
     private var showControllerHintsState = mutableStateOf(false)
+    private var logRefreshTickState = mutableIntStateOf(0)
     private var controllerConnectedState = mutableStateOf(false)
     private var controllerNameState = mutableStateOf<String?>(null)
     private var activeCompiledPath: String? = null
@@ -510,7 +511,8 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 },
                 onCheckForUpdateClick = { checkForAppUpdates(userInitiated = true) },
                 onDownloadAndInstallUpdateClick = { startUpdateDownloadAndInstall() },
-                onOpenUpdateInBrowserClick = { openAvailableUpdateInBrowser() }
+                onOpenUpdateInBrowserClick = { openAvailableUpdateInBrowser() },
+                logRefreshTick = logRefreshTickState.intValue
             )
         }
     }
@@ -518,8 +520,9 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     override fun onResume() {
         super.onResume()
         enterImmersiveFullscreen()
-        // Refresh recorded playtime immediately when returning from GameActivity
+        // Refresh recorded playtime & captured per-game launch logs immediately when returning from GameActivity
         playtimeState.value = PlaytimeStore.getAll(this)
+        logRefreshTickState.intValue += 1
         refreshControllerPresence()
         // If the user just granted "Install unknown apps" permission, resume installing the downloaded APK automatically!
         val pendingApk = pendingInstallAfterPermissionPath

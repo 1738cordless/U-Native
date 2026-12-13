@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.SdStorage
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -50,6 +51,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -76,6 +78,8 @@ import org.unative.app.ui.theme.UNativeAccentGreen
 import org.unative.app.ui.theme.UNativeAmber
 import org.unative.app.ui.theme.UNativeCyan
 import org.unative.app.ui.theme.UNativeViolet
+import org.unative.app.util.CapturedLaunchLog
+import org.unative.app.util.LogShareHelper
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -129,11 +133,19 @@ fun GamePageScreen(
     onOpenDriverDownloaderClick: () -> Unit,
     onInstallDriverZipClick: () -> Unit,
     onChangeBuildLocationClick: () -> Unit,
-    onClearGameShaderCacheClick: () -> Unit
+    onClearGameShaderCacheClick: () -> Unit,
+    logRefreshTick: Int = 0
 ) {
     val palette = LocalUNativeColors.current
     val config = LocalConfiguration.current
+    val context = LocalContext.current
     val isLandscape = config.screenWidthDp >= 640
+
+    val capturedLogs = remember(game.titleId, game.titleName, logRefreshTick) {
+        LogShareHelper.listCapturedLaunchLogs(context, game.titleId, game.titleName)
+    }
+    var showLogPicker by remember(game.titleId) { mutableStateOf(false) }
+    var logPickerIndex by remember(game.titleId) { mutableIntStateOf(0) }
 
     var activeTab by remember(game.titleId, initialTabIndex) {
         mutableStateOf(
@@ -183,13 +195,15 @@ fun GamePageScreen(
     val curIsBuilding by rememberUpdatedState(isBuilding)
 
     fun maxRowForTab(tab: GamePageTab): Int {
-        if (!curGame.isBuilt) return 3 // 0: Play Direct / Build, 1: Play Direct Toggle, 2: Change Storage, 3: Close
+        if (!curGame.isBuilt) return 4 // 0: Play Direct / Build, 1: Play Direct Toggle, 2: Storage, 3: Share Launch Log, 4: Close
         return when (tab) {
-            GamePageTab.OVERVIEW -> 3 // 0: Play/Rebuild, 1: Sub-tabs, 2: Per-Game Settings, 3: Drivers & Storage
+            GamePageTab.OVERVIEW -> 4 // 0: Play/Rebuild, 1: Sub-tabs, 2: Per-Game Settings, 3: Drivers & Storage, 4: Share Launch Log
             GamePageTab.SETTINGS -> if (curProfile.enabled) 15 else 14
             GamePageTab.DRIVERS -> 5 + curDrivers.size // 2: Download/Zip, 3: Global, 4: System, 5..: drivers, last: Clear/Storage
         }
     }
+
+    val curCapturedLogs by rememberUpdatedState(capturedLogs)
 
     // Handle deterministic controller commands directly from MainActivity
     LaunchedEffect(navEvent?.seq) {
@@ -199,6 +213,34 @@ fun GamePageScreen(
 
         val g = curGame
         val p = curProfile
+
+        // Route controller navigation inside the Launch Log Picker sheet when open
+        if (showLogPicker) {
+            val totalItems = curCapturedLogs.size + 1 // +1 for "Current Live Session Log"
+            when (ev.command) {
+                GameMenuNavCommand.UP -> {
+                    if (logPickerIndex > 0) logPickerIndex -= 1
+                }
+                GameMenuNavCommand.DOWN -> {
+                    if (logPickerIndex < totalItems) logPickerIndex += 1 // last index = Cancel
+                }
+                GameMenuNavCommand.CONFIRM -> {
+                    if (logPickerIndex < curCapturedLogs.size) {
+                        val chosen = curCapturedLogs[logPickerIndex]
+                        showLogPicker = false
+                        LogShareHelper.shareCapturedLogFile(context, chosen.file, g.titleName)
+                    } else if (logPickerIndex == curCapturedLogs.size) {
+                        showLogPicker = false
+                        LogShareHelper.shareDiagnosticsLog(context, titleTag = g.titleName)
+                    } else {
+                        showLogPicker = false
+                    }
+                }
+                else -> {}
+            }
+            return@LaunchedEffect
+        }
+
         val maxRow = maxRowForTab(activeTab)
 
         when (ev.command) {
@@ -308,7 +350,11 @@ fun GamePageScreen(
                         }
                         1 -> onProfileChanged(p.copy(playDirect = !p.playDirect))
                         2 -> onChangeBuildLocationClick()
-                        3 -> onBackClick()
+                        3 -> {
+                            logPickerIndex = 0
+                            showLogPicker = true
+                        }
+                        4 -> onBackClick()
                     }
                     return@LaunchedEffect
                 }
@@ -331,6 +377,9 @@ fun GamePageScreen(
                             } else if (focusedRow == 3) {
                                 activeTab = GamePageTab.DRIVERS
                                 focusedRow = 2
+                            } else if (focusedRow == 4) {
+                                logPickerIndex = 0
+                                showLogPicker = true
                             }
                         }
                         GamePageTab.SETTINGS -> {
@@ -419,6 +468,16 @@ fun GamePageScreen(
     val effectiveScreenMode = if (profile.enabled) (profile.screenMode ?: globalSettings.screenMode) else globalSettings.screenMode
     val effectiveAsyncShaders = if (profile.enabled) profile.asyncShaderCompile else globalAsyncShaders
 
+    val latestLogSubtitle = remember(capturedLogs) {
+        val newest = capturedLogs.firstOrNull()
+        if (newest != null) {
+            "Newest Launch • ${newest.displayTime} (${capturedLogs.size} captured)"
+        } else {
+            "No saved launches yet — tap to share live diagnostic log"
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
     Column(modifier = Modifier.fillMaxSize()) {
         // 1. Bespoke Wii / Wii U Floating Sheet Hero Header
         Box(
@@ -452,7 +511,7 @@ fun GamePageScreen(
                         modifier = Modifier
                             .size(34.dp)
                             .explicitBreathingCursor(
-                                active = !game.isBuilt && focusedRow == 3,
+                                active = !game.isBuilt && focusedRow == 4,
                                 cornerRadius = 10.dp,
                                 scaleWhenActive = 1.05f
                             )
@@ -808,6 +867,20 @@ fun GamePageScreen(
                     }
                     Text("Change", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.accentPrimary)
                 }
+
+                // Row 3: Share Latest Launch Log (Peanuts-Native style per-game launch log picker!)
+                GameMenuActionRow(
+                    title = "Share Launch Log",
+                    subtitle = latestLogSubtitle,
+                    icon = Icons.Rounded.Share,
+                    focused = focusedRow == 3,
+                    onClick = {
+                        focusedRow = 3
+                        logPickerIndex = 0
+                        showLogPicker = true
+                    },
+                    modifier = Modifier.onGloballyPositioned { rowYMap[3] = it.positionInParent().y.roundToInt() }
+                )
             } else {
                 AnimatedContent(
                     targetState = activeTab,
@@ -857,6 +930,19 @@ fun GamePageScreen(
                                     focused = focusedRow == 3,
                                     onClick = { activeTab = GamePageTab.DRIVERS; focusedRow = 2 },
                                     modifier = Modifier.onGloballyPositioned { rowYMap[3] = it.positionInParent().y.roundToInt() }
+                                )
+                                // Row 4: Share Latest Launch Log picker
+                                GameMenuActionRow(
+                                    title = "Share Launch Log",
+                                    subtitle = latestLogSubtitle,
+                                    icon = Icons.Rounded.Share,
+                                    focused = focusedRow == 4,
+                                    onClick = {
+                                        focusedRow = 4
+                                        logPickerIndex = 0
+                                        showLogPicker = true
+                                    },
+                                    modifier = Modifier.onGloballyPositioned { rowYMap[4] = it.positionInParent().y.roundToInt() }
                                 )
                             }
 
@@ -1182,6 +1268,216 @@ fun GamePageScreen(
 
             Spacer(Modifier.height(8.dp))
         }
+    }
+
+    // Peanuts-Native-style Floating Launch Log Picker Overlay (Choose "Newest Launch" or any previous launch)
+    if (showLogPicker) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = if (palette.isDark) 0.68f else 0.44f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = { showLogPicker = false }
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                modifier = Modifier
+                    .widthIn(min = 300.dp, max = 500.dp)
+                    .fillMaxWidth(0.90f)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(palette.glassCardElevated)
+                    .border(1.dp, palette.glassBorder, RoundedCornerShape(16.dp))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    )
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Share Launch Log",
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.textPrimary
+                        )
+                        Text(
+                            text = "Select a captured launch for ${game.titleName}",
+                            fontSize = 11.5.sp,
+                            color = palette.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(palette.glassCard)
+                            .border(1.dp, palette.glassBorder, RoundedCornerShape(8.dp))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = { showLogPicker = false }
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Close", tint = palette.textPrimary, modifier = Modifier.size(16.dp))
+                    }
+                }
+
+                HorizontalDivider(color = palette.divider)
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    capturedLogs.forEachIndexed { idx, entry ->
+                        val isNewest = idx == 0
+                        val label = if (isNewest) "Newest Launch" else "Previous Launch #${idx + 1}"
+                        val isFocused = logPickerIndex == idx
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .explicitBreathingCursor(active = isFocused, cornerRadius = 12.dp, scaleWhenActive = 1.015f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(
+                                    if (isNewest) UNativeCyan.copy(alpha = if (palette.isDark) 0.14f else 0.10f)
+                                    else palette.glassCardSubtle
+                                )
+                                .border(
+                                    width = 1.dp,
+                                    color = if (isNewest) UNativeCyan.copy(alpha = 0.45f) else palette.glassBorder,
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = {
+                                        logPickerIndex = idx
+                                        showLogPicker = false
+                                        LogShareHelper.shareCapturedLogFile(context, entry.file, game.titleName)
+                                    }
+                                )
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = label,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.textPrimary
+                                    )
+                                    if (isNewest) {
+                                        ConsoleStatusPill("Latest", UNativeCyan)
+                                    }
+                                }
+                                Text(
+                                    text = "${entry.displayTime}  •  ${entry.summary}",
+                                    fontSize = 11.sp,
+                                    color = palette.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Rounded.Share,
+                                contentDescription = "Share",
+                                tint = if (isNewest) UNativeCyan else palette.accentPrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    // Live session fallback row
+                    val liveIdx = capturedLogs.size
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .explicitBreathingCursor(active = logPickerIndex == liveIdx, cornerRadius = 12.dp, scaleWhenActive = 1.015f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(palette.glassCardSubtle)
+                            .border(1.dp, palette.glassBorder, RoundedCornerShape(12.dp))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = {
+                                    logPickerIndex = liveIdx
+                                    showLogPicker = false
+                                    LogShareHelper.shareDiagnosticsLog(context, titleTag = game.titleName)
+                                }
+                            )
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Current Live Session Log",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                text = "Capture live runtime & app diagnostics right now",
+                                fontSize = 11.sp,
+                                color = palette.textSecondary
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.Share,
+                            contentDescription = "Share live log",
+                            tint = palette.textSecondary,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+
+                    // Cancel row (matches controller index = capturedLogs.size + 1)
+                    val cancelIdx = capturedLogs.size + 1
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .explicitBreathingCursor(active = logPickerIndex == cancelIdx, cornerRadius = 12.dp, scaleWhenActive = 1.015f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(palette.glassCardSubtle)
+                            .border(1.dp, palette.glassBorder, RoundedCornerShape(12.dp))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = { showLogPicker = false }
+                            )
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Cancel",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textSecondary
+                        )
+                    }
+                }
+            }
+        }
+    }
     }
 }
 

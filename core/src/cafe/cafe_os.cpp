@@ -23,6 +23,7 @@ constexpr uint32_t FLOCK_TABLE_VA   = 0xE0008000u;
 constexpr uint32_t TLS_ARENA_VA     = 0xE0010000u;
 constexpr uint32_t MEM1_HEAP_HANDLE = 0xF4000000u;
 constexpr uint32_t MEM2_HEAP_HANDLE = 0x18000000u;
+constexpr uint32_t MEM2_EXT_HANDLE  = 0x51000000u;
 
 uint64_t parse_hex_u64(const std::string& hex) {
     try {
@@ -177,7 +178,11 @@ uint32_t gx2_format_bpp(uint32_t fmt) {
 CafeOsRuntime::CafeOsRuntime() {
     heaps_[MEM1_HEAP_HANDLE] = GuestHeap{0xF4000040u, 0xF6000000u, 0xF4000040u, 0xF6000000u, {}, {}, {}};
     heaps_[MEM2_HEAP_HANDLE] = GuestHeap{0x18010000u, 0x4F000000u, 0x18010000u, 0x4F000000u, {}, {}, {}};
+    heaps_[MEM2_EXT_HANDLE]  = GuestHeap{0x51000040u, 0x61000000u, 0x51000040u, 0x61000000u, {}, {}, {}};
     heaps_[FG_HEAP_HANDLE]   = GuestHeap{0xE0100000u, 0xE4000000u, 0xE0100000u, 0xE4000000u, {}, {}, {}};
+    base_heap_handles_[0] = MEM1_HEAP_HANDLE;
+    base_heap_handles_[1] = MEM2_HEAP_HANDLE;
+    base_heap_handles_[8] = FG_HEAP_HANDLE;
     register_coreinit();
     register_vpad();
     register_gx2();
@@ -223,13 +228,17 @@ uint32_t CafeOsRuntime::heap_alloc(uint32_t handle, uint32_t size, int32_t align
 
     if (align_signed < 0) {
         if (h.top < size || h.top - size < h.bot) {
+            if (handle == MEM2_HEAP_HANDLE) return heap_alloc(MEM2_EXT_HANDLE, size, align_signed);
             char b[128];
             std::snprintf(b, sizeof(b), "OOM (top) handle=0x%X size=0x%X align=%d avail=0x%X", handle, size, align_signed, h.top > h.bot ? (h.top - h.bot) : 0);
             Logger::warn("Heap", b);
             return 0;
         }
         const uint32_t addr = (h.top - size) & ~(align - 1u);
-        if (addr < h.bot) return 0;
+        if (addr < h.bot) {
+            if (handle == MEM2_HEAP_HANDLE) return heap_alloc(MEM2_EXT_HANDLE, size, align_signed);
+            return 0;
+        }
         const uint32_t real_sz = h.top - addr;
         h.top = addr;
         h.alloc_sizes[addr] = real_sz;
@@ -237,6 +246,7 @@ uint32_t CafeOsRuntime::heap_alloc(uint32_t handle, uint32_t size, int32_t align
     }
     const uint32_t aligned = (h.bot + (align - 1u)) & ~(align - 1u);
     if (aligned < h.bot || static_cast<uint64_t>(aligned) + size > h.top) {
+        if (handle == MEM2_HEAP_HANDLE) return heap_alloc(MEM2_EXT_HANDLE, size, align_signed);
         char b[128];
         std::snprintf(b, sizeof(b), "OOM (bot) handle=0x%X size=0x%X align=%d avail=0x%X", handle, size, align_signed, h.top > h.bot ? (h.top - h.bot) : 0);
         Logger::warn("Heap", b);
@@ -300,6 +310,58 @@ uint32_t CafeOsRuntime::heap_block_size(uint32_t handle, uint32_t ptr) {
     return 4096u;
 }
 
+uint32_t CafeOsRuntime::heap_block_size_any(uint32_t ptr) {
+    if (!ptr) return 0;
+    for (const auto& [handle, h] : heaps_) {
+        if (auto it = h.alloc_sizes.find(ptr); it != h.alloc_sizes.end()) return it->second;
+    }
+    return 4096u;
+}
+
+uint32_t CafeOsRuntime::heap_resize(uint32_t handle, uint32_t ptr, uint32_t new_size) {
+    if (!ptr) return 0;
+    auto& h = get_or_init_heap(handle);
+    auto it = h.alloc_sizes.find(ptr);
+    if (it == h.alloc_sizes.end()) return new_size;
+    const uint32_t old_size = it->second;
+    const uint32_t aligned_new = (new_size == 0) ? 4u : ((new_size + 3u) & ~3u);
+    if (aligned_new == old_size) return aligned_new;
+    if (aligned_new < old_size) {
+        // Shrink block and return trailing space to the heap (critical for sead::ExpHeap::adjust() in MK8/SM3DW!)
+        uint32_t tail_start = ptr + aligned_new;
+        uint32_t tail_size = old_size - aligned_new;
+        it->second = aligned_new;
+        auto next = h.free_blocks.lower_bound(tail_start);
+        if (next != h.free_blocks.end() && tail_start + tail_size == next->first) {
+            tail_size += next->second;
+            h.free_blocks.erase(next);
+        }
+        if (tail_start + tail_size == h.bot) {
+            h.bot = tail_start;
+        } else {
+            h.free_blocks[tail_start] = tail_size;
+        }
+        return aligned_new;
+    }
+    // Grow in-place if possible
+    const uint32_t delta = aligned_new - old_size;
+    const uint32_t old_end = ptr + old_size;
+    if (old_end == h.bot && static_cast<uint64_t>(h.bot) + delta <= h.top) {
+        h.bot += delta;
+        it->second = aligned_new;
+        return aligned_new;
+    }
+    auto next = h.free_blocks.find(old_end);
+    if (next != h.free_blocks.end() && next->second >= delta) {
+        const uint32_t rem = next->second - delta;
+        h.free_blocks.erase(next);
+        if (rem > 0) h.free_blocks[old_end + delta] = rem;
+        it->second = aligned_new;
+        return aligned_new;
+    }
+    return 0; // Cannot grow in-place
+}
+
 uint32_t CafeOsRuntime::heap_allocatable(uint32_t handle, uint32_t align) {
     auto& h = get_or_init_heap(handle);
     if (align < 4) align = 16;
@@ -309,9 +371,9 @@ uint32_t CafeOsRuntime::heap_allocatable(uint32_t handle, uint32_t align) {
     const uint32_t aligned = (h.bot + (p2 - 1u)) & ~(p2 - 1u);
     if (aligned < h.top) {
         const uint32_t gap = h.top - aligned;
-        // Reserve 16 MiB headroom on MEM2 base heap so OSAllocFromSystem / erreula / LCAlloc
+        // Reserve 48 MiB headroom on MEM2 base heap so OSAllocFromSystem / Mono / erreula / LCAlloc
         // still succeed after a game allocates the entire reported MEM2 size into its root sub-heap!
-        const uint32_t reserve = (handle == MEM2_HEAP_HANDLE && gap > 0x2000000u) ? 0x1000000u : 0x10000u;
+        const uint32_t reserve = (handle == MEM2_HEAP_HANDLE && gap > 0x6000000u) ? 0x3000000u : 0x10000u;
         best = (gap > reserve) ? ((gap - reserve) & ~0xFFFu) : gap;
     }
     for (const auto& [addr, sz] : h.free_blocks) {
@@ -377,11 +439,11 @@ std::vector<std::string> CafeOsRuntime::recent_hle_trace() const {
 
 std::vector<std::string> CafeOsRuntime::debug_thread_states() const {
     std::vector<std::string> out;
-    static const char* kWaitNames[] = {"None", "MsgQueue", "Event", "Sema", "Cond", "ThreadExit"};
+    static const char* kWaitNames[] = {"None", "MsgQueue", "Event", "Sema", "Cond", "ThreadExit", "Mutex", "FastMutex"};
     for (size_t i = 0; i < threads_.size(); ++i) {
         const auto& t = threads_[i];
         char b[224];
-        const char* wn = kWaitNames[static_cast<size_t>(t.wait_kind) < 6 ? static_cast<size_t>(t.wait_kind) : 0];
+        const char* wn = kWaitNames[static_cast<size_t>(t.wait_kind) < 8 ? static_cast<size_t>(t.wait_kind) : 0];
         std::snprintf(b, sizeof(b), "[%zu] va=0x%08X '%s' prio=%d run=%d term=%d wait=%s(0x%X) PC=0x%08X LR=0x%08X",
                       i, t.thread_va, t.name.c_str(), t.priority, t.runnable ? 1 : 0, t.terminated ? 1 : 0,
                       wn, t.wait_obj, t.ctx.pc, t.ctx.lr);
@@ -777,22 +839,67 @@ bool CafeOsRuntime::schedule_next_thread(PpcCpuState& active_ctx, bool current_e
         }
     }
 
+    // Deadlock guard: if any thread has waited > 32 quanta on a mutex whose holder is stuck spinning,
+    // break the deadlock cleanly and throttle the stuck holder so MainThread keeps running smoothly!
+    for (auto& t : threads_) {
+        if (!t.terminated && !t.runnable && t.wait_kind == GuestThread::WaitKind::Mutex) {
+            t.wait_ticks++;
+            if (t.wait_ticks >= 32u && mem) {
+                const uint32_t m = t.wait_obj;
+                const uint32_t old_owner = mem->read32(m + 0x1C);
+                for (auto& ot : threads_) {
+                    if (ot.thread_va == old_owner && ot.thread_va != t.thread_va && !ot.terminated) {
+                        ot.sleep_quanta = 64u;
+                    }
+                }
+                mem->write32(m + 0x1C, t.thread_va);
+                mem->write32(m + 0x20, 1u);
+                t.wait_kind = GuestThread::WaitKind::None;
+                t.wait_ticks = 0;
+                t.runnable = true;
+            }
+        }
+    }
+
     const size_t n = threads_.size();
+    // Pass 1: pick a runnable, non-sleeping thread (skipping prio>=31 parked GC threads when others can run)
     for (size_t step = 1; step <= n; ++step) {
         const size_t idx = (active_thread_idx_ + step) % n;
-        if (threads_[idx].runnable && !threads_[idx].terminated) {
-            if (has_non_parked && threads_[idx].priority >= 31) continue;
-            if (idx == active_thread_idx_ && !current_exited) {
-                if (mem && threads_[idx].thread_va != 0) mem->write8(threads_[idx].thread_va + 0x324u, 2u);
-                return false;
-            }
-            active_thread_idx_ = idx;
-            active_thread_va_ = threads_[idx].thread_va;
-            active_ctx = threads_[idx].ctx;
-            active_ctx.halted = false;
-            if (mem && threads_[idx].thread_va != 0) mem->write8(threads_[idx].thread_va + 0x324u, 2u);
-            return true;
+        auto& cand = threads_[idx];
+        if (!cand.runnable || cand.terminated) continue;
+        if (has_non_parked && cand.priority >= 31) continue;
+        if (cand.sleep_quanta > 0) {
+            cand.sleep_quanta--;
+            continue;
         }
+        if (idx == active_thread_idx_ && !current_exited) {
+            if (mem && cand.thread_va != 0) mem->write8(cand.thread_va + 0x324u, 2u);
+            return false;
+        }
+        active_thread_idx_ = idx;
+        active_thread_va_ = cand.thread_va;
+        active_ctx = cand.ctx;
+        active_ctx.halted = false;
+        if (mem && cand.thread_va != 0) mem->write8(cand.thread_va + 0x324u, 2u);
+        return true;
+    }
+    // Pass 2: if every runnable thread was sleeping, wake the first runnable one immediately
+    for (size_t step = 1; step <= n; ++step) {
+        const size_t idx = (active_thread_idx_ + step) % n;
+        auto& cand = threads_[idx];
+        if (!cand.runnable || cand.terminated) continue;
+        if (has_non_parked && cand.priority >= 31) continue;
+        cand.sleep_quanta = 0;
+        if (idx == active_thread_idx_ && !current_exited) {
+            if (mem && cand.thread_va != 0) mem->write8(cand.thread_va + 0x324u, 2u);
+            return false;
+        }
+        active_thread_idx_ = idx;
+        active_thread_va_ = cand.thread_va;
+        active_ctx = cand.ctx;
+        active_ctx.halted = false;
+        if (mem && cand.thread_va != 0) mem->write8(cand.thread_va + 0x324u, 2u);
+        return true;
     }
     return false;
 }
@@ -939,9 +1046,14 @@ void CafeOsRuntime::register_coreinit() {
     handlers_["coreinit::OSBlockThreadsOnExit"] = noop_void;
     handlers_["coreinit::OSIsHomeButtonMenuEnabled"] = noop_one;
     handlers_["coreinit::OSEnableHomeButtonMenu"] = noop_one;
-    handlers_["coreinit::OSGetCoreId"]        = noop_one; // Core 1 = Wii U main app core
+    handlers_["coreinit::OSGetCoreId"]        = [this](PpcCpuState& ctx, GuestMemory&) {
+        ctx.gpr[3] = (active_thread_idx_ < threads_.size()) ? threads_[active_thread_idx_].core_id : 1u;
+    };
     handlers_["coreinit::OSGetCoreCount"]     = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 3; };
-    handlers_["coreinit::OSIsMainCore"]       = noop_one;
+    handlers_["coreinit::OSIsMainCore"]       = [this](PpcCpuState& ctx, GuestMemory&) {
+        const uint32_t cid = (active_thread_idx_ < threads_.size()) ? threads_[active_thread_idx_].core_id : 1u;
+        ctx.gpr[3] = (cid == 1u) ? 1u : 0u;
+    };
     handlers_["coreinit::OSGetStackPointer"]  = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = ctx.gpr[1]; };
     handlers_["coreinit::OSIsDebuggerInitialized"] = noop_zero;
     handlers_["coreinit::OSIsDebuggerPresent"]     = noop_zero;
@@ -952,7 +1064,15 @@ void CafeOsRuntime::register_coreinit() {
         ctx.halted = true;
     };
     handlers_["coreinit::OSYieldThread"]      = [this](PpcCpuState&, GuestMemory&) { yield_requested_ = true; };
-    handlers_["coreinit::OSSleepTicks"]       = [this](PpcCpuState&, GuestMemory&) { yield_requested_ = true; };
+    handlers_["coreinit::OSSleepTicks"]       = [this](PpcCpuState& ctx, GuestMemory&) {
+        if (active_thread_idx_ < threads_.size() && has_other_runnable_threads()) {
+            const uint64_t ticks = (static_cast<uint64_t>(ctx.gpr[3]) << 32) | ctx.gpr[4];
+            // Scale sleep skips cleanly (1ms ~= 62,156 ticks) so idle polling threads don't starve MainThread
+            const uint32_t skips = (ticks >= 500000ull) ? 8u : ((ticks >= 50000ull) ? 4u : 2u);
+            threads_[active_thread_idx_].sleep_quanta = skips;
+        }
+        yield_requested_ = true;
+    };
     handlers_["coreinit::OSSetThreadName"]    = [this](PpcCpuState& ctx, GuestMemory& mem) {
         const uint32_t tva = ctx.gpr[3];
         const std::string tname = ctx.gpr[4] ? mem.read_cstring(ctx.gpr[4], 64) : "";
@@ -984,8 +1104,29 @@ void CafeOsRuntime::register_coreinit() {
         }
         ctx.gpr[3] = 16;
     };
-    handlers_["coreinit::OSSetThreadAffinity"] = noop_one;
-    handlers_["coreinit::OSGetThreadAffinity"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = 7u; /* all 3 cores */ };
+    handlers_["coreinit::OSSetThreadAffinity"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t tva = ctx.gpr[3];
+        const uint32_t aff = ctx.gpr[4] & 7u;
+        const uint32_t cid = (aff == 1u) ? 0u : ((aff == 4u) ? 2u : 1u);
+        for (auto& t : threads_) {
+            if (t.thread_va == tva) {
+                t.core_id = cid;
+                if (tva) mem.write32(tva + 0x5C4u, cid);
+                break;
+            }
+        }
+        ctx.gpr[3] = 1;
+    };
+    handlers_["coreinit::OSGetThreadAffinity"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        const uint32_t tva = ctx.gpr[3];
+        for (const auto& t : threads_) {
+            if (t.thread_va == tva) {
+                ctx.gpr[3] = (t.core_id <= 2u) ? (1u << t.core_id) : 7u;
+                return;
+            }
+        }
+        ctx.gpr[3] = 7u;
+    };
     handlers_["coreinit::OSSetExceptionCallback"] = noop_zero;
     handlers_["coreinit::OSSetExceptionCallbackEx"] = noop_zero;
     handlers_["coreinit::OSGetAvailPhysAddrRange"] = [](PpcCpuState& ctx, GuestMemory& mem) {
@@ -1008,6 +1149,8 @@ void CafeOsRuntime::register_coreinit() {
         const uint32_t stack_top = ctx.gpr[7];
         const uint32_t stack_sz  = ctx.gpr[8];
         const int32_t  prio      = static_cast<int32_t>(ctx.gpr[9]);
+        const uint32_t attrib    = ctx.gpr[10] & 7u; // Bit 0=Core0, Bit 1=Core1, Bit 2=Core2
+        const uint32_t core_id   = (attrib == 1u) ? 0u : ((attrib == 4u) ? 2u : 1u);
         if (!thread_va || !entry_va) { ctx.gpr[3] = 0; return; }
 
         // Initialize OSThread header fields matching public WUT coreinit/thread.h layout:
@@ -1020,11 +1163,12 @@ void CafeOsRuntime::register_coreinit() {
         mem.write8(thread_va + 0x324, 1u);           // OS_THREAD_STATE_READY
         mem.write32(thread_va + 0x394, stack_top);
         mem.write32(thread_va + 0x398, stack_top - stack_sz);
-        mem.write32(thread_va + 0x5C4, 1);
+        mem.write32(thread_va + 0x5C4, core_id);
 
         GuestThread gt;
         gt.thread_va = thread_va;
         gt.priority = prio;
+        gt.core_id = core_id;
         gt.runnable = false; // Starts suspended until OSResumeThread()
         gt.terminated = false;
         gt.ctx.pc = entry_va;
@@ -1167,11 +1311,28 @@ void CafeOsRuntime::register_coreinit() {
         if (!m) return;
         const uint32_t owner = mem.read32(m + 0x1C);
         int32_t cnt = static_cast<int32_t>(mem.read32(m + 0x20));
-        if (owner == active_thread_va_) {
-            mem.write32(m + 0x20, static_cast<uint32_t>(cnt + 1));
-        } else {
+        if (owner == 0 || cnt <= 0) {
             mem.write32(m + 0x1C, active_thread_va_);
             mem.write32(m + 0x20, 1u);
+        } else if (owner == active_thread_va_) {
+            mem.write32(m + 0x20, static_cast<uint32_t>(cnt + 1));
+        } else {
+            // Real mutual exclusion: block until the owning thread calls OSUnlockMutex!
+            bool owner_alive = false;
+            for (const auto& t : threads_) {
+                if (t.thread_va == owner && !t.terminated) { owner_alive = true; break; }
+            }
+            if (owner_alive && has_other_runnable_threads() && active_thread_idx_ < threads_.size()) {
+                auto& cur = threads_[active_thread_idx_];
+                cur.wait_kind = GuestThread::WaitKind::Mutex;
+                cur.wait_obj = m;
+                cur.wait_ticks = 0;
+                cur.runnable = false;
+                yield_requested_ = true;
+            } else {
+                mem.write32(m + 0x1C, active_thread_va_);
+                mem.write32(m + 0x20, 1u);
+            }
         }
     };
     handlers_["coreinit::OSUnlockMutex"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
@@ -1181,10 +1342,20 @@ void CafeOsRuntime::register_coreinit() {
         int32_t cnt = static_cast<int32_t>(mem.read32(m + 0x20));
         if (owner == active_thread_va_ && cnt > 1) {
             mem.write32(m + 0x20, static_cast<uint32_t>(cnt - 1));
-        } else {
-            mem.write32(m + 0x1C, 0u);
-            mem.write32(m + 0x20, 0u);
+            return;
         }
+        // Hand mutex directly to the first waiting thread (prevents race corruption in Mono/sead!)
+        for (auto& t : threads_) {
+            if (t.wait_kind == GuestThread::WaitKind::Mutex && t.wait_obj == m) {
+                t.wait_kind = GuestThread::WaitKind::None;
+                t.runnable = true;
+                mem.write32(m + 0x1C, t.thread_va);
+                mem.write32(m + 0x20, 1u);
+                return;
+            }
+        }
+        mem.write32(m + 0x1C, 0u);
+        mem.write32(m + 0x20, 0u);
     };
     handlers_["coreinit::OSTryLockMutex"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
         const uint32_t m = ctx.gpr[3];
@@ -1202,10 +1373,64 @@ void CafeOsRuntime::register_coreinit() {
             ctx.gpr[3] = 0;
         }
     };
-    handlers_["coreinit::OSFastMutex_Init"] = noop_void;
-    handlers_["coreinit::OSFastMutex_Lock"] = noop_void;
-    handlers_["coreinit::OSFastMutex_Unlock"] = noop_void;
-    handlers_["coreinit::OSFastMutex_TryLock"] = noop_one;
+    handlers_["coreinit::OSFastMutex_Init"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        if (ctx.gpr[3]) fast_mutexes_[ctx.gpr[3]] = {0u, 0};
+    };
+    handlers_["coreinit::OSFastMutex_Lock"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        const uint32_t m = ctx.gpr[3];
+        if (!m) return;
+        auto& fm = fast_mutexes_[m];
+        if (fm.first == 0 || fm.second <= 0) {
+            fm.first = active_thread_va_;
+            fm.second = 1;
+        } else if (fm.first == active_thread_va_) {
+            fm.second++;
+        } else if (has_other_runnable_threads() && active_thread_idx_ < threads_.size()) {
+            auto& cur = threads_[active_thread_idx_];
+            cur.wait_kind = GuestThread::WaitKind::FastMutex;
+            cur.wait_obj = m;
+            cur.runnable = false;
+            yield_requested_ = true;
+        } else {
+            fm.first = active_thread_va_;
+            fm.second = 1;
+        }
+    };
+    handlers_["coreinit::OSFastMutex_Unlock"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        const uint32_t m = ctx.gpr[3];
+        if (!m) return;
+        auto& fm = fast_mutexes_[m];
+        if (fm.first == active_thread_va_ && fm.second > 1) {
+            fm.second--;
+            return;
+        }
+        for (auto& t : threads_) {
+            if (t.wait_kind == GuestThread::WaitKind::FastMutex && t.wait_obj == m) {
+                t.wait_kind = GuestThread::WaitKind::None;
+                t.runnable = true;
+                fm.first = t.thread_va;
+                fm.second = 1;
+                return;
+            }
+        }
+        fm.first = 0;
+        fm.second = 0;
+    };
+    handlers_["coreinit::OSFastMutex_TryLock"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        const uint32_t m = ctx.gpr[3];
+        if (!m) { ctx.gpr[3] = 0; return; }
+        auto& fm = fast_mutexes_[m];
+        if (fm.first == 0 || fm.second <= 0) {
+            fm.first = active_thread_va_;
+            fm.second = 1;
+            ctx.gpr[3] = 1;
+        } else if (fm.first == active_thread_va_) {
+            fm.second++;
+            ctx.gpr[3] = 1;
+        } else {
+            ctx.gpr[3] = 0;
+        }
+    };
     handlers_["coreinit::OSInitSpinLock"] = noop_void;
     handlers_["coreinit::OSAcquireSpinLock"] = noop_one;
     handlers_["coreinit::OSReleaseSpinLock"] = noop_one;
@@ -1310,22 +1535,55 @@ void CafeOsRuntime::register_coreinit() {
     };
     handlers_["coreinit::OSInitCond"]          = noop_void;
     handlers_["coreinit::OSInitCondEx"]        = noop_void;
-    handlers_["coreinit::OSSignalCond"] = [this](PpcCpuState& ctx, GuestMemory&) {
+    handlers_["coreinit::OSSignalCond"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
         const uint32_t cond_va = ctx.gpr[3];
         for (auto& t : threads_) {
             if (t.wait_kind == GuestThread::WaitKind::Cond && t.wait_obj == cond_va) {
+                const uint32_t m = t.wait_aux;
+                t.wait_aux = 0;
+                if (m) {
+                    const uint32_t owner = mem.read32(m + 0x1C);
+                    const int32_t cnt = static_cast<int32_t>(mem.read32(m + 0x20));
+                    if (owner != 0 && owner != t.thread_va && cnt > 0) {
+                        t.wait_kind = GuestThread::WaitKind::Mutex;
+                        t.wait_obj = m;
+                        continue;
+                    }
+                    mem.write32(m + 0x1C, t.thread_va);
+                    mem.write32(m + 0x20, 1u);
+                }
                 t.wait_kind = GuestThread::WaitKind::None;
                 t.runnable = true;
             }
         }
         yield_requested_ = true;
     };
-    handlers_["coreinit::OSWaitCond"] = [this](PpcCpuState& ctx, GuestMemory&) {
+    handlers_["coreinit::OSWaitCond"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
         const uint32_t cond_va = ctx.gpr[3];
+        const uint32_t m = ctx.gpr[4];
         if (has_other_runnable_threads() && active_thread_idx_ < threads_.size()) {
+            // Release associated mutex while waiting on condition variable
+            if (m && mem.read32(m + 0x1C) == active_thread_va_) {
+                bool handed = false;
+                for (auto& t : threads_) {
+                    if (t.wait_kind == GuestThread::WaitKind::Mutex && t.wait_obj == m) {
+                        t.wait_kind = GuestThread::WaitKind::None;
+                        t.runnable = true;
+                        mem.write32(m + 0x1C, t.thread_va);
+                        mem.write32(m + 0x20, 1u);
+                        handed = true;
+                        break;
+                    }
+                }
+                if (!handed) {
+                    mem.write32(m + 0x1C, 0u);
+                    mem.write32(m + 0x20, 0u);
+                }
+            }
             auto& cur = threads_[active_thread_idx_];
             cur.wait_kind = GuestThread::WaitKind::Cond;
             cur.wait_obj = cond_va;
+            cur.wait_aux = m;
             cur.runnable = false;
             yield_requested_ = true;
         }
@@ -1504,13 +1762,24 @@ void CafeOsRuntime::register_coreinit() {
     handlers_["coreinit::MEMFreeToDefaultHeap"] = [this](PpcCpuState& ctx, GuestMemory&) {
         heap_free_any(ctx.gpr[3]);
     };
-    handlers_["coreinit::MEMGetBaseHeapHandle"] = [](PpcCpuState& ctx, GuestMemory&) {
-        if (ctx.gpr[3] == 0) ctx.gpr[3] = MEM1_HEAP_HANDLE;
-        else if (ctx.gpr[3] == 1) ctx.gpr[3] = MEM2_HEAP_HANDLE;
-        else ctx.gpr[3] = FG_HEAP_HANDLE;
+    handlers_["coreinit::MEMGetBaseHeapHandle"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        const uint32_t arena = ctx.gpr[3];
+        if (auto it = base_heap_handles_.find(arena); it != base_heap_handles_.end()) {
+            ctx.gpr[3] = it->second;
+        } else if (arena == 0) {
+            ctx.gpr[3] = MEM1_HEAP_HANDLE;
+        } else if (arena == 1) {
+            ctx.gpr[3] = MEM2_HEAP_HANDLE;
+        } else {
+            ctx.gpr[3] = FG_HEAP_HANDLE;
+        }
     };
-    handlers_["coreinit::MEMSetBaseHeapHandle"] = [](PpcCpuState& ctx, GuestMemory&) {
-        ctx.gpr[3] = ctx.gpr[4];
+    handlers_["coreinit::MEMSetBaseHeapHandle"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        const uint32_t arena = ctx.gpr[3];
+        const uint32_t prev = base_heap_handles_.contains(arena) ? base_heap_handles_[arena]
+                              : (arena == 0 ? MEM1_HEAP_HANDLE : (arena == 1 ? MEM2_HEAP_HANDLE : FG_HEAP_HANDLE));
+        if (ctx.gpr[4]) base_heap_handles_[arena] = ctx.gpr[4];
+        ctx.gpr[3] = prev;
     };
     handlers_["coreinit::MEMCreateExpHeapEx"] = [this](PpcCpuState& ctx, GuestMemory&) {
         const uint32_t start = ctx.gpr[3], size = ctx.gpr[4];
@@ -1577,14 +1846,29 @@ void CafeOsRuntime::register_coreinit() {
         }
     };
     handlers_["coreinit::MEMAdjustFrmHeap"] = [this](PpcCpuState& ctx, GuestMemory&) {
-        auto& h = get_or_init_heap(ctx.gpr[3]);
+        const uint32_t handle = ctx.gpr[3];
+        auto& h = get_or_init_heap(handle);
         h.end = h.bot;
         h.top = h.bot;
-        ctx.gpr[3] = h.bot - h.start;
+        ctx.gpr[3] = (h.bot >= handle) ? (h.bot - handle) : (h.bot - h.start);
     };
     handlers_["coreinit::MEMAdjustExpHeap"] = [this](PpcCpuState& ctx, GuestMemory&) {
-        auto& h = get_or_init_heap(ctx.gpr[3]);
-        ctx.gpr[3] = h.bot - h.start;
+        const uint32_t handle = ctx.gpr[3];
+        auto& h = get_or_init_heap(handle);
+        // Reclaim any trailing free blocks right at h.bot before computing adjusted heap size
+        while (!h.free_blocks.empty()) {
+            auto last = std::prev(h.free_blocks.end());
+            if (last->first + last->second == h.bot) {
+                h.bot = last->first;
+                h.free_blocks.erase(last);
+            } else {
+                break;
+            }
+        }
+        const uint32_t new_end = std::max(h.bot, h.start);
+        h.end = new_end;
+        h.top = new_end;
+        ctx.gpr[3] = (new_end >= handle) ? (new_end - handle) : (new_end - h.start);
     };
     handlers_["coreinit::MEMGetAllocatableSizeForExpHeapEx"] = [this](PpcCpuState& ctx, GuestMemory&) {
         const uint32_t align = ctx.gpr[4] ? static_cast<uint32_t>(std::abs(static_cast<int32_t>(ctx.gpr[4]))) : 16u;
@@ -1597,9 +1881,11 @@ void CafeOsRuntime::register_coreinit() {
     handlers_["coreinit::MEMGetAllocatableSizeForBlockHeapEx"] = handlers_["coreinit::MEMGetAllocatableSizeForExpHeapEx"];
     handlers_["coreinit::MEMGetTotalFreeSizeForBlockHeap"]     = handlers_["coreinit::MEMGetTotalFreeSizeForExpHeap"];
     handlers_["coreinit::MEMGetSizeForMBlockExpHeap"] = [this](PpcCpuState& ctx, GuestMemory&) {
-        ctx.gpr[3] = heap_block_size(MEM2_HEAP_HANDLE, ctx.gpr[3]);
+        ctx.gpr[3] = heap_block_size_any(ctx.gpr[3]);
     };
-    handlers_["coreinit::MEMResizeForMBlockExpHeap"]           = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = ctx.gpr[5]; };
+    handlers_["coreinit::MEMResizeForMBlockExpHeap"] = [this](PpcCpuState& ctx, GuestMemory&) {
+        ctx.gpr[3] = heap_resize(ctx.gpr[3], ctx.gpr[4], ctx.gpr[5]);
+    };
     handlers_["coreinit::MEMSetGroupIDForExpHeap"]             = noop_zero;
     handlers_["coreinit::MEMGetGroupIDForExpHeap"]             = noop_zero;
     handlers_["coreinit::MEMCheckExpHeap"]                     = noop_one;
@@ -2348,13 +2634,46 @@ void CafeOsRuntime::register_coreinit() {
         ctx.gpr[3] = 0;
     };
 
-    // Real zlib125 HLE forwarding directly to our linked zlib
+    // Real zlib125 HLE forwarding directly to our linked zlib (used by BADLAND .pvr.gz, MK8, SM3DW!)
     handlers_["zlib125::crc32"] = [](PpcCpuState& ctx, GuestMemory& mem) {
         const uLong crc = ctx.gpr[3];
         const uint32_t buf_va = ctx.gpr[4];
         const uint32_t len = ctx.gpr[5];
         const uint8_t* p = buf_va ? mem.translate(buf_va, len) : nullptr;
         ctx.gpr[3] = static_cast<uint32_t>(::crc32(crc, p, len));
+    };
+    handlers_["zlib125::adler32"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+        const uLong ad = ctx.gpr[3];
+        const uint32_t buf_va = ctx.gpr[4];
+        const uint32_t len = ctx.gpr[5];
+        const uint8_t* p = buf_va ? mem.translate(buf_va, len) : nullptr;
+        ctx.gpr[3] = static_cast<uint32_t>(::adler32(ad, p, len));
+    };
+    handlers_["zlib125::compressBound"] = [](PpcCpuState& ctx, GuestMemory&) {
+        ctx.gpr[3] = static_cast<uint32_t>(::compressBound(ctx.gpr[3]));
+    };
+    handlers_["zlib125::compress"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t dst_va = ctx.gpr[3], dst_len_va = ctx.gpr[4];
+        const uint32_t src_va = ctx.gpr[5], src_len = ctx.gpr[6];
+        uLongf dst_len = mem.read32(dst_len_va);
+        uint8_t* dp = mem.translate(dst_va, dst_len);
+        const uint8_t* sp = mem.translate(src_va, src_len);
+        if (!dp || !sp) { ctx.gpr[3] = static_cast<uint32_t>(Z_MEM_ERROR); return; }
+        int rc = ::compress(dp, &dst_len, sp, src_len);
+        mem.write32(dst_len_va, static_cast<uint32_t>(dst_len));
+        ctx.gpr[3] = static_cast<uint32_t>(rc);
+    };
+    handlers_["zlib125::compress2"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t dst_va = ctx.gpr[3], dst_len_va = ctx.gpr[4];
+        const uint32_t src_va = ctx.gpr[5], src_len = ctx.gpr[6];
+        const int level = static_cast<int>(static_cast<int32_t>(ctx.gpr[7]));
+        uLongf dst_len = mem.read32(dst_len_va);
+        uint8_t* dp = mem.translate(dst_va, dst_len);
+        const uint8_t* sp = mem.translate(src_va, src_len);
+        if (!dp || !sp) { ctx.gpr[3] = static_cast<uint32_t>(Z_MEM_ERROR); return; }
+        int rc = ::compress2(dp, &dst_len, sp, src_len, level);
+        mem.write32(dst_len_va, static_cast<uint32_t>(dst_len));
+        ctx.gpr[3] = static_cast<uint32_t>(rc);
     };
     handlers_["zlib125::uncompress"] = [](PpcCpuState& ctx, GuestMemory& mem) {
         const uint32_t dst_va = ctx.gpr[3], dst_len_va = ctx.gpr[4];
@@ -2366,6 +2685,136 @@ void CafeOsRuntime::register_coreinit() {
         int rc = ::uncompress(dp, &dst_len, sp, src_len);
         mem.write32(dst_len_va, static_cast<uint32_t>(dst_len));
         ctx.gpr[3] = static_cast<uint32_t>(rc);
+    };
+    auto init_inflate_stream = [this](uint32_t strm_va, int window_bits, GuestMemory& mem) -> int {
+        if (!strm_va) return Z_STREAM_ERROR;
+        auto zs = std::shared_ptr<z_stream>(new z_stream{}, [](z_stream* p) {
+            ::inflateEnd(p);
+            delete p;
+        });
+        const int rc = ::inflateInit2(zs.get(), window_bits);
+        if (rc == Z_OK) {
+            zlib_inflate_streams_[strm_va] = zs;
+            mem.write32(strm_va + 0x08, 0); // total_in
+            mem.write32(strm_va + 0x14, 0); // total_out
+            mem.write32(strm_va + 0x18, 0); // msg
+            mem.write32(strm_va + 0x1C, 0x5A4C4942u); // non-null state sentinel
+            mem.write32(strm_va + 0x30, static_cast<uint32_t>(zs->adler));
+        }
+        return rc;
+    };
+    handlers_["zlib125::inflateInit_"] = [init_inflate_stream](PpcCpuState& ctx, GuestMemory& mem) {
+        ctx.gpr[3] = static_cast<uint32_t>(init_inflate_stream(ctx.gpr[3], MAX_WBITS, mem));
+    };
+    handlers_["zlib125::inflateInit2_"] = [init_inflate_stream](PpcCpuState& ctx, GuestMemory& mem) {
+        const int wbits = static_cast<int>(static_cast<int32_t>(ctx.gpr[4]));
+        ctx.gpr[3] = static_cast<uint32_t>(init_inflate_stream(ctx.gpr[3], wbits, mem));
+    };
+    handlers_["zlib125::inflate"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t strm_va = ctx.gpr[3];
+        const int flush = static_cast<int>(static_cast<int32_t>(ctx.gpr[4]));
+        auto it = zlib_inflate_streams_.find(strm_va);
+        if (it == zlib_inflate_streams_.end()) { ctx.gpr[3] = static_cast<uint32_t>(Z_STREAM_ERROR); return; }
+        auto* zs = static_cast<z_stream*>(it->second.get());
+        const uint32_t in_va  = mem.read32(strm_va + 0x00);
+        const uint32_t in_av  = mem.read32(strm_va + 0x04);
+        const uint32_t out_va = mem.read32(strm_va + 0x0C);
+        const uint32_t out_av = mem.read32(strm_va + 0x10);
+        uint8_t* in_p  = (in_va && in_av) ? mem.translate(in_va, in_av) : nullptr;
+        uint8_t* out_p = (out_va && out_av) ? mem.translate(out_va, out_av) : nullptr;
+        zs->next_in = in_p;
+        zs->avail_in = in_p ? in_av : 0u;
+        zs->next_out = out_p;
+        zs->avail_out = out_p ? out_av : 0u;
+        const int rc = ::inflate(zs, flush);
+        const uint32_t consumed = (in_p ? in_av : 0u) - zs->avail_in;
+        const uint32_t produced = (out_p ? out_av : 0u) - zs->avail_out;
+        mem.write32(strm_va + 0x00, in_va + consumed);
+        mem.write32(strm_va + 0x04, zs->avail_in);
+        mem.write32(strm_va + 0x08, static_cast<uint32_t>(zs->total_in));
+        mem.write32(strm_va + 0x0C, out_va + produced);
+        mem.write32(strm_va + 0x10, zs->avail_out);
+        mem.write32(strm_va + 0x14, static_cast<uint32_t>(zs->total_out));
+        mem.write32(strm_va + 0x30, static_cast<uint32_t>(zs->adler));
+        ctx.gpr[3] = static_cast<uint32_t>(rc);
+    };
+    handlers_["zlib125::inflateReset"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t strm_va = ctx.gpr[3];
+        auto it = zlib_inflate_streams_.find(strm_va);
+        if (it == zlib_inflate_streams_.end()) { ctx.gpr[3] = static_cast<uint32_t>(Z_STREAM_ERROR); return; }
+        auto* zs = static_cast<z_stream*>(it->second.get());
+        const int rc = ::inflateReset(zs);
+        mem.write32(strm_va + 0x08, 0);
+        mem.write32(strm_va + 0x14, 0);
+        ctx.gpr[3] = static_cast<uint32_t>(rc);
+    };
+    handlers_["zlib125::inflateEnd"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t strm_va = ctx.gpr[3];
+        zlib_inflate_streams_.erase(strm_va);
+        if (strm_va) mem.write32(strm_va + 0x1C, 0);
+        ctx.gpr[3] = static_cast<uint32_t>(Z_OK);
+    };
+    auto init_deflate_stream = [this](uint32_t strm_va, int level, int method, int wbits, int mem_level, int strat, GuestMemory& mem) -> int {
+        if (!strm_va) return Z_STREAM_ERROR;
+        auto zs = std::shared_ptr<z_stream>(new z_stream{}, [](z_stream* p) {
+            ::deflateEnd(p);
+            delete p;
+        });
+        const int rc = ::deflateInit2(zs.get(), level, method, wbits, mem_level, strat);
+        if (rc == Z_OK) {
+            zlib_deflate_streams_[strm_va] = zs;
+            mem.write32(strm_va + 0x08, 0);
+            mem.write32(strm_va + 0x14, 0);
+            mem.write32(strm_va + 0x18, 0);
+            mem.write32(strm_va + 0x1C, 0x5A4C4943u);
+        }
+        return rc;
+    };
+    handlers_["zlib125::deflateInit_"] = [init_deflate_stream](PpcCpuState& ctx, GuestMemory& mem) {
+        const int level = static_cast<int>(static_cast<int32_t>(ctx.gpr[4]));
+        ctx.gpr[3] = static_cast<uint32_t>(init_deflate_stream(ctx.gpr[3], level, Z_DEFLATED, MAX_WBITS, 8, Z_DEFAULT_STRATEGY, mem));
+    };
+    handlers_["zlib125::deflateInit2_"] = [init_deflate_stream](PpcCpuState& ctx, GuestMemory& mem) {
+        ctx.gpr[3] = static_cast<uint32_t>(init_deflate_stream(
+            ctx.gpr[3], static_cast<int>(static_cast<int32_t>(ctx.gpr[4])),
+            static_cast<int>(static_cast<int32_t>(ctx.gpr[5])),
+            static_cast<int>(static_cast<int32_t>(ctx.gpr[6])),
+            static_cast<int>(static_cast<int32_t>(ctx.gpr[7])),
+            static_cast<int>(static_cast<int32_t>(ctx.gpr[8])), mem));
+    };
+    handlers_["zlib125::deflate"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t strm_va = ctx.gpr[3];
+        const int flush = static_cast<int>(static_cast<int32_t>(ctx.gpr[4]));
+        auto it = zlib_deflate_streams_.find(strm_va);
+        if (it == zlib_deflate_streams_.end()) { ctx.gpr[3] = static_cast<uint32_t>(Z_STREAM_ERROR); return; }
+        auto* zs = static_cast<z_stream*>(it->second.get());
+        const uint32_t in_va  = mem.read32(strm_va + 0x00);
+        const uint32_t in_av  = mem.read32(strm_va + 0x04);
+        const uint32_t out_va = mem.read32(strm_va + 0x0C);
+        const uint32_t out_av = mem.read32(strm_va + 0x10);
+        uint8_t* in_p  = (in_va && in_av) ? mem.translate(in_va, in_av) : nullptr;
+        uint8_t* out_p = (out_va && out_av) ? mem.translate(out_va, out_av) : nullptr;
+        zs->next_in = in_p;
+        zs->avail_in = in_p ? in_av : 0u;
+        zs->next_out = out_p;
+        zs->avail_out = out_p ? out_av : 0u;
+        const int rc = ::deflate(zs, flush);
+        const uint32_t consumed = (in_p ? in_av : 0u) - zs->avail_in;
+        const uint32_t produced = (out_p ? out_av : 0u) - zs->avail_out;
+        mem.write32(strm_va + 0x00, in_va + consumed);
+        mem.write32(strm_va + 0x04, zs->avail_in);
+        mem.write32(strm_va + 0x08, static_cast<uint32_t>(zs->total_in));
+        mem.write32(strm_va + 0x0C, out_va + produced);
+        mem.write32(strm_va + 0x10, zs->avail_out);
+        mem.write32(strm_va + 0x14, static_cast<uint32_t>(zs->total_out));
+        mem.write32(strm_va + 0x30, static_cast<uint32_t>(zs->adler));
+        ctx.gpr[3] = static_cast<uint32_t>(rc);
+    };
+    handlers_["zlib125::deflateEnd"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t strm_va = ctx.gpr[3];
+        zlib_deflate_streams_.erase(strm_va);
+        if (strm_va) mem.write32(strm_va + 0x1C, 0);
+        ctx.gpr[3] = static_cast<uint32_t>(Z_OK);
     };
 }
 
@@ -2526,10 +2975,30 @@ void CafeOsRuntime::register_gx2() {
         if (ctx.gpr[5]) mem.write32(ctx.gpr[5], 0x1000u);
     };
     handlers_["gx2::GX2InitTextureRegs"]     = noop;
-    handlers_["gx2::GX2InitSampler"]         = noop;
+    handlers_["gx2::GX2InitSampler"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+        // GX2InitSampler(GX2Sampler* sampler, GX2TexClampMode clampMode, GX2TexXYFilterMode filterMode)
+        if (ctx.gpr[3]) {
+            const uint32_t c = ctx.gpr[4] & 7u;
+            const uint32_t f = ctx.gpr[5] & 3u;
+            const uint32_t w0 = c | (c << 3) | (c << 6) | (f << 16) | 0x80000000u;
+            mem.write32(ctx.gpr[3] + 0x00, w0);
+            mem.write32(ctx.gpr[3] + 0x04, 0u);
+            mem.write32(ctx.gpr[3] + 0x08, 0u);
+        }
+    };
     handlers_["gx2::GX2InitSamplerXYFilter"] = noop;
     handlers_["gx2::GX2InitSamplerZMFilter"] = noop;
-    handlers_["gx2::GX2InitSamplerClamping"] = noop;
+    handlers_["gx2::GX2InitSamplerClamping"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+        // GX2InitSamplerClamping(GX2Sampler* sampler, clampX, clampY, clampZ)
+        if (ctx.gpr[3]) {
+            const uint32_t old = mem.read32(ctx.gpr[3] + 0x00);
+            const uint32_t cx = ctx.gpr[4] & 7u;
+            const uint32_t cy = ctx.gpr[5] & 7u;
+            const uint32_t cz = ctx.gpr[6] & 7u;
+            const uint32_t w0 = (old & ~0x1FFu) | cx | (cy << 3) | (cz << 6) | 0x80000000u;
+            mem.write32(ctx.gpr[3] + 0x00, w0);
+        }
+    };
     handlers_["gx2::GX2InitSamplerLOD"]      = noop;
     handlers_["gx2::GX2InitSamplerDepthCompare"] = noop;
     handlers_["gx2::GX2InitSamplerBorderType"]   = noop;
@@ -2845,7 +3314,9 @@ void CafeOsRuntime::register_gx2() {
     handlers_["gx2::GX2SetPixelTexture"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
         if (gx2_) gx2_->set_pixel_texture(mem, ctx.gpr[4], ctx.gpr[3]);
     };
-    handlers_["gx2::GX2SetPixelSampler"]      = noop;
+    handlers_["gx2::GX2SetPixelSampler"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        if (gx2_) gx2_->set_pixel_sampler(mem, ctx.gpr[4], ctx.gpr[3]);
+    };
 
     // GX2R Resource Buffer APIs (real guest-RAM allocation + lock/unlock)
     handlers_["gx2::GX2RSetAllocator"] = [this](PpcCpuState& ctx, GuestMemory&) {
@@ -3125,8 +3596,9 @@ void CafeOsRuntime::register_gx2() {
     handlers_["gx2::GX2Invalidate"] = [this](PpcCpuState& ctx, GuestMemory&) {
         if (gx2_) {
             const uint32_t mode = ctx.gpr[3];
-            // Bump texture validation epoch on GX2_INVALIDATE_MODE_TEXTURE (0x02) or CPU_TEXTURE (0x40) or ALL (0)
-            if (mode == 0u || (mode & 0x42u) != 0u) {
+            // Only bump texture validation epoch on GX2_INVALIDATE_MODE_TEXTURE (0x02) or ALL (0).
+            // Do NOT trigger on 0x40 (GX2_INVALIDATE_MODE_CPU) — BADLAND flushes vertex buffers with 0x41 20x/frame!
+            if (mode == 0u || (mode & 0x02u) != 0u) {
                 gx2_->invalidate_textures();
             }
         }
@@ -3514,7 +3986,7 @@ void CafeOsRuntime::register_nn_save() {
     handlers_["nn_ac::Initialize__Q2_2nn2acFv"] = zero;
     handlers_["nn_ac::Finalize__Q2_2nn2acFv"] = zero;
     handlers_["nn_ac::Connect__Q2_2nn2acFv"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = static_cast<uint32_t>(-1); /* offline */ };
-    handlers_["nn_ac::ConnectAsync__Q2_2nn2acFv"] = handlers_["nn_ac::Connect__Q2_2nn2acFv"];
+    handlers_["nn_ac::ConnectAsync__Q2_2nn2acFv"] = zero; // Async accepted; GetConnectStatus reports Offline (0)
     handlers_["nn_ac::Close__Q2_2nn2acFv"] = zero;
     handlers_["nn_ac::GetStatus__Q2_2nn2acFPQ3_2nn2ac6Status"] = [](PpcCpuState& ctx, GuestMemory& mem) {
         if (ctx.gpr[3]) mem.write32(ctx.gpr[3], 0); // Offline

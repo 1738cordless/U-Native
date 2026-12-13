@@ -96,6 +96,8 @@ class GameActivity : ComponentActivity(), SensorEventListener {
     private var sessionSecondsState = mutableLongStateOf(0L)
 
     private var activeTitleId: String = ""
+    private var activeTitleName: String = "U Native"
+    private var launchLogCaptured: Boolean = false
     private var resumeElapsedMs: Long = 0L
     private var persistedSecondsThisLaunch: Long = 0L
     private var drawerCommandSeq: Long = 0L
@@ -113,6 +115,7 @@ class GameActivity : ComponentActivity(), SensorEventListener {
         val titleName = intent.getStringExtra("title_name") ?: "U Native"
         val titleId = intent.getStringExtra("title_id") ?: "session"
         activeTitleId = titleId
+        activeTitleName = titleName
 
         val themeMode = AppThemeMode.entries.firstOrNull {
             it.id == intent.getIntExtra("theme_mode", AppThemeMode.DARK.id)
@@ -511,15 +514,33 @@ class GameActivity : ComponentActivity(), SensorEventListener {
         }
     }
 
+    private fun captureLaunchLogOnce(reason: String) {
+        if (launchLogCaptured || !sessionStarted) return
+        launchLogCaptured = true
+        val appCtx = applicationContext
+        val tid = activeTitleId
+        val tname = activeTitleName
+        val sec = persistedSecondsThisLaunch
+        try {
+            LogShareHelper.captureLaunchLog(
+                context = appCtx,
+                titleId = tid,
+                titleName = tname,
+                extraNotes = "Exit reason: $reason | Session duration: ${sec}s"
+            )
+        } catch (_: Throwable) {}
+    }
+
     private fun exitToLibrary() {
         if (exitingToLibrary) return
         exitingToLibrary = true
         drawerOpenState.value = false
         flushPlaytime()
-        // Signal the native CPU/Vulkan loop to halt immediately without blocking the UI thread
+        // Signal the native CPU/Vulkan loop to halt, capture the per-game launch log while diagnostics are intact, then stop
         try {
             UNativeBridge.nativeRequestStop()
         } catch (_: Throwable) {}
+        captureLaunchLogOnce("Returned to Library")
         Thread {
             try {
                 UNativeBridge.nativeStopGame()
@@ -540,6 +561,7 @@ class GameActivity : ComponentActivity(), SensorEventListener {
         try {
             UNativeBridge.nativeRequestStop()
         } catch (_: Throwable) {}
+        captureLaunchLogOnce("Session Closed")
         Thread {
             try {
                 UNativeBridge.nativeStopGame()

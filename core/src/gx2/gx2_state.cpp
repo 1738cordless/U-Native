@@ -96,7 +96,7 @@ size_t latte_macro_tiled_byte_offset(uint32_t x, uint32_t y, uint32_t bpp_bits, 
     const uint32_t bank_bit1 = ((y >> 4) ^ (x >> 4)) & 1u;
     const uint32_t bank = ((bank_bit0 | (bank_bit1 << 1)) ^ bank_swizzle) & 3u;
 
-    const uint32_t macro_tiles_per_row = std::max(1u, pitch / macro_tile_width);
+    const uint32_t macro_tiles_per_row = std::max(1u, (pitch + macro_tile_width - 1u) / macro_tile_width);
     const uint32_t macro_tile_index = (y / macro_tile_height) * macro_tiles_per_row + (x / macro_tile_width);
 
     // Unified R600/Latte byte address assembly for all bpp (8, 16, 32, 64, 128 bits/element):
@@ -146,6 +146,9 @@ void Gx2State::init(uint32_t cmd_buffer_addr, uint32_t cmd_buffer_size) {
     vs_va_cache_.clear();
     ps_va_cache_.clear();
     tex_invalidate_epoch_ = 1;
+    frame_counter_ = 1;
+    active_wrap_u_ = Gx2TexWrapMode::ClampToEdge;
+    active_wrap_v_ = Gx2TexWrapMode::ClampToEdge;
     fetch_shaders_.clear();
     active_fetch_shader_va_ = 0;
     vs_uniform_regs_.fill(0.0f);
@@ -216,6 +219,9 @@ void Gx2State::call_display_list(const GuestMemory& mem, uint32_t dl_va) {
                 break;
             case DisplayListOp::Kind::PixelTexture:
                 set_pixel_texture(mem, op.u0, op.u1);
+                break;
+            case DisplayListOp::Kind::PixelSampler:
+                set_pixel_sampler(mem, op.u0, op.u1);
                 break;
             case DisplayListOp::Kind::BlendMode:
                 set_additive_blend(op.u0 != 0);
@@ -359,6 +365,42 @@ void Gx2State::set_additive_blend(bool additive) {
     additive_blend_ = additive;
 }
 
+void Gx2State::set_pixel_sampler(const GuestMemory& mem, uint32_t slot, uint32_t sampler_va) {
+    if (recording_dl_va_) {
+        if (slot == 0) {
+            display_lists_[recording_dl_va_].push_back(DisplayListOp{DisplayListOp::Kind::PixelSampler, slot, sampler_va, 0, 0, 0, 0, 0, 0, 0, 0, {}});
+        }
+        return;
+    }
+    if (slot != 0) return;
+    if (!sampler_va) {
+        active_wrap_u_ = Gx2TexWrapMode::ClampToEdge;
+        active_wrap_v_ = Gx2TexWrapMode::ClampToEdge;
+        return;
+    }
+    // GX2Sampler::regs[0] (SQ_TEX_SAMPLER_WORD0_N): bits 0..2 = CLAMP_X, bits 3..5 = CLAMP_Y
+    // 0=WRAP (Repeat), 1=MIRROR (MirroredRepeat), 2=CLAMP_LAST_TEXEL (ClampToEdge),
+    // 3=MIRROR_ONCE_LAST_TEXEL, 4=CLAMP_HALF_BORDER, 5=MIRROR_ONCE_HALF_BORDER, 6=CLAMP_BORDER, 7=MIRROR_ONCE_BORDER
+    const uint32_t w0 = mem.read32(sampler_va + 0x00);
+    if (w0 == 0u) {
+        active_wrap_u_ = Gx2TexWrapMode::ClampToEdge;
+        active_wrap_v_ = Gx2TexWrapMode::ClampToEdge;
+        return;
+    }
+    auto decode_clamp = [](uint32_t c) -> Gx2TexWrapMode {
+        switch (c & 7u) {
+            case 0u: return Gx2TexWrapMode::Repeat;
+            case 1u:
+            case 3u:
+            case 5u:
+            case 7u: return Gx2TexWrapMode::MirroredRepeat;
+            default: return Gx2TexWrapMode::ClampToEdge;
+        }
+    };
+    active_wrap_u_ = decode_clamp(w0 & 7u);
+    active_wrap_v_ = decode_clamp((w0 >> 3) & 7u);
+}
+
 void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t tex_va) {
     if (recording_dl_va_) {
         if (slot == 0) {
@@ -411,6 +453,7 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
         it->second.raw_w == w && it->second.raw_h == h &&
         it->second.raw_fmt == fmt && it->second.raw_pitch == pitch &&
         it->second.raw_tile == tile_mode && it->second.raw_comp == comp_map) {
+        it->second.last_used_frame = frame_counter_;
         active_tex0_va_ = img_va;
         active_tex0_hash_ = it->second.hash;
         return;
@@ -424,9 +467,9 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
     const bool is_bc5 = (fmt_base == 0x35u);
     const bool is_bc  = (is_bc1 || is_bc2 || is_bc3 || is_bc4 || is_bc5);
     uint32_t bpp = 4;
-    if (fmt_base == 0x01) bpp = 1;
-    else if (fmt_base == 0x07 || fmt_base == 0x08 || fmt_base == 0x0B) bpp = 2;
-    else if (fmt_base == 0x1A) bpp = 4;
+    if (fmt_base == 0x01 || fmt_base == 0x02) bpp = 1; // R8 / R4_G4 (Wii U .bffnt font glyph format!)
+    else if (fmt_base == 0x05 || fmt_base == 0x07 || fmt_base == 0x08 || fmt_base == 0x0A || fmt_base == 0x0B) bpp = 2;
+    else if (fmt_base == 0x0F || fmt_base == 0x1A) bpp = 4;
     else if (is_bc) bpp = (is_bc1 || is_bc4) ? 8u : 16u; // bytes per 4x4 BC block
     else {
         if (trace_draws_) {
@@ -481,6 +524,7 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
 
     if (auto it = decoded_textures_.find(img_va); it != decoded_textures_.end() && it->second.hash == hval) {
         it->second.validated_epoch = tex_invalidate_epoch_;
+        it->second.last_used_frame = frame_counter_;
         it->second.raw_w = w;
         it->second.raw_h = h;
         it->second.raw_fmt = fmt;
@@ -497,13 +541,24 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
         Logger::info("GX2Tex", tbuf);
     }
 
-    // Evict cache if over 192 MiB budget
-    constexpr size_t MAX_TEX_CACHE_BYTES = 192u * 1024u * 1024u;
+    // True LRU eviction over 384 MiB budget — NEVER nuke active textures used on the current frame!
+    constexpr size_t MAX_TEX_CACHE_BYTES = 384u * 1024u * 1024u;
     const uint32_t out_w = (w > 2048u) ? (w >> 1) : w;
     const uint32_t out_h = (h > 2048u) ? (h >> 1) : h;
-    if (decoded_texture_bytes_ + static_cast<size_t>(out_w) * out_h * 4u > MAX_TEX_CACHE_BYTES) {
-        decoded_textures_.clear();
-        decoded_texture_bytes_ = 0;
+    const size_t new_bytes = static_cast<size_t>(out_w) * out_h * 4u;
+    while (!decoded_textures_.empty() && decoded_texture_bytes_ + new_bytes > MAX_TEX_CACHE_BYTES) {
+        auto victim = decoded_textures_.end();
+        uint64_t oldest_frame = UINT64_MAX;
+        for (auto it = decoded_textures_.begin(); it != decoded_textures_.end(); ++it) {
+            if (it->first == img_va) continue;
+            if (it->second.last_used_frame < frame_counter_ && it->second.last_used_frame < oldest_frame) {
+                oldest_frame = it->second.last_used_frame;
+                victim = it;
+            }
+        }
+        if (victim == decoded_textures_.end()) break; // All cached textures are actively needed on this frame!
+        decoded_texture_bytes_ -= victim->second.rgba.size();
+        decoded_textures_.erase(victim);
     }
 
     Gx2DecodedTexture dt;
@@ -512,6 +567,7 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
     dt.height = h;
     dt.hash = hval;
     dt.validated_epoch = tex_invalidate_epoch_;
+    dt.last_used_frame = frame_counter_;
     dt.raw_w = w;
     dt.raw_h = h;
     dt.raw_fmt = fmt;
@@ -527,12 +583,14 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
     const bool identity_comp = (comp_map == 0u || comp_map == 0x00010203u);
 
     const uint32_t bpp_bits = bpp * 8u;
-    const bool is_macro_tiled = (tile_mode >= 4u && tile_mode <= 15u);
-    const bool is_micro_tiled = (tile_mode == 2u || tile_mode == 3u);
+    // Wii U GX2_TILE_MODE_DEFAULT (0) resolves to 2D_TILED_THIN1 (4) on hardware for BCn textures (e.g. .bffnt FontData.szs!)
+    const uint32_t eff_tile = (tile_mode == 0u && is_bc && w >= 32u && h >= 16u) ? 4u : tile_mode;
+    const bool is_macro_tiled = (eff_tile >= 4u && eff_tile <= 15u);
+    const bool is_micro_tiled = (eff_tile == 2u || eff_tile == 3u);
 
     auto compute_elem_byte_offset = [&](uint32_t ex, uint32_t ey, uint32_t epitch) -> size_t {
         if (is_macro_tiled) {
-            return latte_macro_tiled_byte_offset(ex, ey, bpp_bits, epitch, tile_mode, swizzle);
+            return latte_macro_tiled_byte_offset(ex, ey, bpp_bits, epitch, eff_tile, swizzle);
         }
         if (is_micro_tiled) {
             const uint32_t tx = ex >> 3, ty = ey >> 3;
@@ -565,8 +623,23 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
             out[1] = static_cast<uint8_t>(((v >> 4)  & 0xFu) * 17u);
             out[2] = static_cast<uint8_t>(((v >> 8)  & 0xFu) * 17u);
             out[3] = static_cast<uint8_t>(((v >> 12) & 0xFu) * 17u);
+        } else if (fmt_base == 0x0A) { // R5G5B5A1
+            const uint16_t v = static_cast<uint16_t>(p[0] | (p[1] << 8));
+            out[0] = static_cast<uint8_t>(( v        & 0x1Fu) * 255u / 31u);
+            out[1] = static_cast<uint8_t>(((v >> 5)  & 0x1Fu) * 255u / 31u);
+            out[2] = static_cast<uint8_t>(((v >> 10) & 0x1Fu) * 255u / 31u);
+            out[3] = (v & 0x8000u) ? 255u : 0u;
+        } else if (fmt_base == 0x05) { // UNORM_R16
+            out[0] = p[1]; out[1] = p[1]; out[2] = p[1]; out[3] = p[1];
+        } else if (fmt_base == 0x0F) { // UNORM_R16_G16
+            out[0] = p[1]; out[1] = p[3]; out[2] = 0u; out[3] = 255u;
         } else if (fmt_base == 0x07) { // RG8 / LA8
             out[0] = p[0]; out[1] = p[1]; out[2] = 0u; out[3] = 255u;
+        } else if (fmt_base == 0x02) { // UNORM_R4_G4 (Wii U .bffnt LA4 font texture!)
+            out[0] = static_cast<uint8_t>((p[0] & 0xFu) * 17u);
+            out[1] = static_cast<uint8_t>(((p[0] >> 4) & 0xFu) * 17u);
+            out[2] = 0u;
+            out[3] = 255u;
         } else { // R8 / A8
             out[0] = p[0]; out[1] = p[0]; out[2] = p[0]; out[3] = p[0];
         }
@@ -887,7 +960,7 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
         }
         if (!has_pos_stream) pos_stream = it->second[0];
 
-        // Pass 2: find Color (RGBA8 0x0A or secondary FLOAT4 0x13) and UV (secondary FLOAT2 0x0D)
+        // Pass 2: find Color (RGBA8 0x0A or secondary FLOAT4 0x13) and UV (secondary FLOAT2 0x0D or FLOAT3 0x11 for 2D array fonts!)
         for (const auto& s : it->second) {
             if (s.location == pos_stream.location && s.buffer == pos_stream.buffer && s.offset == pos_stream.offset) {
                 continue;
@@ -896,7 +969,7 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
             if (!has_color_stream && (fb == 0x0Au || fb == 0x13u)) {
                 col_stream = s;
                 has_color_stream = true;
-            } else if (!has_uv_stream && fb == 0x0Du) {
+            } else if (!has_uv_stream && (fb == 0x0Du || fb == 0x11u)) {
                 uv_stream = s;
                 has_uv_stream = true;
             }
@@ -929,13 +1002,16 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
 
     // Detect Nintendo nw::lyt / agl unit-quad layout draws (single FLOAT2 [0..1] stream, no explicit UV stream)
     // Layout uniforms carry pane rect (w, h, ox, oy) at reg 56/60/64 and 2x4 UV transform right before it (reg 48/52).
+    // Note: nw::lyt ALSO uploads a 4x4 MVP matrix in vs_uniform_regs_[0..15] (used in SM3DW WindowControllerGuide!)
+    // so we MUST expand the unit quad by (lyt_w, lyt_h, lyt_ox, lyt_oy) BEFORE multiplying by MVP!
     bool is_lyt_unit_quad = false;
     float lyt_w = vp_w, lyt_h = vp_h, lyt_ox = -vp_w * 0.5f, lyt_oy = vp_h * 0.5f;
     bool has_lyt_uv_mtx = false;
     float lyt_u_row[4] = {1.0f, 0.0f, 0.0f, 0.0f};
     float lyt_v_row[4] = {0.0f, -1.0f, 0.0f, 1.0f};
-    if (!use_mvp && !has_uv_stream && (pos_stream.format & 0x3Fu) == 0x0Du && count <= 6 &&
-        active_tex0_va_ != 0 && decoded_textures_.contains(active_tex0_va_)) {
+    if (!has_uv_stream && (pos_stream.format & 0x3Fu) == 0x0Du && count <= 6 &&
+        active_tex0_va_ != 0 && decoded_textures_.contains(active_tex0_va_) &&
+        (!use_mvp || last_lyt_pane_slot_ != 0u)) {
         is_lyt_unit_quad = true;
         // Prefer the most recently written nw::lyt pane-size slot so stale slots never override a new draw
         const uint32_t candidate_slots[4] = {last_lyt_pane_slot_, 64u, 60u, 56u};
@@ -1113,29 +1189,33 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
         if (!is_finite_f(y)) y = 0.0f;
         if (!is_finite_f(z)) z = 0.0f;
 
-        float ox = x, oy = y, oz = z, ow = w;
+        float vx = x, vy = y, vz = z;
+        if (is_lyt_unit_quad) {
+            vx = x * lyt_w + lyt_ox;
+            vy = lyt_oy - y * lyt_h;
+            vz = 0.0f;
+        }
+        float ox = vx, oy = vy, oz = vz, ow = w;
         if (use_mvp) {
             const auto& m = vs_uniform_regs_;
             if (mvp_row_major) {
-                ox = m[0]  * x + m[1]  * y + m[2]  * z + m[3]  * w;
-                oy = m[4]  * x + m[5]  * y + m[6]  * z + m[7]  * w;
-                oz = m[8]  * x + m[9]  * y + m[10] * z + m[11] * w;
-                ow = m[12] * x + m[13] * y + m[14] * z + m[15] * w;
+                ox = m[0]  * vx + m[1]  * vy + m[2]  * vz + m[3]  * w;
+                oy = m[4]  * vx + m[5]  * vy + m[6]  * vz + m[7]  * w;
+                oz = m[8]  * vx + m[9]  * vy + m[10] * vz + m[11] * w;
+                ow = m[12] * vx + m[13] * vy + m[14] * vz + m[15] * w;
             } else {
-                ox = m[0] * x + m[4] * y + m[8]  * z + m[12] * w;
-                oy = m[1] * x + m[5] * y + m[9]  * z + m[13] * w;
-                oz = m[2] * x + m[6] * y + m[10] * z + m[14] * w;
-                ow = m[3] * x + m[7] * y + m[11] * z + m[15] * w;
+                ox = m[0] * vx + m[4] * vy + m[8]  * vz + m[12] * w;
+                oy = m[1] * vx + m[5] * vy + m[9]  * vz + m[13] * w;
+                oz = m[2] * vx + m[6] * vy + m[10] * vz + m[14] * w;
+                ow = m[3] * vx + m[7] * vy + m[11] * vz + m[15] * w;
             }
             if (!is_finite_f(ow) || std::abs(ow) < 1.0e-5f) {
-                ox = x; oy = y; oz = 0.0f; ow = 1.0f;
+                ox = vx; oy = vy; oz = 0.0f; ow = 1.0f;
             }
         }
         if (!use_mvp && is_lyt_unit_quad) {
-            const float px = x * lyt_w + lyt_ox;
-            const float py = lyt_oy - y * lyt_h;
-            ox = px * (2.0f * inv_vp_w);
-            oy = py * (2.0f * inv_vp_h);
+            ox = vx * (2.0f * inv_vp_w);
+            oy = vy * (2.0f * inv_vp_h);
             oz = 0.0f;
             ow = 1.0f;
         } else if (!use_mvp && use_centered_ortho && centered_ortho_hw_ > 1.0f && centered_ortho_hh_ > 1.0f) {
@@ -1286,20 +1366,25 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
         const uint32_t b_tex = use_tex ? active_tex0_va_ : 0u;
         const uint64_t b_hash = use_tex ? active_tex0_hash_ : 0ull;
         const bool b_add = additive_blend_;
+        const Gx2TexWrapMode b_wu = use_tex ? active_wrap_u_ : Gx2TexWrapMode::ClampToEdge;
+        const Gx2TexWrapMode b_wv = use_tex ? active_wrap_v_ : Gx2TexWrapMode::ClampToEdge;
         if (!frame_batches_.empty() &&
             frame_batches_.back().tex_image_va == b_tex &&
             frame_batches_.back().tex_hash == b_hash &&
             frame_batches_.back().additive == b_add &&
+            frame_batches_.back().wrap_u == b_wu &&
+            frame_batches_.back().wrap_v == b_wv &&
             frame_batches_.back().first_vertex + frame_batches_.back().vertex_count == batch_start) {
             frame_batches_.back().vertex_count += added;
         } else {
-            frame_batches_.push_back(Gx2FrameDrawBatch{batch_start, added, b_tex, b_hash, b_add});
+            frame_batches_.push_back(Gx2FrameDrawBatch{batch_start, added, b_tex, b_hash, b_add, b_wu, b_wv});
         }
     }
 }
 
 void Gx2State::swap_scan_buffers() {
     stats_.frame_count++;
+    frame_counter_++;
     if (on_swap_) {
         on_swap_(*this);
     }

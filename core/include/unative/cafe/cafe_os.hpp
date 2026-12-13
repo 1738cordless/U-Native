@@ -170,17 +170,20 @@ private:
     };
 
     struct GuestThread {
-        enum class WaitKind : uint8_t { None, MessageQueue, Event, Semaphore, Cond, ThreadExit };
+        enum class WaitKind : uint8_t { None, MessageQueue, Event, Semaphore, Cond, ThreadExit, Mutex, FastMutex };
         uint32_t thread_va = 0;
         PpcCpuState ctx{};
         bool runnable = false;
         bool terminated = false;
         uint32_t exit_code = 0;
         int32_t priority = 16;
+        uint32_t core_id = 1; // 0, 1 (main), or 2 from OSCreateThread affinity attributes
+        uint32_t sleep_quanta = 0; // Remaining scheduler skips from OSSleepTicks
         std::string name;
         WaitKind wait_kind = WaitKind::None;
         uint32_t wait_obj = 0;
-        uint32_t wait_aux = 0; // msg_va for MessageQueue, out_val_va for ThreadExit
+        uint32_t wait_aux = 0; // msg_va for MessageQueue, out_val_va for ThreadExit, mutex_va for Cond
+        uint32_t wait_ticks = 0; // Quanta waited on a mutex (prevents runaway thread deadlock)
     };
 
     const WuaArchive* wua_ = nullptr;
@@ -214,6 +217,7 @@ private:
     std::unordered_map<uint32_t, RplExportMap> dynload_rpl_exports_;
     std::unordered_map<std::string, uint32_t> dynload_handle_by_name_;
     std::unordered_map<uint32_t, GuestHeap> heaps_;
+    std::unordered_map<uint32_t, uint32_t> base_heap_handles_;
     std::vector<GuestThread> threads_;
     size_t active_thread_idx_ = 0;
     uint32_t active_thread_va_ = 0xE0001000u;
@@ -221,12 +225,17 @@ private:
     std::unordered_map<uint32_t, std::deque<std::array<uint32_t, 4>>> msg_queues_;
     std::unordered_map<uint32_t, std::pair<bool, bool>> events_; // {signaled, auto_reset}
     std::unordered_map<uint32_t, int32_t> semaphores_;
+    std::unordered_map<uint32_t, std::pair<uint32_t, int32_t>> fast_mutexes_; // {owner_va, lock_count}
+    std::unordered_map<uint32_t, std::shared_ptr<void>> zlib_inflate_streams_;
+    std::unordered_map<uint32_t, std::shared_ptr<void>> zlib_deflate_streams_;
 
     GuestHeap& get_or_init_heap(uint32_t handle);
     uint32_t heap_alloc(uint32_t handle, uint32_t size, int32_t align_signed);
+    uint32_t heap_resize(uint32_t handle, uint32_t ptr, uint32_t new_size);
     void heap_free(uint32_t handle, uint32_t ptr);
     void heap_free_any(uint32_t ptr);
     uint32_t heap_block_size(uint32_t handle, uint32_t ptr);
+    uint32_t heap_block_size_any(uint32_t ptr);
     uint32_t heap_allocatable(uint32_t handle, uint32_t align);
     std::shared_ptr<const std::vector<uint8_t>> load_virtual_file_cached(const std::string& raw_path, std::string* out_virt = nullptr);
     bool open_virtual_handle(const std::string& raw_path, OpenFileHandle& out_handle, std::string* out_virt = nullptr);

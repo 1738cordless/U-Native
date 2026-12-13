@@ -15,7 +15,7 @@ namespace {
 
 void print_usage() {
     std::cout
-        << "U Native CLI v0.19-alpha - Wii U (.wua) Static Recompiler & Diagnostic Tool\n"
+        << "U Native CLI v0.20-alpha - Wii U (.wua) Static Recompiler & Diagnostic Tool\n"
         << "Usage:\n"
         << "  unative-cli inspect <game.wua>                 Inspect .wua metadata, RPX imports & PPC coverage\n"
         << "  unative-cli audit   <game.wua>                 Print full unknown (op,xo) & missing Cafe OS imports\n"
@@ -78,11 +78,26 @@ void software_rasterize_frame(const unative::Gx2State& gx2, uint32_t W, uint32_t
     const auto& batches = gx2.frame_batches();
     if (verts.empty()) return;
 
+    auto wrap_coord = [](float c, unative::Gx2TexWrapMode mode) -> float {
+        if (mode == unative::Gx2TexWrapMode::Repeat) {
+            float f = c - std::floor(c);
+            return std::clamp(f, 0.0f, 1.0f);
+        }
+        if (mode == unative::Gx2TexWrapMode::MirroredRepeat) {
+            float f = c * 0.5f;
+            f = (f - std::floor(f)) * 2.0f;
+            return std::clamp(f > 1.0f ? (2.0f - f) : f, 0.0f, 1.0f);
+        }
+        return std::clamp(c, 0.0f, 1.0f);
+    };
+
     auto raster_tri = [&](const unative::Gx2RenderVertex& a,
                           const unative::Gx2RenderVertex& b,
                           const unative::Gx2RenderVertex& c,
                           const unative::Gx2DecodedTexture* tex,
-                          bool additive) {
+                          bool additive,
+                          unative::Gx2TexWrapMode wu,
+                          unative::Gx2TexWrapMode wv) {
         if (a.pos[3] <= 1e-5f || b.pos[3] <= 1e-5f || c.pos[3] <= 1e-5f) return;
         const float ax = (a.pos[0] / a.pos[3] * 0.5f + 0.5f) * static_cast<float>(W);
         const float ay = (a.pos[1] / a.pos[3] * 0.5f + 0.5f) * static_cast<float>(H);
@@ -115,8 +130,8 @@ void software_rasterize_frame(const unative::Gx2State& gx2, uint32_t W, uint32_t
                 float al = a.color[3] * w0 + b.color[3] * w1 + c.color[3] * w2;
 
                 if (tex && tex->width > 0 && tex->height > 0 && !tex->rgba.empty()) {
-                    float u = std::clamp(a.uv[0] * w0 + b.uv[0] * w1 + c.uv[0] * w2, 0.0f, 1.0f);
-                    float v = std::clamp(a.uv[1] * w0 + b.uv[1] * w1 + c.uv[1] * w2, 0.0f, 1.0f);
+                    float u = wrap_coord(a.uv[0] * w0 + b.uv[0] * w1 + c.uv[0] * w2, wu);
+                    float v = wrap_coord(a.uv[1] * w0 + b.uv[1] * w1 + c.uv[1] * w2, wv);
                     const uint32_t tx = std::min(tex->width - 1u, static_cast<uint32_t>(u * static_cast<float>(tex->width - 1u)));
                     const uint32_t ty = std::min(tex->height - 1u, static_cast<uint32_t>(v * static_cast<float>(tex->height - 1u)));
                     const uint8_t* tp = tex->rgba.data() + (static_cast<size_t>(ty) * tex->width + tx) * 4u;
@@ -148,12 +163,13 @@ void software_rasterize_frame(const unative::Gx2State& gx2, uint32_t W, uint32_t
             const unative::Gx2DecodedTexture* tex = batch.tex_image_va ? gx2.find_decoded_texture(batch.tex_image_va) : nullptr;
             const size_t end = std::min<size_t>(verts.size(), static_cast<size_t>(batch.first_vertex) + batch.vertex_count);
             for (size_t i = batch.first_vertex; i + 2 < end; i += 3) {
-                raster_tri(verts[i], verts[i + 1], verts[i + 2], tex, batch.additive);
+                raster_tri(verts[i], verts[i + 1], verts[i + 2], tex, batch.additive, batch.wrap_u, batch.wrap_v);
             }
         }
     } else {
         for (size_t i = 0; i + 2 < verts.size(); i += 3) {
-            raster_tri(verts[i], verts[i + 1], verts[i + 2], nullptr, false);
+            raster_tri(verts[i], verts[i + 1], verts[i + 2], nullptr, false,
+                       unative::Gx2TexWrapMode::ClampToEdge, unative::Gx2TexWrapMode::ClampToEdge);
         }
     }
 }
@@ -376,6 +392,22 @@ int main(int argc, char** argv) {
                           << " (verts=" << gx2.frame_vertices().size()
                           << ", batches=" << gx2.frame_batches().size()
                           << ", textures=" << gx2.decoded_textures().size() << ")\n";
+                if (fnum >= target_frames) {
+                    const auto& fv = gx2.frame_vertices();
+                    for (size_t bi = 0; bi < gx2.frame_batches().size() && bi < 24; ++bi) {
+                        const auto& b = gx2.frame_batches()[bi];
+                        const auto& v0 = fv[b.first_vertex];
+                        const auto& v1 = fv[std::min(fv.size() - 1, static_cast<size_t>(b.first_vertex + b.vertex_count - 1))];
+                        char bb[200];
+                        std::snprintf(bb, sizeof(bb),
+                            "  batch[%zu]: v=%u..+%u tex=0x%X add=%d wrap=(%u,%u) v0=(%.2f,%.2f uv=%.2f,%.2f) vEnd=(%.2f,%.2f uv=%.2f,%.2f)",
+                            bi, b.first_vertex, b.vertex_count, b.tex_image_va, b.additive ? 1 : 0,
+                            static_cast<unsigned>(b.wrap_u), static_cast<unsigned>(b.wrap_v),
+                            v0.pos[0]/std::max(1e-5f,v0.pos[3]), v0.pos[1]/std::max(1e-5f,v0.pos[3]), v0.uv[0], v0.uv[1],
+                            v1.pos[0]/std::max(1e-5f,v1.pos[3]), v1.pos[1]/std::max(1e-5f,v1.pos[3]), v1.uv[0], v1.uv[1]);
+                        std::cout << bb << "\n";
+                    }
+                }
                 dumped_frames++;
             }
             if (fnum >= target_frames) {
@@ -453,8 +485,23 @@ int main(int argc, char** argv) {
                       c.pc, c.lr, c.gpr[1], c.gpr[3], c.gpr[4], c.gpr[5]);
         std::cout << "\n=== Execution Summary ===\n"
                   << "Instructions executed: " << c.instructions_executed << "\n"
-                  << "CPU State:             " << regbuf << "\n"
-                  << "HLE calls:             " << diag.total_hle_calls << "\n"
+                  << "CPU State:             " << regbuf << "\n";
+        // Walk PPC EABI backchain (SP -> [SP] = prev SP, [prev SP + 4] = saved LR)
+        {
+            uint32_t sp = c.gpr[1];
+            std::cout << "Backtrace:             ";
+            for (int depth = 0; depth < 8 && sp >= 0x10000000u && (sp & 3u) == 0; ++depth) {
+                const uint32_t next_sp = session.memory().read32(sp);
+                if (next_sp <= sp || next_sp - sp > 0x100000u) break;
+                const uint32_t saved_lr = session.memory().read32(next_sp + 4u);
+                char b[24];
+                std::snprintf(b, sizeof(b), "%s0x%08X", depth ? " <- " : "", saved_lr);
+                std::cout << b;
+                sp = next_sp;
+            }
+            std::cout << "\n";
+        }
+        std::cout << "HLE calls:             " << diag.total_hle_calls << "\n"
                   << "GX2 frames swapped:    " << diag.gx2_swaps << "\n"
                   << "GX2 draws / verts:     " << session.gx2().stats().draw_calls << " / "
                   << session.gx2().stats().vertices_submitted << "\n"

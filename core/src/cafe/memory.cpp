@@ -62,6 +62,7 @@ void GuestMemory::reset() {
     //   32 MiB MEM1 (0xF4000000..0xF6000000), 64 MiB OS/FG Bucket (0xE0000000..0xE4000000).
     constexpr uint32_t DEFAULT_HEAP_SIZE = 880u * 1024u * 1024u;
     map_region(HEAP_BASE, DEFAULT_HEAP_SIZE, true, false, "MEM2_HEAP");
+    map_region(0x51000000u, 256u * 1024u * 1024u, true, false, "MEM2_EXT_HEAP");
     map_region(STACK_TOP - STACK_SIZE, STACK_SIZE, true, false, "MAIN_STACK");
     map_region(0xF4000000u, 32u * 1024u * 1024u, true, false, "MEM1_MEM");
     map_region(0xE0000000u, 64u * 1024u * 1024u, true, false, "CAFE_OS_FG_BUCKET");

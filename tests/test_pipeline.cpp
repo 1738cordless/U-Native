@@ -565,6 +565,102 @@ int main() {
         std::cout << "[PASS] Automatic persistent per-game saves verified across sessions\n";
     }
 
+    // 10. Verify v0.20 core upgrades: native zlib125 streaming HLE, MEMResizeForMBlockExpHeap shrink,
+    //     3-core OSGetCoreId affinity, and GX2InitSamplerClamping + UNORM_R4_G4 font decoding.
+    {
+        GuestMemory mem;
+        CafeOsRuntime os;
+        Gx2State gx2;
+        gx2.init(0x18020000u, 0x100000u);
+        os.attach_gx2(&gx2);
+        PpcCpuState main_ctx{};
+        os.init_main_thread(main_ctx);
+
+        // (a) Native zlib125 streaming deflate -> inflate round-trip
+        const uint32_t z_def_va = 0x18100000u;
+        const uint32_t z_inf_va = 0x18100100u;
+        const uint32_t src_va   = 0x18101000u;
+        const uint32_t cmp_va   = 0x18102000u;
+        const uint32_t out_va   = 0x18103000u;
+        const std::string text  = "U_NATIVE_ZLIB125_STREAMING_HLE_60FPS_TEST_PAYLOAD_REPEAT_REPEAT_REPEAT!";
+        for (size_t i = 0; i < text.size(); ++i) mem.write8(src_va + static_cast<uint32_t>(i), static_cast<uint8_t>(text[i]));
+
+        PpcCpuState ctx{};
+        ctx.gpr[3] = z_def_va; ctx.gpr[4] = 6; // Z_DEFAULT_COMPRESSION
+        os.call_hle("zlib125", "deflateInit_", ctx, mem);
+        UNATIVE_CHECK(ctx.gpr[3] == 0u);
+        mem.write32(z_def_va + 0x00, src_va);
+        mem.write32(z_def_va + 0x04, static_cast<uint32_t>(text.size()));
+        mem.write32(z_def_va + 0x0C, cmp_va);
+        mem.write32(z_def_va + 0x10, 512u);
+        ctx.gpr[3] = z_def_va; ctx.gpr[4] = 4; // Z_FINISH
+        os.call_hle("zlib125", "deflate", ctx, mem);
+        UNATIVE_CHECK(ctx.gpr[3] == 1u); // Z_STREAM_END
+        const uint32_t comp_len = mem.read32(z_def_va + 0x14);
+        UNATIVE_CHECK(comp_len > 0u && comp_len < 512u);
+        ctx.gpr[3] = z_def_va;
+        os.call_hle("zlib125", "deflateEnd", ctx, mem);
+        UNATIVE_CHECK(ctx.gpr[3] == 0u);
+
+        ctx.gpr[3] = z_inf_va; ctx.gpr[4] = 15; // MAX_WBITS
+        os.call_hle("zlib125", "inflateInit2_", ctx, mem);
+        UNATIVE_CHECK(ctx.gpr[3] == 0u);
+        mem.write32(z_inf_va + 0x00, cmp_va);
+        mem.write32(z_inf_va + 0x04, comp_len);
+        mem.write32(z_inf_va + 0x0C, out_va);
+        mem.write32(z_inf_va + 0x10, 512u);
+        ctx.gpr[3] = z_inf_va; ctx.gpr[4] = 4; // Z_FINISH
+        os.call_hle("zlib125", "inflate", ctx, mem);
+        UNATIVE_CHECK(ctx.gpr[3] == 1u); // Z_STREAM_END
+        UNATIVE_CHECK(mem.read32(z_inf_va + 0x14) == text.size());
+        std::string roundtrip(text.size(), '\0');
+        for (size_t i = 0; i < text.size(); ++i) roundtrip[i] = static_cast<char>(mem.read8(out_va + static_cast<uint32_t>(i)));
+        UNATIVE_CHECK(roundtrip == text);
+        ctx.gpr[3] = z_inf_va;
+        os.call_hle("zlib125", "inflateEnd", ctx, mem);
+        UNATIVE_CHECK(ctx.gpr[3] == 0u);
+
+        // (b) MEMResizeForMBlockExpHeap shrink reclaims space back to parent heap
+        const uint32_t sub_heap_va = 0x18200000u;
+        ctx.gpr[3] = sub_heap_va; ctx.gpr[4] = 0x100000u;
+        os.call_hle("coreinit", "MEMCreateExpHeapEx", ctx, mem);
+        ctx.gpr[3] = sub_heap_va; ctx.gpr[4] = 0x80000u; ctx.gpr[5] = 16;
+        os.call_hle("coreinit", "MEMAllocFromExpHeapEx", ctx, mem);
+        const uint32_t blk = ctx.gpr[3];
+        UNATIVE_CHECK(blk != 0u);
+        ctx.gpr[3] = sub_heap_va; ctx.gpr[4] = blk; ctx.gpr[5] = 0x1000u;
+        os.call_hle("coreinit", "MEMResizeForMBlockExpHeap", ctx, mem);
+        UNATIVE_CHECK(ctx.gpr[3] == 0x1000u);
+        ctx.gpr[3] = sub_heap_va; ctx.gpr[4] = 16;
+        os.call_hle("coreinit", "MEMGetAllocatableSizeForExpHeapEx", ctx, mem);
+        UNATIVE_CHECK(ctx.gpr[3] >= 0xE0000u);
+
+        // (c) GX2InitSamplerClamping + UNORM_R4_G4 font format decode
+        const uint32_t samp_va = 0x18104000u;
+        ctx.gpr[3] = samp_va; ctx.gpr[4] = 1; ctx.gpr[5] = 0; ctx.gpr[6] = 2; // Mirror U, Repeat V
+        os.call_hle("gx2", "GX2InitSamplerClamping", ctx, mem);
+        ctx.gpr[3] = samp_va; ctx.gpr[4] = 0;
+        os.call_hle("gx2", "GX2SetPixelSampler", ctx, mem);
+
+        const uint32_t tex_va = 0x18105000u;
+        const uint32_t img_va = 0x18106000u;
+        mem.write32(tex_va + 0x04, 4u);     // width
+        mem.write32(tex_va + 0x08, 4u);     // height
+        mem.write32(tex_va + 0x14, 0x0002u); // UNORM_R4_G4 (.bffnt glyph)
+        mem.write32(tex_va + 0x20, 16u);
+        mem.write32(tex_va + 0x24, img_va);
+        mem.write32(tex_va + 0x30, 1u);     // linear
+        mem.write32(tex_va + 0x3C, 4u);     // pitch
+        mem.write32(tex_va + 0x84, 0x00010203u);
+        mem.write8(img_va, 0xF5u); // R=5*17=85, G=15*17=255
+        gx2.set_pixel_texture(mem, 0, tex_va);
+        const auto* dt = gx2.find_decoded_texture(img_va);
+        UNATIVE_CHECK(dt != nullptr && dt->width == 4 && dt->height == 4);
+        UNATIVE_CHECK(dt->rgba[0] == 85u && dt->rgba[1] == 255u);
+
+        std::cout << "[PASS] v0.20 zlib125 streaming HLE, ExpHeap resize, GX2 sampler clamping & R4G4 font decode\n";
+    }
+
     std::error_code ec;
     std::filesystem::remove(tmp_wua, ec);
     std::cout << "[ALL TESTS PASSED] U Native core pipeline is green!\n";

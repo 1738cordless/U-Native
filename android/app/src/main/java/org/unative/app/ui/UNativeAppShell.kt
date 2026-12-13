@@ -179,7 +179,8 @@ fun UNativeAppShell(
     onDismissUpdateSheet: () -> Unit = {},
     onCheckForUpdateClick: () -> Unit = {},
     onDownloadAndInstallUpdateClick: () -> Unit = {},
-    onOpenUpdateInBrowserClick: () -> Unit = {}
+    onOpenUpdateInBrowserClick: () -> Unit = {},
+    logRefreshTick: Int = 0
 ) {
     var activeFilter by remember { mutableStateOf(LibraryViewFilter.ALL) }
     var activeSort by remember { mutableStateOf(LibrarySortOrder.ALPHABETICAL) }
@@ -403,7 +404,8 @@ fun UNativeAppShell(
                                 onOpenDriverDownloaderClick = onOpenDriverDownloader,
                                 onInstallDriverZipClick = onInstallDriverZipClick,
                                 onChangeBuildLocationClick = onChangeBuildLocationClick,
-                                onClearGameShaderCacheClick = { onClearGameShaderCache(sheetGame) }
+                                onClearGameShaderCacheClick = { onClearGameShaderCache(sheetGame) },
+                                logRefreshTick = logRefreshTick
                             )
                         }
                     }

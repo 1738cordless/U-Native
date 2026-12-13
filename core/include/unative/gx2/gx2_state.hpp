@@ -100,6 +100,7 @@ struct Gx2DecodedTexture {
     uint32_t height = 0;
     uint64_t hash = 0;
     uint64_t validated_epoch = 0;
+    uint64_t last_used_frame = 0;
     uint32_t raw_w = 0;
     uint32_t raw_h = 0;
     uint32_t raw_fmt = 0;
@@ -109,12 +110,20 @@ struct Gx2DecodedTexture {
     std::vector<uint8_t> rgba; // Linear RGBA8 (width * height * 4)
 };
 
+enum class Gx2TexWrapMode : uint8_t {
+    ClampToEdge = 0,
+    Repeat = 1,
+    MirroredRepeat = 2,
+};
+
 struct Gx2FrameDrawBatch {
     uint32_t first_vertex = 0;
     uint32_t vertex_count = 0;
     uint32_t tex_image_va = 0; // 0 = untextured (use 1x1 white fallback)
     uint64_t tex_hash = 0;
     bool additive = false;     // true when GX2SetBlendControl selects additive dst=ONE
+    Gx2TexWrapMode wrap_u = Gx2TexWrapMode::ClampToEdge;
+    Gx2TexWrapMode wrap_v = Gx2TexWrapMode::ClampToEdge;
 };
 
 struct Gx2DrawCommand {
@@ -155,6 +164,7 @@ public:
     void set_vertex_uniform_reg(uint32_t offset, std::span<const float> values);
     void set_pixel_uniform_reg(uint32_t offset, std::span<const float> values);
     void set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t tex_va);
+    void set_pixel_sampler(const GuestMemory& mem, uint32_t slot, uint32_t sampler_va);
     void set_additive_blend(bool additive);
     void set_color_write_enabled(bool enabled) noexcept { color_write_enabled_ = enabled; }
     void invalidate_textures() noexcept { tex_invalidate_epoch_++; }
@@ -215,12 +225,15 @@ private:
     std::unordered_map<uint64_t, uint64_t> vs_va_cache_;
     std::unordered_map<uint64_t, uint64_t> ps_va_cache_;
     uint64_t tex_invalidate_epoch_ = 1;
+    uint64_t frame_counter_ = 1;
     std::vector<Gx2DrawCommand> pending_draws_;
     std::vector<Gx2RenderVertex> frame_vertices_;
     std::vector<Gx2FrameDrawBatch> frame_batches_;
     uint32_t active_tex0_va_ = 0;
     uint64_t active_tex0_hash_ = 0;
     bool active_tex0_is_rt_ = false;
+    Gx2TexWrapMode active_wrap_u_ = Gx2TexWrapMode::ClampToEdge;
+    Gx2TexWrapMode active_wrap_v_ = Gx2TexWrapMode::ClampToEdge;
     bool additive_blend_ = false;
     bool color_write_enabled_ = true;
     float centered_ortho_hw_ = 0.0f;
@@ -235,7 +248,7 @@ private:
     struct DisplayListOp {
         enum class Kind : uint8_t {
             ClearColor, Viewport, Scissor, ColorBuffer, AttribBuffer,
-            FetchShader, VertexUniformReg, PixelTexture, BlendMode, Draw
+            FetchShader, VertexUniformReg, PixelTexture, PixelSampler, BlendMode, Draw
         } kind = Kind::Draw;
         uint32_t u0 = 0, u1 = 0, u2 = 0, u3 = 0, u4 = 0, u5 = 0;
         float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
