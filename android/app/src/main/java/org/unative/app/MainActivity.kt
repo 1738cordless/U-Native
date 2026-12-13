@@ -53,6 +53,9 @@ import org.unative.app.ui.screens.HomeNavCommand
 import org.unative.app.ui.screens.HomeNavEvent
 import org.unative.app.ui.screens.SetupNavCommand
 import org.unative.app.ui.screens.SetupNavEvent
+import org.unative.app.ui.state.AppUpdateChecker
+import org.unative.app.ui.state.AppUpdateDownloadState
+import org.unative.app.ui.state.AppUpdateInfo
 import org.unative.app.ui.state.BuildHistoryEntry
 import org.unative.app.ui.state.BuildHistoryStore
 import org.unative.app.ui.state.FrameGenMode
@@ -97,6 +100,11 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private var showBuildLocationDialogState = mutableStateOf(false)
     private var showLibraryFilterDialogState = mutableStateOf(false)
     private var showDriverDownloaderState = mutableStateOf(false)
+    private var availableUpdateState = mutableStateOf<AppUpdateInfo?>(null)
+    private var showUpdateDialogState = mutableStateOf(false)
+    private var isCheckingUpdateState = mutableStateOf(false)
+    private var updateDownloadState = mutableStateOf(AppUpdateDownloadState())
+    private var updatePromptButtonIndexState = mutableIntStateOf(1)
     private var crashedBuildAlertState = mutableStateOf<Pair<String, String>?>(null)
     private var crashPromptButtonIndexState = mutableIntStateOf(1)
     private var showExitPromptState = mutableStateOf(false)
@@ -219,6 +227,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         refreshStorageAndDrivers()
         loadCachedLibrary()
         reloadSavedWuaLibrary()
+        checkForAppUpdates(userInitiated = false)
 
         // Smart Back / B handling: non-Home tabs return to Home first; Home requires double-press to exit
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -285,6 +294,11 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 hasPendingBuildGame = pendingBuildGameState.value != null,
                 showLibraryFilterDialog = showLibraryFilterDialogState.value,
                 showDriverDownloader = showDriverDownloaderState.value,
+                availableUpdate = availableUpdateState.value,
+                showUpdateDialog = showUpdateDialogState.value,
+                isCheckingUpdate = isCheckingUpdateState.value,
+                updateDownloadState = updateDownloadState.value,
+                updatePromptButtonIndex = updatePromptButtonIndexState.intValue,
                 showExitPrompt = showExitPromptState.value,
                 exitPromptTick = exitPromptTickState.intValue,
                 onTopBarActionClick = { action -> handleTopBarAction(action) },
@@ -480,7 +494,22 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 onDismissBuildLocationDialog = {
                     showBuildLocationDialogState.value = false
                     pendingBuildGameState.value = null
-                }
+                },
+                onOpenUpdateSheetClick = {
+                    if (availableUpdateState.value != null) {
+                        updatePromptButtonIndexState.intValue = 1
+                        showUpdateDialogState.value = true
+                    }
+                },
+                onDismissUpdateSheet = {
+                    if (!updateDownloadState.value.isDownloading) {
+                        availableUpdateState.value?.let { AppUpdateChecker.markDismissed(this@MainActivity, it.tagName) }
+                        showUpdateDialogState.value = false
+                    }
+                },
+                onCheckForUpdateClick = { checkForAppUpdates(userInitiated = true) },
+                onDownloadAndInstallUpdateClick = { startUpdateDownloadAndInstall() },
+                onOpenUpdateInBrowserClick = { openAvailableUpdateInBrowser() }
             )
         }
     }
@@ -531,6 +560,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             !showBuildLocationDialogState.value &&
             !showLibraryFilterDialogState.value &&
             !showDriverDownloaderState.value &&
+            !showUpdateDialogState.value &&
             crashedBuildAlertState.value == null &&
             !isSleepScreenActiveState.value
 
@@ -540,6 +570,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             !showBuildLocationDialogState.value &&
             !showLibraryFilterDialogState.value &&
             !showDriverDownloaderState.value &&
+            !showUpdateDialogState.value &&
             crashedBuildAlertState.value == null &&
             !isSleepScreenActiveState.value
 
@@ -607,6 +638,13 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
     private fun handleBackOrBNavigation() {
         if (isSleepScreenActiveState.value) {
             isSleepScreenActiveState.value = false
+            return
+        }
+        if (showUpdateDialogState.value) {
+            if (!updateDownloadState.value.isDownloading) {
+                availableUpdateState.value?.let { AppUpdateChecker.markDismissed(this, it.tagName) }
+                showUpdateDialogState.value = false
+            }
             return
         }
         if (crashedBuildAlertState.value != null) {
@@ -683,6 +721,50 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             if (isDown && event.repeatCount == 0) {
                 consumedDownKeyCodes.add(code)
                 isSleepScreenActiveState.value = false
+            }
+            return true
+        }
+
+        // Deterministic Update Available Sheet controller support (Left/Right selects Later vs Update Now, A confirms, B closes)
+        if (showUpdateDialogState.value && availableUpdateState.value != null) {
+            when (code) {
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (isDown) updatePromptButtonIndexState.intValue = 0
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (isDown) updatePromptButtonIndexState.intValue = 1
+                    return true
+                }
+                KeyEvent.KEYCODE_BUTTON_A,
+                KeyEvent.KEYCODE_DPAD_CENTER,
+                KeyEvent.KEYCODE_ENTER,
+                KeyEvent.KEYCODE_NUMPAD_ENTER,
+                KeyEvent.KEYCODE_SPACE -> {
+                    if (isDown && event.repeatCount == 0 && !updateDownloadState.value.isDownloading) {
+                        consumedDownKeyCodes.add(code)
+                        if (updatePromptButtonIndexState.intValue == 0) {
+                            availableUpdateState.value?.let { AppUpdateChecker.markDismissed(this, it.tagName) }
+                            showUpdateDialogState.value = false
+                        } else {
+                            val upd = availableUpdateState.value
+                            if (upd != null && (!upd.apkDownloadUrl.isNullOrBlank() || !updateDownloadState.value.downloadedApkPath.isNullOrBlank())) {
+                                startUpdateDownloadAndInstall()
+                            } else {
+                                openAvailableUpdateInBrowser()
+                            }
+                        }
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_ESCAPE -> {
+                    if (isDown && event.repeatCount == 0 && !updateDownloadState.value.isDownloading) {
+                        consumedDownKeyCodes.add(code)
+                        availableUpdateState.value?.let { AppUpdateChecker.markDismissed(this, it.tagName) }
+                        showUpdateDialogState.value = false
+                    }
+                    return true
+                }
             }
             return true
         }
@@ -790,6 +872,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             !showBuildLocationDialogState.value &&
             !showLibraryFilterDialogState.value &&
             !showDriverDownloaderState.value &&
+            !showUpdateDialogState.value &&
             crashedBuildAlertState.value == null
         ) {
             if (code == KeyEvent.KEYCODE_BUTTON_L1) {
@@ -961,6 +1044,11 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     lastStickNavMs = now
                     if (isSleepScreenActiveState.value) {
                         isSleepScreenActiveState.value = false
+                        return true
+                    }
+                    if (showUpdateDialogState.value && availableUpdateState.value != null) {
+                        if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) updatePromptButtonIndexState.intValue = 0
+                        if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) updatePromptButtonIndexState.intValue = 1
                         return true
                     }
                     if (crashedBuildAlertState.value != null) {
@@ -1570,5 +1658,91 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             putExtra("using_custom_profile", resolved.usingCustomProfile)
         }
         startActivity(intent)
+    }
+
+    private fun checkForAppUpdates(userInitiated: Boolean) {
+        if (isCheckingUpdateState.value) return
+        isCheckingUpdateState.value = true
+        lifecycleScope.launch {
+            val res = AppUpdateChecker.checkForUpdate()
+            isCheckingUpdateState.value = false
+            res.onSuccess { info ->
+                if (info != null) {
+                    availableUpdateState.value = info
+                    val shouldPop = userInitiated ||
+                        (setupCompletedState.value && !AppUpdateChecker.isDismissed(this@MainActivity, info.tagName))
+                    if (shouldPop) {
+                        updatePromptButtonIndexState.intValue = 1
+                        showUpdateDialogState.value = true
+                    } else if (setupCompletedState.value) {
+                        showToast("Update available: ${info.displayVersion}")
+                    }
+                } else if (userInitiated) {
+                    showToast("U Native v${AppUpdateChecker.currentVersionName()} is up to date")
+                }
+            }.onFailure {
+                if (userInitiated) {
+                    showToast("Could not check GitHub for updates (offline?)")
+                }
+            }
+        }
+    }
+
+    private fun startUpdateDownloadAndInstall() {
+        val upd = availableUpdateState.value ?: return
+        val existingPath = updateDownloadState.value.downloadedApkPath
+        if (!existingPath.isNullOrBlank()) {
+            val f = File(existingPath)
+            if (f.exists()) {
+                val launched = AppUpdateChecker.launchApkInstaller(this, f)
+                if (!launched) {
+                    showToast("Allow 'Install unknown apps' for U Native, then tap Install Update again")
+                }
+                return
+            }
+        }
+        if (updateDownloadState.value.isDownloading) return
+        updateDownloadState.value = AppUpdateDownloadState(
+            isDownloading = true,
+            downloadedBytes = 0L,
+            totalBytes = upd.apkSizeBytes
+        )
+        lifecycleScope.launch {
+            val res = AppUpdateChecker.downloadApk(this@MainActivity, upd) { done, total ->
+                runOnUiThread {
+                    updateDownloadState.value = updateDownloadState.value.copy(
+                        isDownloading = true,
+                        downloadedBytes = done,
+                        totalBytes = total
+                    )
+                }
+            }
+            res.onSuccess { apkFile ->
+                updateDownloadState.value = AppUpdateDownloadState(
+                    isDownloading = false,
+                    downloadedBytes = apkFile.length(),
+                    totalBytes = apkFile.length(),
+                    downloadedApkPath = apkFile.absolutePath
+                )
+                val launched = AppUpdateChecker.launchApkInstaller(this@MainActivity, apkFile)
+                if (!launched) {
+                    showToast("Allow 'Install unknown apps' for U Native, then tap Install Update")
+                }
+            }.onFailure { err ->
+                updateDownloadState.value = AppUpdateDownloadState(
+                    isDownloading = false,
+                    errorMessage = err.message ?: "Download failed. Try again or open GitHub."
+                )
+            }
+        }
+    }
+
+    private fun openAvailableUpdateInBrowser() {
+        val url = availableUpdateState.value?.htmlUrl ?: return
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (_: Exception) {
+            showToast("Could not open browser for release link")
+        }
     }
 }

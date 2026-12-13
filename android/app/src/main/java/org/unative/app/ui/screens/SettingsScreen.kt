@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.SdStorage
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SportsEsports
+import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -67,6 +68,7 @@ import org.unative.app.ui.components.ConsoleToggleSwitch
 import org.unative.app.ui.components.FloatingSheetHeader
 import org.unative.app.ui.components.ThemePreviewCard
 import org.unative.app.ui.components.consoleFocusable
+import org.unative.app.ui.state.AppUpdateInfo
 import org.unative.app.ui.state.FrameGenMode
 import org.unative.app.ui.state.GpuDriverDownloader
 import org.unative.app.ui.state.RemoteDriverRelease
@@ -119,7 +121,11 @@ fun SettingsScreen(
     onClearCacheClick: () -> Unit,
     onRescanFoldersClick: () -> Unit = {},
     onRerunSetupClick: () -> Unit = {},
-    onShareLogsClick: () -> Unit = {}
+    onShareLogsClick: () -> Unit = {},
+    availableUpdate: AppUpdateInfo? = null,
+    isCheckingUpdate: Boolean = false,
+    onCheckForUpdateClick: () -> Unit = {},
+    onOpenUpdateSheetClick: () -> Unit = {}
 ) {
     val palette = LocalUNativeColors.current
     val config = LocalConfiguration.current
@@ -251,7 +257,11 @@ fun SettingsScreen(
                     onClearCacheClick = onClearCacheClick,
                     onRescanFoldersClick = onRescanFoldersClick,
                     onRerunSetupClick = onRerunSetupClick,
-                    onShareLogsClick = onShareLogsClick
+                    onShareLogsClick = onShareLogsClick,
+                    availableUpdate = availableUpdate,
+                    isCheckingUpdate = isCheckingUpdate,
+                    onCheckForUpdateClick = onCheckForUpdateClick,
+                    onOpenUpdateSheetClick = onOpenUpdateSheetClick
                 )
                 Spacer(Modifier.height(12.dp))
             }
@@ -322,7 +332,11 @@ fun SettingsScreen(
                     onClearCacheClick = onClearCacheClick,
                     onRescanFoldersClick = onRescanFoldersClick,
                     onRerunSetupClick = onRerunSetupClick,
-                    onShareLogsClick = onShareLogsClick
+                    onShareLogsClick = onShareLogsClick,
+                    availableUpdate = availableUpdate,
+                    isCheckingUpdate = isCheckingUpdate,
+                    onCheckForUpdateClick = onCheckForUpdateClick,
+                    onOpenUpdateSheetClick = onOpenUpdateSheetClick
                 )
                 Spacer(Modifier.height(14.dp))
             }
@@ -580,7 +594,11 @@ private fun SettingsCategoryBody(
     onClearCacheClick: () -> Unit,
     onRescanFoldersClick: () -> Unit,
     onRerunSetupClick: () -> Unit,
-    onShareLogsClick: () -> Unit
+    onShareLogsClick: () -> Unit,
+    availableUpdate: AppUpdateInfo?,
+    isCheckingUpdate: Boolean,
+    onCheckForUpdateClick: () -> Unit,
+    onOpenUpdateSheetClick: () -> Unit
 ) {
     val palette = LocalUNativeColors.current
 
@@ -1113,17 +1131,47 @@ private fun SettingsCategoryBody(
 
                 Spacer(Modifier.height(14.dp))
                 HorizontalDivider(color = palette.divider)
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(12.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Icon(Icons.Rounded.Tune, null, tint = palette.accentPrimary, modifier = Modifier.size(16.dp))
-                        Text("U Native Android", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Rounded.SystemUpdateAlt, null, tint = if (availableUpdate != null) UNativeAccentGreen else palette.accentPrimary, modifier = Modifier.size(16.dp))
+                            Text(
+                                text = if (availableUpdate != null) "Update Available: ${availableUpdate.displayVersion}" else "Software Update",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.textPrimary
+                            )
+                        }
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = when {
+                                isCheckingUpdate -> "Checking GitHub Releases..."
+                                availableUpdate != null -> "Installed: v${BuildConfig.VERSION_NAME} • Tap View Update to install"
+                                else -> "Installed: v${BuildConfig.VERSION_NAME} • Up to date"
+                            },
+                            fontSize = 11.5.sp,
+                            color = palette.textSecondary
+                        )
                     }
-                    ConsoleStatusPill("v${BuildConfig.VERSION_NAME}", palette.accentPrimary)
+                    if (availableUpdate != null) {
+                        ConsolePrimaryButton(
+                            text = "View Update",
+                            onClick = onOpenUpdateSheetClick,
+                            leadingIcon = { Icon(Icons.Rounded.SystemUpdateAlt, null, Modifier.size(15.dp)) }
+                        )
+                    } else {
+                        ConsoleSecondaryButton(
+                            text = if (isCheckingUpdate) "Checking..." else "Check for Updates",
+                            onClick = onCheckForUpdateClick,
+                            enabled = !isCheckingUpdate,
+                            leadingIcon = { Icon(Icons.Rounded.Refresh, null, Modifier.size(15.dp)) }
+                        )
+                    }
                 }
             }
         }

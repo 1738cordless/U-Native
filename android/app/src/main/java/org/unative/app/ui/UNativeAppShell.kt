@@ -57,6 +57,7 @@ import org.unative.app.ui.components.HorizonBackdrop
 import org.unative.app.ui.components.OledBuildSleepCurtain
 import org.unative.app.ui.components.ProvideCursorBreath
 import org.unative.app.ui.components.TopBarAction
+import org.unative.app.ui.components.UpdateAvailableSheetContent
 import org.unative.app.ui.components.consoleFocusable
 import org.unative.app.ui.screens.BuildScreen
 import org.unative.app.ui.screens.DriverDownloaderSheetContent
@@ -70,6 +71,9 @@ import org.unative.app.ui.screens.LibraryViewFilter
 import org.unative.app.ui.screens.SettingsScreen
 import org.unative.app.ui.screens.SetupNavEvent
 import org.unative.app.ui.screens.SetupWizardScreen
+import org.unative.app.ui.state.AppUpdateChecker
+import org.unative.app.ui.state.AppUpdateDownloadState
+import org.unative.app.ui.state.AppUpdateInfo
 import org.unative.app.ui.state.BuildHistoryEntry
 import org.unative.app.ui.state.FrameGenMode
 import org.unative.app.ui.state.PerGameProfile
@@ -119,6 +123,11 @@ fun UNativeAppShell(
     hasPendingBuildGame: Boolean,
     showLibraryFilterDialog: Boolean,
     showDriverDownloader: Boolean,
+    availableUpdate: AppUpdateInfo? = null,
+    showUpdateDialog: Boolean = false,
+    isCheckingUpdate: Boolean = false,
+    updateDownloadState: AppUpdateDownloadState = AppUpdateDownloadState(),
+    updatePromptButtonIndex: Int = 1,
     showExitPrompt: Boolean,
     exitPromptTick: Int,
     onTopBarActionClick: (TopBarAction) -> Unit,
@@ -165,7 +174,12 @@ fun UNativeAppShell(
     onResetCustomStorageFoldersClick: () -> Unit,
     onSelectStorageVolumeInDialog: (String) -> Unit,
     onConfirmBuildLocationDialog: () -> Unit,
-    onDismissBuildLocationDialog: () -> Unit
+    onDismissBuildLocationDialog: () -> Unit,
+    onOpenUpdateSheetClick: () -> Unit = {},
+    onDismissUpdateSheet: () -> Unit = {},
+    onCheckForUpdateClick: () -> Unit = {},
+    onDownloadAndInstallUpdateClick: () -> Unit = {},
+    onOpenUpdateInBrowserClick: () -> Unit = {}
 ) {
     var activeFilter by remember { mutableStateOf(LibraryViewFilter.ALL) }
     var activeSort by remember { mutableStateOf(LibrarySortOrder.ALPHABETICAL) }
@@ -185,6 +199,7 @@ fun UNativeAppShell(
         showBuildLocationDialog ||
         showLibraryFilterDialog ||
         showDriverDownloader ||
+        showUpdateDialog ||
         crashedBuildAlert != null
 
     val effectiveBuilding = buildSnapshot.isBuilding || isLoadingLaunch
@@ -232,6 +247,8 @@ fun UNativeAppShell(
                             isBuilding = buildSnapshot.isBuilding,
                             hasActiveFilter = hasActiveFilterOrSort,
                             controllerConnected = controllerConnected,
+                            availableUpdate = availableUpdate,
+                            onUpdatePillClick = onOpenUpdateSheetClick,
                             onActionClick = onTopBarActionClick
                         )
 
@@ -322,7 +339,11 @@ fun UNativeAppShell(
                                         onClearCacheClick = onClearCacheClick,
                                         onRescanFoldersClick = onRescanFoldersClick,
                                         onRerunSetupClick = onRerunSetup,
-                                        onShareLogsClick = { onShareLogsClick(null) }
+                                        onShareLogsClick = { onShareLogsClick(null) },
+                                        availableUpdate = availableUpdate,
+                                        isCheckingUpdate = isCheckingUpdate,
+                                        onCheckForUpdateClick = onCheckForUpdateClick,
+                                        onOpenUpdateSheetClick = onOpenUpdateSheetClick
                                     )
                                 }
                             }
@@ -478,6 +499,27 @@ fun UNativeAppShell(
                                     onShareLogsClick(crashInfo.first)
                                 },
                                 onDismiss = onDismissCrashAlert
+                            )
+                        }
+                    }
+                    // 6. Floating Update Available Sheet
+                    FloatingConsoleSheet(
+                        visible = showUpdateDialog && availableUpdate != null,
+                        onDismiss = onDismissUpdateSheet,
+                        maxWidth = 540.dp,
+                        fillHeight = false,
+                        dismissOnScrimTap = !updateDownloadState.isDownloading
+                    ) {
+                        val upd = availableUpdate
+                        if (upd != null) {
+                            UpdateAvailableSheetContent(
+                                update = upd,
+                                currentVersion = AppUpdateChecker.currentVersionName(),
+                                downloadState = updateDownloadState,
+                                focusedButtonIndex = updatePromptButtonIndex,
+                                onDismiss = onDismissUpdateSheet,
+                                onDownloadAndInstall = onDownloadAndInstallUpdateClick,
+                                onOpenInBrowser = onOpenUpdateInBrowserClick
                             )
                         }
                     }

@@ -21,6 +21,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -46,6 +47,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import org.unative.app.R
 import org.unative.app.model.AppThemeMode
+import org.unative.app.ui.state.AppUpdateInfo
 import org.unative.app.ui.theme.LocalUNativeColors
 import org.unative.app.ui.theme.UNativeAccentGreen
 import org.unative.app.ui.theme.UNativeAmber
@@ -129,6 +131,8 @@ fun ConsoleMainTopBar(
     isBuilding: Boolean,
     hasActiveFilter: Boolean,
     controllerConnected: Boolean,
+    availableUpdate: AppUpdateInfo? = null,
+    onUpdatePillClick: () -> Unit = {},
     onActionClick: (TopBarAction) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -200,57 +204,111 @@ fun ConsoleMainTopBar(
             }
         }
 
-            // Right: Tactile Ceramic Status Capsule (Controller + Battery + Clock)
+            // Right: Optional Update Available Pill + Tactile Ceramic Status Capsule
             Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(palette.pillBackground.copy(alpha = 0.88f))
-                    .border(1.dp, palette.glassBorder, RoundedCornerShape(999.dp))
-                    .padding(horizontal = 13.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(11.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (controllerConnected) {
-                    ConsoleGlyphs.GamepadBadge(
-                        color = palette.accentSuccess,
-                        size = 18.dp
-                    )
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
-                ) {
-                    val batteryTint = when {
-                        status.isCharging -> palette.accentSuccess
-                        status.batteryPercent <= 18 -> palette.accentDanger
-                        status.batteryPercent <= 35 -> UNativeAmber
-                        else -> palette.accentSuccess
+                if (availableUpdate != null) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(
+                                        UNativeCyan.copy(alpha = if (palette.isDark) 0.24f else 0.14f),
+                                        UNativeAccentGreen.copy(alpha = if (palette.isDark) 0.22f else 0.14f)
+                                    )
+                                )
+                            )
+                            .border(
+                                1.dp,
+                                UNativeCyan.copy(alpha = if (palette.isDark) 0.65f else 0.50f),
+                                RoundedCornerShape(999.dp)
+                            )
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = onUpdatePillClick
+                            )
+                            .padding(horizontal = 11.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(UNativeAccentGreen)
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.SystemUpdateAlt,
+                            contentDescription = "Update Available",
+                            tint = if (palette.isDark) UNativeCyan else Color(0xFF0077A8),
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = "Update Available",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.textPrimary,
+                            maxLines = 1
+                        )
                     }
-                    Icon(
-                        imageVector = when {
-                            status.isCharging -> Icons.Rounded.BatteryChargingFull
-                            status.batteryPercent >= 85 -> Icons.Rounded.BatteryFull
-                            else -> Icons.Rounded.BatteryStd
-                        },
-                        contentDescription = "Battery",
-                        tint = batteryTint,
-                        modifier = Modifier.size(17.dp)
-                    )
-                    Text(
-                        text = "${status.batteryPercent}%",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.textSecondary
-                    )
                 }
 
-                Text(
-                    text = status.timeText,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = palette.textPrimary
-                )
+                // Tactile Ceramic Status Capsule (Controller + Battery + Clock)
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(palette.pillBackground.copy(alpha = 0.88f))
+                        .border(1.dp, palette.glassBorder, RoundedCornerShape(999.dp))
+                        .padding(horizontal = 13.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(11.dp)
+                ) {
+                    if (controllerConnected) {
+                        ConsoleGlyphs.GamepadBadge(
+                            color = palette.accentSuccess,
+                            size = 18.dp
+                        )
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        val batteryTint = when {
+                            status.isCharging -> palette.accentSuccess
+                            status.batteryPercent <= 18 -> palette.accentDanger
+                            status.batteryPercent <= 35 -> UNativeAmber
+                            else -> palette.accentSuccess
+                        }
+                        Icon(
+                            imageVector = when {
+                                status.isCharging -> Icons.Rounded.BatteryChargingFull
+                                status.batteryPercent >= 85 -> Icons.Rounded.BatteryFull
+                                else -> Icons.Rounded.BatteryStd
+                            },
+                            contentDescription = "Battery",
+                            tint = batteryTint,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Text(
+                            text = "${status.batteryPercent}%",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textSecondary
+                        )
+                    }
+
+                    Text(
+                        text = status.timeText,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.textPrimary
+                    )
+                }
             }
     }
 }
