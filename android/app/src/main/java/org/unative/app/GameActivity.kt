@@ -139,6 +139,9 @@ class GameActivity : ComponentActivity(), SensorEventListener {
         val frameGenMode = FrameGenMode.entries.firstOrNull {
             it.id == intent.getIntExtra("frame_gen_mode", FrameGenMode.OFF.id)
         } ?: FrameGenMode.OFF
+        val frameGenTargetFps = intent.getIntExtra("frame_gen_target_fps", frameGenMode.targetFps)
+        val fpsCap = intent.getIntExtra("fps_cap", 0)
+        val asyncShaders = intent.getBooleanExtra("async_shaders", true)
         val usingCustomProfile = intent.getBooleanExtra("using_custom_profile", false)
         val hookLibDir = applicationInfo.nativeLibraryDir ?: ""
         gyroEnabledState.value = intent.getBooleanExtra("gyro", true)
@@ -233,7 +236,11 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                                             driverLib,
                                             hookLibDir,
                                             cacheDir,
-                                            patchBcn
+                                            patchBcn,
+                                            frameGenMode.id,
+                                            frameGenTargetFps,
+                                            fpsCap,
+                                            asyncShaders
                                         )
                                     }
 

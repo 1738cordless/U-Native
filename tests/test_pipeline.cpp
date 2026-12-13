@@ -385,6 +385,47 @@ int main() {
     UNATIVE_CHECK(stream_wua.metadata().title_id == "0005000010999900");
     std::cout << "[PASS] Full diagnostic report (" << report.size() << " bytes) & zero-copy stream open\n";
 
+    // 8. Verify VulkanBackend v1 Frame Generation (2x) + FPS telemetry in headless mode
+    {
+        GuestMemory fg_mem;
+        constexpr uint32_t VB_VA = 0x18001000u;
+        // 3 vertices (vec2 float32 big-endian) for frame 1 and frame 2
+        auto write_f32_be = [&](uint32_t va, float v) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v, 4);
+            fg_mem.write32(va, bits);
+        };
+        auto upload_tri = [&](float dx) {
+            write_f32_be(VB_VA + 0,  -0.5f + dx); write_f32_be(VB_VA + 4,  -0.5f);
+            write_f32_be(VB_VA + 8,   0.5f + dx); write_f32_be(VB_VA + 12, -0.5f);
+            write_f32_be(VB_VA + 16,  0.0f + dx); write_f32_be(VB_VA + 20,  0.5f);
+        };
+        Gx2State fg_gx2;
+        fg_gx2.init(0x18000000u, 0x1000u);
+        fg_gx2.set_attrib_buffer(0, VB_VA, 24, 8);
+        fg_gx2.register_fetch_shader(0x18002000u, {Gx2AttribStreamInfo{0, 0, 0, 0x080Du, 0}});
+        fg_gx2.set_fetch_shader(0x18002000u);
+
+        VulkanBackend fg_vk;
+        VulkanConfig fg_cfg{};
+        fg_cfg.frame_gen_mode = 1; // 2x Frame Gen
+        fg_cfg.fps_cap = 0;
+        UNATIVE_CHECK(fg_vk.initialize(nullptr, fg_cfg).is_ok());
+
+        upload_tri(0.0f);
+        fg_gx2.submit_draw(fg_mem, Gx2PrimitiveMode::Triangles, 3, 0, false, 0, 0);
+        fg_vk.present_frame(fg_gx2);
+        UNATIVE_CHECK(fg_vk.generated_frames() == 0u);
+        fg_gx2.swap_scan_buffers();
+
+        upload_tri(0.1f);
+        fg_gx2.submit_draw(fg_mem, Gx2PrimitiveMode::Triangles, 3, 0, false, 0, 0);
+        fg_vk.present_frame(fg_gx2);
+        UNATIVE_CHECK(fg_vk.generated_frames() == 1u);
+        fg_vk.shutdown();
+        std::cout << "[PASS] VulkanBackend v1 Frame Generation (2x) synthesized midpoint frame cleanly\n";
+    }
+
     std::error_code ec;
     std::filesystem::remove(tmp_wua, ec);
     std::cout << "[ALL TESTS PASSED] U Native core pipeline is green!\n";

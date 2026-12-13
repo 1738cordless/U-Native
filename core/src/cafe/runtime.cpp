@@ -160,7 +160,7 @@ std::string UNativeSession::generate_full_diagnostic_report() const {
 
     std::ostringstream out;
     out << "============================================================\n";
-    out << " U NATIVE DIAGNOSTIC REPORT (v0.9-alpha)\n";
+    out << " U NATIVE DIAGNOSTIC REPORT (v0.10-alpha)\n";
     out << "============================================================\n\n";
 
     out << "[1] TITLE METADATA (.wua)\n";
@@ -228,6 +228,8 @@ std::string UNativeSession::generate_full_diagnostic_report() const {
         << " r4=" << hex32(cpu_.gpr[4]) << " r5=" << hex32(cpu_.gpr[5]) << "\n";
     out << "  HLE Calls:         " << diag.total_hle_calls
         << " | GX2 Frames: " << diag.gx2_swaps
+        << " | FPS: " << std::fixed << std::setprecision(1) << vulkan_.current_fps()
+        << " | GenFrames: " << vulkan_.generated_frames()
         << " | GX2 Draws: " << gx2_.stats().draw_calls
         << " | Vertices: " << gx2_.stats().vertices_submitted
         << " | Shaders Compiled: " << gx2_.stats().shader_compilations

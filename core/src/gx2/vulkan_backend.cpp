@@ -2,8 +2,11 @@
 #include "unative/gx2/latte_spirv.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -734,9 +737,9 @@ VoidResult VulkanBackend::initialize(void* native_window, const VulkanConfig& co
     VkApplicationInfo app_info{};
     app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app_info.pApplicationName = "U Native";
-    app_info.applicationVersion = VK_MAKE_VERSION(0, 9, 0);
+    app_info.applicationVersion = VK_MAKE_VERSION(0, 10, 0);
     app_info.pEngineName = "U Native GX2-Vulkan";
-    app_info.engineVersion = VK_MAKE_VERSION(0, 9, 0);
+    app_info.engineVersion = VK_MAKE_VERSION(0, 10, 0);
     app_info.apiVersion = VK_API_VERSION_1_1;
 
     const char* extensions[] = {
@@ -932,203 +935,342 @@ VoidResult VulkanBackend::initialize(void* native_window, const VulkanConfig& co
     vk->create_fence(vk->device, &fence_ci, nullptr, &vk->in_flight);
 
     ready_ = true;
-    Logger::info("Vulkan", "Initialized GPU: " + device_name_ + " (" + driver_info_ + ")");
+    current_fps_.store(0.0f, std::memory_order_relaxed);
+    generated_frames_.store(0, std::memory_order_relaxed);
+    presented_since_sample_ = 0;
+    last_fps_sample_ns_ = 0;
+    last_real_frame_ns_ = 0;
+    prev_frame_verts_.clear();
+    prev_frame_batches_.clear();
+    Logger::info("Vulkan", "Initialized GPU: " + device_name_ + " (" + driver_info_ +
+                           ", FG=" + std::to_string(config.frame_gen_mode) +
+                           ", Cap=" + std::to_string(config.fps_cap) + ")");
     return VoidResult::ok();
 #else
     (void)native_window;
     ready_ = true;
+    current_fps_.store(0.0f, std::memory_order_relaxed);
+    generated_frames_.store(0, std::memory_order_relaxed);
+    presented_since_sample_ = 0;
+    last_fps_sample_ns_ = 0;
+    last_real_frame_ns_ = 0;
+    prev_frame_verts_.clear();
+    prev_frame_batches_.clear();
     device_name_ = "Headless Diagnostic Backend";
     driver_info_ = "Software / Unit Test Mode";
     return VoidResult::ok();
 #endif
 }
 
+namespace {
+uint64_t steady_now_ns() noexcept {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+bool can_interpolate_frames(const std::vector<Gx2RenderVertex>& prev_v,
+                            const std::vector<Gx2FrameDrawBatch>& prev_b,
+                            const std::vector<Gx2RenderVertex>& cur_v,
+                            const std::vector<Gx2FrameDrawBatch>& cur_b) noexcept {
+    if (prev_v.empty() || prev_v.size() != cur_v.size() || prev_b.size() != cur_b.size()) return false;
+    for (size_t i = 0; i < cur_b.size(); ++i) {
+        if (prev_b[i].tex_image_va != cur_b[i].tex_image_va ||
+            prev_b[i].vertex_count != cur_b[i].vertex_count) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void build_midpoint_vertices(const std::vector<Gx2RenderVertex>& prev_v,
+                             const std::vector<Gx2RenderVertex>& cur_v,
+                             std::vector<Gx2RenderVertex>& out) {
+    out.resize(cur_v.size());
+    for (size_t i = 0; i < cur_v.size(); ++i) {
+        const auto& a = prev_v[i];
+        const auto& b = cur_v[i];
+        // Avoid smearing across large scene cuts / camera teleports
+        const bool cut = (std::abs(b.pos[0] - a.pos[0]) > 0.45f) || (std::abs(b.pos[1] - a.pos[1]) > 0.45f);
+        if (cut) {
+            out[i] = b;
+            continue;
+        }
+        Gx2RenderVertex m{};
+        for (int k = 0; k < 4; ++k) {
+            m.pos[k]   = 0.5f * (a.pos[k] + b.pos[k]);
+            m.color[k] = 0.5f * (a.color[k] + b.color[k]);
+        }
+        m.uv[0] = 0.5f * (a.uv[0] + b.uv[0]);
+        m.uv[1] = 0.5f * (a.uv[1] + b.uv[1]);
+        out[i] = m;
+    }
+}
+} // namespace
+
 void VulkanBackend::present_frame(const Gx2State& gx2) {
     if (!ready_) return;
+
+    const uint64_t now_ns = steady_now_ns();
+    // Apply optional FPS cap (30 / 60 FPS; 0 = Native, 999 = Unlocked)
+    if (config_.fps_cap > 0 && config_.fps_cap < 900 && last_real_frame_ns_ != 0) {
+        const uint64_t target_ns = 1'000'000'000ull / static_cast<uint64_t>(config_.fps_cap);
+        if (now_ns < last_real_frame_ns_ + target_ns) {
+            const uint64_t wait_ns = (last_real_frame_ns_ + target_ns) - now_ns;
+            if (wait_ns <= 100'000'000ull) {
+                std::this_thread::sleep_for(std::chrono::nanoseconds(wait_ns));
+            }
+        }
+    }
+    const uint64_t frame_start_ns = steady_now_ns();
+    const uint64_t real_dt_ns = (last_real_frame_ns_ != 0 && frame_start_ns > last_real_frame_ns_)
+                                    ? (frame_start_ns - last_real_frame_ns_)
+                                    : 0;
+    last_real_frame_ns_ = frame_start_ns;
+
+    // Decide whether to synthesize an intermediate frame (v1 clean-room vertex/temporal Frame Generation)
+    bool want_gen_frame = false;
+    if (config_.frame_gen_mode != 0 &&
+        can_interpolate_frames(prev_frame_verts_, prev_frame_batches_, gx2.frame_vertices(), gx2.frame_batches())) {
+        if (config_.frame_gen_mode == 1) {
+            // 2x Frame Gen: synthesize an intermediate midpoint frame between every consecutive rendered frame
+            want_gen_frame = true;
+        } else {
+            // Adaptive 60 / Adaptive 120: synthesize an intermediate frame whenever native cadence is below target
+            const float target = (config_.frame_gen_target_fps > 0)
+                                     ? static_cast<float>(config_.frame_gen_target_fps)
+                                     : (config_.frame_gen_mode == 3 ? 120.0f : 60.0f);
+            const float native_fps = (real_dt_ns > 0) ? (1.0e9f / static_cast<float>(real_dt_ns)) : 0.0f;
+            if (native_fps > 1.0f && native_fps < target * 0.92f) {
+                want_gen_frame = true;
+            }
+        }
+    }
+
+    auto record_presented = [&]() {
+        presented_since_sample_++;
+        const uint64_t t = steady_now_ns();
+        if (last_fps_sample_ns_ == 0) {
+            last_fps_sample_ns_ = t;
+        } else if (t - last_fps_sample_ns_ >= 500'000'000ull) {
+            const double sec = static_cast<double>(t - last_fps_sample_ns_) / 1.0e9;
+            current_fps_.store(static_cast<float>(static_cast<double>(presented_since_sample_) / sec),
+                               std::memory_order_relaxed);
+            presented_since_sample_ = 0;
+            last_fps_sample_ns_ = t;
+        }
+    };
+
 #if defined(UNATIVE_ENABLE_VULKAN) && defined(__ANDROID__)
     auto* vk = static_cast<AndroidVulkanImpl*>(impl_);
     if (!vk || vk->swapchain == VK_NULL_HANDLE) return;
 
-    // Use finite timeouts (500ms) and NEVER reset the fence before acquire_next_image succeeds,
-    // otherwise VK_SUBOPTIMAL_KHR / VK_ERROR_OUT_OF_DATE_KHR leaves in_flight unsignaled forever!
-    constexpr uint64_t WAIT_TIMEOUT_NS = 500'000'000ull;
-    if (vk->wait_fences(vk->device, 1, &vk->in_flight, VK_TRUE, WAIT_TIMEOUT_NS) != VK_SUCCESS) {
-        return;
-    }
-
-    uint32_t img_idx = 0;
-    const VkResult acq_res = vk->acquire_next_image(
-        vk->device, vk->swapchain, WAIT_TIMEOUT_NS, vk->img_avail, VK_NULL_HANDLE, &img_idx);
-    if (acq_res != VK_SUCCESS && acq_res != VK_SUBOPTIMAL_KHR) {
-        return;
-    }
-    vk->reset_fences(vk->device, 1, &vk->in_flight);
-
-    vk->reset_cmd_buf(vk->cmd_buf, 0);
-    VkCommandBufferBeginInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    vk->begin_cmd_buf(vk->cmd_buf, &bi);
-
-    const auto& cc = gx2.clear_color();
-    VkClearValue clear_val{};
-    clear_val.color = {{cc.r, cc.g, cc.b, cc.a}};
-
-    // Stage and upload 1x1 white fallback + any new/updated GX2 2D textures BEFORE beginning the RenderPass
-    if (vk->staging_buffer != VK_NULL_HANDLE && vk->staging_mapped != nullptr &&
-        vk->cmd_copy_buf_to_img && vk->cmd_barrier) {
-        size_t stage_off = 0;
-        if (!vk->white_uploaded && vk->white_tex.image != VK_NULL_HANDLE) {
-            const uint8_t white_px[4] = {255, 255, 255, 255};
-            std::memcpy(static_cast<uint8_t*>(vk->staging_mapped) + stage_off, white_px, 4);
-            record_upload_texture(vk, vk->white_tex.image, 1, 1, stage_off);
-            stage_off += 16;
-            vk->white_uploaded = true;
+    auto submit_one = [&](const std::vector<Gx2RenderVertex>& verts,
+                          const std::vector<Gx2FrameDrawBatch>& batches,
+                          bool upload_textures) {
+        // Use finite timeouts (500ms) and NEVER reset the fence before acquire_next_image succeeds,
+        // otherwise VK_SUBOPTIMAL_KHR / VK_ERROR_OUT_OF_DATE_KHR leaves in_flight unsignaled forever!
+        constexpr uint64_t WAIT_TIMEOUT_NS = 500'000'000ull;
+        if (vk->wait_fences(vk->device, 1, &vk->in_flight, VK_TRUE, WAIT_TIMEOUT_NS) != VK_SUCCESS) {
+            return;
         }
-        for (const auto& batch : gx2.frame_batches()) {
-            if (batch.tex_image_va == 0) continue;
-            auto it = vk->gpu_textures.find(batch.tex_image_va);
-            if (it != vk->gpu_textures.end() && it->second.hash == batch.tex_hash) continue;
-            const auto* cpu_tex = gx2.find_decoded_texture(batch.tex_image_va);
-            if (!cpu_tex || cpu_tex->rgba.empty()) continue;
-            const size_t bytes = cpu_tex->rgba.size();
-            if (stage_off + bytes > AndroidVulkanImpl::STAGING_SIZE) continue;
 
-            if (it != vk->gpu_textures.end()) {
-                if (it->second.width == cpu_tex->width && it->second.height == cpu_tex->height) {
+        uint32_t img_idx = 0;
+        const VkResult acq_res = vk->acquire_next_image(
+            vk->device, vk->swapchain, WAIT_TIMEOUT_NS, vk->img_avail, VK_NULL_HANDLE, &img_idx);
+        if (acq_res != VK_SUCCESS && acq_res != VK_SUBOPTIMAL_KHR) {
+            return;
+        }
+        vk->reset_fences(vk->device, 1, &vk->in_flight);
+
+        vk->reset_cmd_buf(vk->cmd_buf, 0);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        vk->begin_cmd_buf(vk->cmd_buf, &bi);
+
+        const auto& cc = gx2.clear_color();
+        VkClearValue clear_val{};
+        clear_val.color = {{cc.r, cc.g, cc.b, cc.a}};
+
+        // Stage and upload 1x1 white fallback + any new/updated GX2 2D textures BEFORE beginning the RenderPass
+        if (upload_textures && vk->staging_buffer != VK_NULL_HANDLE && vk->staging_mapped != nullptr &&
+            vk->cmd_copy_buf_to_img && vk->cmd_barrier) {
+            size_t stage_off = 0;
+            if (!vk->white_uploaded && vk->white_tex.image != VK_NULL_HANDLE) {
+                const uint8_t white_px[4] = {255, 255, 255, 255};
+                std::memcpy(static_cast<uint8_t*>(vk->staging_mapped) + stage_off, white_px, 4);
+                record_upload_texture(vk, vk->white_tex.image, 1, 1, stage_off);
+                stage_off += 16;
+                vk->white_uploaded = true;
+            }
+            for (const auto& batch : batches) {
+                if (batch.tex_image_va == 0) continue;
+                auto it = vk->gpu_textures.find(batch.tex_image_va);
+                if (it != vk->gpu_textures.end() && it->second.hash == batch.tex_hash) continue;
+                const auto* cpu_tex = gx2.find_decoded_texture(batch.tex_image_va);
+                if (!cpu_tex || cpu_tex->rgba.empty()) continue;
+                const size_t bytes = cpu_tex->rgba.size();
+                if (stage_off + bytes > AndroidVulkanImpl::STAGING_SIZE) continue;
+
+                if (it != vk->gpu_textures.end()) {
+                    if (it->second.width == cpu_tex->width && it->second.height == cpu_tex->height) {
+                        std::memcpy(static_cast<uint8_t*>(vk->staging_mapped) + stage_off, cpu_tex->rgba.data(), bytes);
+                        record_upload_texture(vk, it->second.image, cpu_tex->width, cpu_tex->height, stage_off);
+                        it->second.hash = cpu_tex->hash;
+                        stage_off = (stage_off + bytes + 15u) & ~size_t(15);
+                        continue;
+                    }
+                }
+                if (vk->gpu_textures.size() >= 110) continue;
+                AndroidVulkanImpl::GpuTexture gt{};
+                if (create_gpu_texture(vk, cpu_tex->width, cpu_tex->height, cpu_tex->hash, gt)) {
                     std::memcpy(static_cast<uint8_t*>(vk->staging_mapped) + stage_off, cpu_tex->rgba.data(), bytes);
-                    record_upload_texture(vk, it->second.image, cpu_tex->width, cpu_tex->height, stage_off);
-                    it->second.hash = cpu_tex->hash;
+                    record_upload_texture(vk, gt.image, gt.width, gt.height, stage_off);
                     stage_off = (stage_off + bytes + 15u) & ~size_t(15);
-                    continue;
+                    if (it != vk->gpu_textures.end()) destroy_gpu_texture(vk, it->second);
+                    vk->gpu_textures[batch.tex_image_va] = gt;
                 }
             }
-            if (vk->gpu_textures.size() >= 110) continue; // Keep within DescriptorPool maxSets (128)
-            AndroidVulkanImpl::GpuTexture gt{};
-            if (create_gpu_texture(vk, cpu_tex->width, cpu_tex->height, cpu_tex->hash, gt)) {
-                std::memcpy(static_cast<uint8_t*>(vk->staging_mapped) + stage_off, cpu_tex->rgba.data(), bytes);
-                record_upload_texture(vk, gt.image, gt.width, gt.height, stage_off);
-                stage_off = (stage_off + bytes + 15u) & ~size_t(15);
-                if (it != vk->gpu_textures.end()) destroy_gpu_texture(vk, it->second);
-                vk->gpu_textures[batch.tex_image_va] = gt;
-            }
         }
-    }
 
-    if (vk->render_pass != VK_NULL_HANDLE && img_idx < vk->framebuffers.size() &&
-        vk->framebuffers[img_idx] != VK_NULL_HANDLE && vk->cmd_begin_render_pass && vk->cmd_end_render_pass) {
-        VkRenderPassBeginInfo rp_bi{};
-        rp_bi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-        rp_bi.renderPass = vk->render_pass;
-        rp_bi.framebuffer = vk->framebuffers[img_idx];
-        rp_bi.renderArea = {{0, 0}, vk->extent};
-        rp_bi.clearValueCount = 1;
-        rp_bi.pClearValues = &clear_val;
+        if (vk->render_pass != VK_NULL_HANDLE && img_idx < vk->framebuffers.size() &&
+            vk->framebuffers[img_idx] != VK_NULL_HANDLE && vk->cmd_begin_render_pass && vk->cmd_end_render_pass) {
+            VkRenderPassBeginInfo rp_bi{};
+            rp_bi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            rp_bi.renderPass = vk->render_pass;
+            rp_bi.framebuffer = vk->framebuffers[img_idx];
+            rp_bi.renderArea = {{0, 0}, vk->extent};
+            rp_bi.clearValueCount = 1;
+            rp_bi.pClearValues = &clear_val;
 
-        vk->cmd_begin_render_pass(vk->cmd_buf, &rp_bi, VK_SUBPASS_CONTENTS_INLINE);
-        if (vk->graphics_pipeline != VK_NULL_HANDLE && vk->cmd_bind_pipeline &&
-            vk->cmd_set_viewport && vk->cmd_set_scissor) {
-            vk->cmd_bind_pipeline(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->graphics_pipeline);
-            VkViewport vp{};
-            vp.x = 0.0f;
-            vp.y = 0.0f;
-            vp.width = static_cast<float>(vk->extent.width);
-            vp.height = static_cast<float>(vk->extent.height);
-            vp.minDepth = 0.0f;
-            vp.maxDepth = 1.0f;
-            vk->cmd_set_viewport(vk->cmd_buf, 0, 1, &vp);
-            VkRect2D sc{{0, 0}, vk->extent};
-            vk->cmd_set_scissor(vk->cmd_buf, 0, 1, &sc);
+            vk->cmd_begin_render_pass(vk->cmd_buf, &rp_bi, VK_SUBPASS_CONTENTS_INLINE);
+            if (vk->graphics_pipeline != VK_NULL_HANDLE && vk->cmd_bind_pipeline &&
+                vk->cmd_set_viewport && vk->cmd_set_scissor) {
+                vk->cmd_bind_pipeline(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->graphics_pipeline);
+                VkViewport vp{};
+                vp.x = 0.0f;
+                vp.y = 0.0f;
+                vp.width = static_cast<float>(vk->extent.width);
+                vp.height = static_cast<float>(vk->extent.height);
+                vp.minDepth = 0.0f;
+                vp.maxDepth = 1.0f;
+                vk->cmd_set_viewport(vk->cmd_buf, 0, 1, &vp);
+                VkRect2D sc{{0, 0}, vk->extent};
+                vk->cmd_set_scissor(vk->cmd_buf, 0, 1, &sc);
 
-            const auto& verts = gx2.frame_vertices();
-            if (!verts.empty() && vk->vertex_buffer != VK_NULL_HANDLE && vk->vertex_mapped != nullptr &&
-                vk->cmd_bind_vertex_buffers && vk->cmd_draw) {
-                const size_t draw_verts = std::min(verts.size(), AndroidVulkanImpl::MAX_VB_VERTS);
-                std::memcpy(vk->vertex_mapped, verts.data(), draw_verts * sizeof(Gx2RenderVertex));
-                VkDeviceSize zero_off = 0;
-                vk->cmd_bind_vertex_buffers(vk->cmd_buf, 0, 1, &vk->vertex_buffer, &zero_off);
+                if (!verts.empty() && vk->vertex_buffer != VK_NULL_HANDLE && vk->vertex_mapped != nullptr &&
+                    vk->cmd_bind_vertex_buffers && vk->cmd_draw) {
+                    const size_t draw_verts = std::min(verts.size(), AndroidVulkanImpl::MAX_VB_VERTS);
+                    std::memcpy(vk->vertex_mapped, verts.data(), draw_verts * sizeof(Gx2RenderVertex));
+                    VkDeviceSize zero_off = 0;
+                    vk->cmd_bind_vertex_buffers(vk->cmd_buf, 0, 1, &vk->vertex_buffer, &zero_off);
 
-                VkDescriptorSet bound_ds = VK_NULL_HANDLE;
-                const auto& batches = gx2.frame_batches();
-                if (!batches.empty() && vk->cmd_bind_desc_sets && vk->white_tex.desc != VK_NULL_HANDLE) {
-                    for (const auto& b : batches) {
-                        if (b.first_vertex >= draw_verts || b.vertex_count == 0) continue;
-                        const uint32_t cnt = static_cast<uint32_t>(
-                            std::min<size_t>(b.vertex_count, draw_verts - b.first_vertex));
-                        VkDescriptorSet ds = vk->white_tex.desc;
-                        if (b.tex_image_va != 0) {
-                            if (auto it = vk->gpu_textures.find(b.tex_image_va);
-                                it != vk->gpu_textures.end() && it->second.desc != VK_NULL_HANDLE) {
-                                ds = it->second.desc;
+                    VkDescriptorSet bound_ds = VK_NULL_HANDLE;
+                    if (!batches.empty() && vk->cmd_bind_desc_sets && vk->white_tex.desc != VK_NULL_HANDLE) {
+                        for (const auto& b : batches) {
+                            if (b.first_vertex >= draw_verts || b.vertex_count == 0) continue;
+                            const uint32_t cnt = static_cast<uint32_t>(
+                                std::min<size_t>(b.vertex_count, draw_verts - b.first_vertex));
+                            VkDescriptorSet ds = vk->white_tex.desc;
+                            if (b.tex_image_va != 0) {
+                                if (auto it = vk->gpu_textures.find(b.tex_image_va);
+                                    it != vk->gpu_textures.end() && it->second.desc != VK_NULL_HANDLE) {
+                                    ds = it->second.desc;
+                                }
                             }
+                            if (ds != bound_ds) {
+                                vk->cmd_bind_desc_sets(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                       vk->pipeline_layout, 0, 1, &ds, 0, nullptr);
+                                bound_ds = ds;
+                            }
+                            vk->cmd_draw(vk->cmd_buf, cnt, 1, b.first_vertex, 0);
                         }
-                        if (ds != bound_ds) {
+                    } else {
+                        if (vk->cmd_bind_desc_sets && vk->white_tex.desc != VK_NULL_HANDLE) {
                             vk->cmd_bind_desc_sets(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                                   vk->pipeline_layout, 0, 1, &ds, 0, nullptr);
-                            bound_ds = ds;
+                                                   vk->pipeline_layout, 0, 1, &vk->white_tex.desc, 0, nullptr);
                         }
-                        vk->cmd_draw(vk->cmd_buf, cnt, 1, b.first_vertex, 0);
+                        vk->cmd_draw(vk->cmd_buf, static_cast<uint32_t>(draw_verts), 1, 0, 0);
                     }
-                } else {
-                    if (vk->cmd_bind_desc_sets && vk->white_tex.desc != VK_NULL_HANDLE) {
-                        vk->cmd_bind_desc_sets(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                               vk->pipeline_layout, 0, 1, &vk->white_tex.desc, 0, nullptr);
-                    }
-                    vk->cmd_draw(vk->cmd_buf, static_cast<uint32_t>(draw_verts), 1, 0, 0);
                 }
             }
+            vk->cmd_end_render_pass(vk->cmd_buf);
+        } else {
+            VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkImageMemoryBarrier to_clear{};
+            to_clear.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            to_clear.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            to_clear.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            to_clear.image = vk->images[img_idx];
+            to_clear.subresourceRange = range;
+            to_clear.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vk->cmd_barrier(vk->cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            0, 0, nullptr, 0, nullptr, 1, &to_clear);
+
+            vk->cmd_clear_color(vk->cmd_buf, vk->images[img_idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                &clear_val.color, 1, &range);
+
+            VkImageMemoryBarrier to_present{};
+            to_present.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            to_present.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            to_present.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            to_present.image = vk->images[img_idx];
+            to_present.subresourceRange = range;
+            to_present.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vk->cmd_barrier(vk->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                            0, 0, nullptr, 0, nullptr, 1, &to_present);
         }
-        vk->cmd_end_render_pass(vk->cmd_buf);
+
+        vk->end_cmd_buf(vk->cmd_buf);
+
+        VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.waitSemaphoreCount = 1;
+        si.pWaitSemaphores = &vk->img_avail;
+        si.pWaitDstStageMask = &wait_stage;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &vk->cmd_buf;
+        si.signalSemaphoreCount = 1;
+        si.pSignalSemaphores = &vk->render_done;
+        vk->queue_submit(vk->graphics_queue, 1, &si, vk->in_flight);
+
+        VkPresentInfoKHR pi{};
+        pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+        pi.waitSemaphoreCount = 1;
+        pi.pWaitSemaphores = &vk->render_done;
+        pi.swapchainCount = 1;
+        pi.pSwapchains = &vk->swapchain;
+        pi.pImageIndices = &img_idx;
+        vk->queue_present(vk->graphics_queue, &pi);
+        record_presented();
+    };
+
+    if (want_gen_frame) {
+        std::vector<Gx2RenderVertex> mid_verts;
+        build_midpoint_vertices(prev_frame_verts_, gx2.frame_vertices(), mid_verts);
+        submit_one(mid_verts, gx2.frame_batches(), true);
+        generated_frames_.fetch_add(1, std::memory_order_relaxed);
+        submit_one(gx2.frame_vertices(), gx2.frame_batches(), false);
     } else {
-        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        VkImageMemoryBarrier to_clear{};
-        to_clear.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        to_clear.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        to_clear.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        to_clear.image = vk->images[img_idx];
-        to_clear.subresourceRange = range;
-        to_clear.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        vk->cmd_barrier(vk->cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                        0, 0, nullptr, 0, nullptr, 1, &to_clear);
-
-        vk->cmd_clear_color(vk->cmd_buf, vk->images[img_idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                            &clear_val.color, 1, &range);
-
-        VkImageMemoryBarrier to_present{};
-        to_present.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        to_present.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        to_present.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-        to_present.image = vk->images[img_idx];
-        to_present.subresourceRange = range;
-        to_present.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        vk->cmd_barrier(vk->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                        0, 0, nullptr, 0, nullptr, 1, &to_present);
+        submit_one(gx2.frame_vertices(), gx2.frame_batches(), true);
     }
-
-    vk->end_cmd_buf(vk->cmd_buf);
-
-    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    VkSubmitInfo si{};
-    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.waitSemaphoreCount = 1;
-    si.pWaitSemaphores = &vk->img_avail;
-    si.pWaitDstStageMask = &wait_stage;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &vk->cmd_buf;
-    si.signalSemaphoreCount = 1;
-    si.pSignalSemaphores = &vk->render_done;
-    vk->queue_submit(vk->graphics_queue, 1, &si, vk->in_flight);
-
-    VkPresentInfoKHR pi{};
-    pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-    pi.waitSemaphoreCount = 1;
-    pi.pWaitSemaphores = &vk->render_done;
-    pi.swapchainCount = 1;
-    pi.pSwapchains = &vk->swapchain;
-    pi.pImageIndices = &img_idx;
-    vk->queue_present(vk->graphics_queue, &pi);
 #else
-    (void)gx2;
+    if (want_gen_frame) {
+        std::vector<Gx2RenderVertex> mid_verts;
+        build_midpoint_vertices(prev_frame_verts_, gx2.frame_vertices(), mid_verts);
+        (void)mid_verts;
+        generated_frames_.fetch_add(1, std::memory_order_relaxed);
+        record_presented();
+    }
+    record_presented();
 #endif
+
+    // Snapshot vertices for next frame's temporal Frame Generation pass when enabled
+    if (config_.frame_gen_mode != 0) {
+        prev_frame_verts_ = gx2.frame_vertices();
+        prev_frame_batches_ = gx2.frame_batches();
+    }
 }
 
 void VulkanBackend::resize(uint32_t width, uint32_t height) {
@@ -1183,6 +1325,9 @@ void VulkanBackend::shutdown() {
         impl_ = nullptr;
     }
 #endif
+    prev_frame_verts_.clear();
+    prev_frame_batches_.clear();
+    current_fps_.store(0.0f, std::memory_order_relaxed);
     ready_ = false;
 }
 

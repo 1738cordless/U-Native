@@ -3,6 +3,8 @@
 #include <jni.h>
 
 #include <atomic>
+#include <cmath>
+#include <iomanip>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -224,7 +226,8 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeStartWithSurface(
     JNIEnv* env, jobject, jobject surface, jint width, jint height,
     jfloat resScale, jboolean vsync, jint screenMode,
     jstring customDriverDir, jstring customDriverLib,
-    jstring hookLibDir, jstring cacheDir, jboolean patchBcn) {
+    jstring hookLibDir, jstring cacheDir, jboolean patchBcn,
+    jint frameGenMode, jint frameGenTargetFps, jint fpsCap, jboolean asyncShaders) {
     ensure_android_logger();
     std::lock_guard<std::mutex> lock(g_session_mutex);
     if (!g_session) return JNI_FALSE;
@@ -247,6 +250,10 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeStartWithSurface(
     cfg.hook_lib_dir = jstring_to_std(env, hookLibDir);
     cfg.cache_dir = jstring_to_std(env, cacheDir);
     cfg.patch_bcn_textures = (patchBcn == JNI_TRUE);
+    cfg.frame_gen_mode = static_cast<int32_t>(frameGenMode);
+    cfg.frame_gen_target_fps = static_cast<int32_t>(frameGenTargetFps);
+    cfg.fps_cap = static_cast<int32_t>(fpsCap);
+    cfg.async_shaders = (asyncShaders == JNI_TRUE);
 
     auto init_res = g_session->attach_graphics(g_window, cfg);
     if (!init_res) {
@@ -323,7 +330,8 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeGetRuntimeStatusJson(JNIEn
         if (lock.owns_lock()) session_ref = g_session;
     }
     const bool running = g_runtime_running.load();
-    uint64_t insns = 0, hle = 0, frames = 0, draws = 0, shaders = 0, fs_reads = 0;
+    uint64_t insns = 0, hle = 0, frames = 0, draws = 0, shaders = 0, fs_reads = 0, gen_frames = 0;
+    float fps = 0.0f;
     bool halted = false;
     std::string gpu = "Initializing Vulkan...";
     std::string last_report;
@@ -337,6 +345,9 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeGetRuntimeStatusJson(JNIEn
         draws = session_ref->gx2().stats().draw_calls;
         shaders = session_ref->gx2().stats().shader_compilations;
         gpu = session_ref->vulkan().device_name();
+        const float raw_fps = session_ref->vulkan().current_fps();
+        fps = std::isfinite(raw_fps) ? raw_fps : 0.0f;
+        gen_frames = session_ref->vulkan().generated_frames();
         last_report = session_ref->cafe_os().last_os_report();
     }
     std::ostringstream js;
@@ -350,6 +361,8 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeGetRuntimeStatusJson(JNIEn
        << ",\"gx2Draws\":" << draws
        << ",\"shaders\":" << shaders
        << ",\"fsReads\":" << fs_reads
+       << ",\"fps\":" << std::fixed << std::setprecision(1) << fps
+       << ",\"generatedFrames\":" << gen_frames
        << ",\"gpu\":\"" << escape_json(gpu) << "\""
        << ",\"lastReport\":\"" << escape_json(last_report) << "\""
        << "}";

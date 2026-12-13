@@ -1,17 +1,17 @@
-# U Native v0.9 Alpha
+# U Native v0.10 Alpha
 
-Major **stability, rendering, audio, memory, and UI** update for **U Native** (Android ARM64).
+Major **Console UI Overhaul**, **Per-Game Pages**, and initial **Frame Generation** UI + Vulkan runtime integration for **U Native** (Android ARM64).
 
 ## What's Changed
-* **Major Stability & Crash Fixes:** Fixed launch and exit crashes caused by Vulkan swapchain fence stalls (`VK_SUBOPTIMAL_KHR`), thread teardown races, double-session memory spikes, and dirty session relaunches. Exiting a game back to the Library now cleanly stops the native runtime first.
-* **Real Textured GX2 → Vulkan Graphics & Audio:**
-  * Upgraded the GX2 → Vulkan renderer with real **2D texture decoding & VRAM streaming** (`VkImage`/`VkSampler`/`VkDescriptorSet`), UV mapping, and format-aware attribute detection — fixing **BADLAND**'s black screen and frame-420 halt (`2,900+` frames verified).
-  * Added a low-latency **Android AAudio** (`48 kHz` stereo) backend wired to Cafe OS `snd_core` / `sndcore2` `AXRegisterDeviceFinalMixCallback`.
-* **Nintendo First-Party & Memory Upgrades (MK8 & SM3DW):**
-  * Switched Wii U guest memory to **demand-paged virtual memory** (`mmap`) with full **768 MiB MEM2** and **64 MiB Foreground Bucket** (using physical RAM only for touched pages) + cached `.wua` file reads.
-  * Implemented real blocking Cafe OS synchronization (`OSReceiveMessage`, `OSWaitEvent`, `OSWaitSemaphore`, `OSWaitCond`) and `OSMutex` ownership tracking — eliminating boot crashes in **Mario Kart 8** and **Super Mario 3D World**, which now load their game archives and graphics engines cleanly.
-  * Fixed `FSReadFileAsync` / `FSGetStatFileAsync` / `FSAsyncCallback` handling so **Affordable Space Adventures** no longer spins forever on boot (full multi-`.rpl` Unity/Mono loading is queued next).
-* **Console UI & Per-Game Settings Overhaul:** Polished polka-dot porcelain/slate console theme, 5×3 paged Library with deterministic controller navigation, dedicated **Per-Game Pages** (Overview, Per-Game Settings, and per-game GPU Driver & Shader Cache overrides), streamlined Setup Wizard, Build History workbench, updated app icons, and clean in-game quick menu.
+* **Full Console UI Overhaul & Dedicated Game Pages:**
+  * Selecting any `.wua` game in the 5×3 paged Library now opens a full-screen Wii/Wii U-inspired **Game Page** with color-extracted artwork banners, framed cover art, playtime & session stats, and 3 controller-navigable tabs (**Overview**, **Per-Game Settings**, and **Drivers & Storage**).
+  * **Per-Game Profiles & Overrides:** Configure Resolution Scale, Frame Generation, FPS Cap, V-Sync, Async Shaders, Adreno BCn patching, Screen Mode, Performance HUD, touch/gyro/controller options, custom Turnip GPU driver selection, and per-game shader cache clearing independently for every title.
+  * **Pure-Vector App Icon:** Replaced Android adaptive icon layers and multi-density launcher assets with a crisp, pure geometric `U` monogram icon.
+  * **In-Game Quick Menu & HUD Badges:** The right-side pull-out menu and Performance HUD now indicate active **Frame Generation** modes and custom per-game profiles.
+* **Frame Generation (v1) & Frame Pacing Wired End-to-End:**
+  * Wired the new **Frame Generation** controls (**Off**, **2x**, **Adaptive 60 FPS**, **Adaptive 120 FPS**), **FPS Cap** (**Native / 30 / 60 / Unlocked**), and **Async Shaders** flag from Per-Game Profiles through `GameActivity` and JNI straight into `VulkanBackend`.
+  * Implemented clean-room v1 temporal midpoint frame synthesis in `VulkanBackend` with scene-cut clamping and adaptive native-cadence detection.
+  * Exposed atomic **Live FPS** (`fps`) and **Generated Frames** (`generatedFrames`) telemetry via `UNativeBridge.getRuntimeStatus()` and the diagnostic log exporter.
 
 ## Download
-Install **`U Native 0.9.apk`** from the Assets section below.
+Install **`U Native 0.10.apk`** from the Assets section below.

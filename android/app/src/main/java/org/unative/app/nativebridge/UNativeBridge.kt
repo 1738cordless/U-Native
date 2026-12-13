@@ -31,7 +31,11 @@ object UNativeBridge {
         customDriverLib: String,
         hookLibDir: String,
         cacheDir: String,
-        patchBcn: Boolean
+        patchBcn: Boolean,
+        frameGenMode: Int,
+        frameGenTargetFps: Int,
+        fpsCap: Int,
+        asyncShaders: Boolean
     ): Boolean
 
     external fun nativeStopGame()
@@ -63,6 +67,8 @@ object UNativeBridge {
         val gx2Draws: Long = 0L,
         val shaders: Long = 0L,
         val fsReads: Long = 0L,
+        val fps: Float = 0f,
+        val generatedFrames: Long = 0L,
         val gpu: String = "",
         val lastReport: String = ""
     )
@@ -80,6 +86,8 @@ object UNativeBridge {
                 gx2Draws = js.optLong("gx2Draws", 0L),
                 shaders = js.optLong("shaders", 0L),
                 fsReads = js.optLong("fsReads", 0L),
+                fps = js.optDouble("fps", 0.0).toFloat(),
+                generatedFrames = js.optLong("generatedFrames", 0L),
                 gpu = js.optString("gpu", ""),
                 lastReport = js.optString("lastReport", "")
             )
