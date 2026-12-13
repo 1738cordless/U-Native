@@ -1,9 +1,16 @@
 package org.unative.app.ui.state
 
+import android.app.PendingIntent
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +22,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 
 data class AppUpdateInfo(
     val tagName: String,
@@ -29,9 +37,11 @@ data class AppUpdateInfo(
 
 data class AppUpdateDownloadState(
     val isDownloading: Boolean = false,
+    val isStagingInstall: Boolean = false,
     val downloadedBytes: Long = 0L,
     val totalBytes: Long = 0L,
     val downloadedApkPath: String? = null,
+    val signatureMismatch: Boolean = false,
     val errorMessage: String? = null
 ) {
     val progressFraction: Float
@@ -279,31 +289,187 @@ object AppUpdateChecker {
         }
     }
 
-    enum class InstallLaunchResult {
-        LAUNCHED,
-        NEEDS_PERMISSION,
-        FAILED
+    sealed class InstallLaunchResult {
+        data object SessionCommitted : InstallLaunchResult()
+        data object NeedsPermission : InstallLaunchResult()
+        data class SignatureMismatch(val installedKeyShort: String, val apkKeyShort: String, val message: String) : InstallLaunchResult()
+        data class Failed(val reason: String) : InstallLaunchResult()
+    }
+
+    private fun extractCertSha256Set(pkgInfo: PackageInfo?): Set<String> {
+        if (pkgInfo == null) return emptySet()
+        val signingInfo = pkgInfo.signingInfo ?: return emptySet()
+        val sigs = if (signingInfo.hasMultipleSigners()) {
+            signingInfo.apkContentsSigners
+        } else {
+            signingInfo.signingCertificateHistory
+        } ?: return emptySet()
+        val md = MessageDigest.getInstance("SHA-256")
+        return sigs.map { sig ->
+            md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
+        }.toSet()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getInstalledPkgInfo(context: Context): PackageInfo? {
+        val pm = context.packageManager
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(
+                    context.packageName,
+                    PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
+                )
+            } else {
+                pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+            }
+        }.getOrNull()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getArchivePkgInfo(context: Context, apkFile: File): PackageInfo? {
+        val pm = context.packageManager
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageArchiveInfo(
+                    apkFile.absolutePath,
+                    PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
+                )
+            } else {
+                pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
+            }
+        }.getOrNull()
     }
 
     /**
-     * Launches Android's native PackageInstaller for the downloaded APK.
-     * On Android 8+, prompts the user to allow installs from U Native if not yet granted.
+     * Stages and commits the update APK using Android's official [PackageInstaller.Session] API.
+     *
+     * Why this fixes "package conflicts with an existing package" during self-update:
+     * 1. Streams the entire APK into Android system_server's own staging area BEFORE showing the
+     *    update dialog — no dependency on U Native's FileProvider process staying open while Android
+     *    stops & replaces the running app.
+     * 2. Pre-verifies package ID, versionCode, and SHA-256 signing certificate so any real key
+     *    mismatch (e.g. upgrading from a pre-v0.19 local debug key) is caught with a clear message.
+     * 3. Abandons any stale PackageInstaller sessions left over from cancelled installs.
      */
-    fun launchApkInstaller(context: Context, apkFile: File): InstallLaunchResult {
-        return try {
-            if (!apkFile.exists() || apkFile.length() < 1_000_000L) {
-                return InstallLaunchResult.FAILED
+    suspend fun stageAndCommitApkInstall(
+        context: Context,
+        apkFile: File,
+        apkDisplayName: String = apkFile.name
+    ): InstallLaunchResult = withContext(Dispatchers.IO) {
+        if (!apkFile.exists() || apkFile.length() < 1_000_000L) {
+            return@withContext InstallLaunchResult.Failed("Downloaded APK is missing or incomplete. Tap Retry Download.")
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !context.packageManager.canRequestPackageInstalls()
+        ) {
+            val permIntent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}")
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            withContext(Dispatchers.Main) {
+                runCatching { context.startActivity(permIntent) }
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                !context.packageManager.canRequestPackageInstalls()
+            return@withContext InstallLaunchResult.NeedsPermission
+        }
+
+        // Pre-flight verification against the currently installed U Native package
+        val installedInfo = getInstalledPkgInfo(context)
+        val archiveInfo = getArchivePkgInfo(context, apkFile)
+        if (archiveInfo == null) {
+            return@withContext InstallLaunchResult.Failed(
+                "Android could not parse the downloaded APK. Tap Retry Download or Open GitHub."
+            )
+        }
+        if (installedInfo != null) {
+            if (archiveInfo.packageName != installedInfo.packageName) {
+                return@withContext InstallLaunchResult.Failed(
+                    "Package ID mismatch (installed '${installedInfo.packageName}' vs update '${archiveInfo.packageName}')."
+                )
+            }
+            if (archiveInfo.longVersionCode < installedInfo.longVersionCode) {
+                return@withContext InstallLaunchResult.Failed(
+                    "Update versionCode (${archiveInfo.longVersionCode}) is older than installed (${installedInfo.longVersionCode})."
+                )
+            }
+            val installedCerts = extractCertSha256Set(installedInfo)
+            val archiveCerts = extractCertSha256Set(archiveInfo)
+            if (installedCerts.isNotEmpty() && archiveCerts.isNotEmpty() &&
+                installedCerts.none { it in archiveCerts }
             ) {
-                val permIntent = Intent(
-                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:${context.packageName}")
-                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(permIntent)
-                return InstallLaunchResult.NEEDS_PERMISSION
+                // Save a copy into the public Downloads folder so the user can uninstall once and tap it directly!
+                val savedNote = saveApkToPublicDownloads(context, apkFile, apkDisplayName).getOrNull()
+                val instShort = installedCerts.first().take(8)
+                val apkShort = archiveCerts.first().take(8)
+                val tail = if (savedNote != null) " Saved copy to Downloads/$savedNote." else ""
+                return@withContext InstallLaunchResult.SignatureMismatch(
+                    installedKeyShort = instShort,
+                    apkKeyShort = apkShort,
+                    message = "Your currently installed U Native uses an older signing key ($instShort vs $apkShort). Uninstall this older build once (your games, builds & saves stay safe), then install the new APK — all future in-app updates will work automatically.$tail"
+                )
             }
+        }
+
+        val packageInstaller = context.packageManager.packageInstaller
+
+        // Abandon any stale incomplete sessions from prior cancelled attempts
+        runCatching {
+            packageInstaller.mySessions.forEach { info ->
+                runCatching { packageInstaller.abandonSession(info.sessionId) }
+            }
+        }
+
+        var sessionId = -1
+        try {
+            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+                setAppPackageName(archiveInfo.packageName ?: context.packageName)
+                setSize(apkFile.length())
+                setInstallReason(PackageManager.INSTALL_REASON_USER)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    setRequestUpdateOwnership(false)
+                }
+            }
+            sessionId = packageInstaller.createSession(params)
+            packageInstaller.openSession(sessionId).use { session ->
+                session.openWrite("base.apk", 0L, apkFile.length()).use { out ->
+                    apkFile.inputStream().use { inp ->
+                        val buf = ByteArray(128 * 1024)
+                        while (true) {
+                            val n = inp.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                        }
+                    }
+                    session.fsync(out)
+                }
+                // Explicit BroadcastReceiver intent required for FLAG_MUTABLE on Android 14/15 (targetSdk 35)
+                val callbackIntent = Intent(context, AppUpdateInstallReceiver::class.java).apply {
+                    action = AppUpdateInstallReceiver.ACTION_INSTALL_STATUS
+                }
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+                val pendingIntent = PendingIntent.getBroadcast(context, sessionId, callbackIntent, flags)
+                session.commit(pendingIntent.intentSender)
+            }
+            InstallLaunchResult.SessionCommitted
+        } catch (e: Exception) {
+            if (sessionId >= 0) {
+                runCatching { packageInstaller.abandonSession(sessionId) }
+            }
+            // Fallback to legacy FileProvider ACTION_VIEW if a custom ROM blocks PackageInstaller sessions
+            val fallbackOk = withContext(Dispatchers.Main) { launchApkInstallerLegacy(context, apkFile) }
+            if (fallbackOk) {
+                InstallLaunchResult.SessionCommitted
+            } else {
+                InstallLaunchResult.Failed(e.message ?: "Could not launch Android PackageInstaller.")
+            }
+        }
+    }
+
+    private fun launchApkInstallerLegacy(context: Context, apkFile: File): Boolean {
+        return try {
             val apkUri = FileProvider.getUriForFile(
                 context,
                 "${BuildConfig.APPLICATION_ID}.fileprovider",
@@ -313,12 +479,33 @@ object AppUpdateChecker {
                 setDataAndType(apkUri, "application/vnd.android.package-archive")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
             }
             context.startActivity(installIntent)
-            InstallLaunchResult.LAUNCHED
+            true
         } catch (_: Exception) {
-            InstallLaunchResult.FAILED
+            false
+        }
+    }
+
+    private fun saveApkToPublicDownloads(context: Context, apkFile: File, displayName: String): Result<String> {
+        return runCatching {
+            val cleanName = displayName.ifBlank { "U Native Update.apk" }.replace(Regex("[/\\\\:*?\"<>|]"), "_")
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, cleanName)
+                put(MediaStore.Downloads.MIME_TYPE, "application/vnd.android.package-archive")
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: error("Could not create Downloads entry")
+            resolver.openOutputStream(uri)?.use { out ->
+                apkFile.inputStream().use { inp -> inp.copyTo(out, 128 * 1024) }
+            } ?: error("Could not open Downloads stream")
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            cleanName
         }
     }
 

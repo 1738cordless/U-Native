@@ -16,12 +16,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.InstallMobile
-import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -113,6 +114,7 @@ fun UpdateAvailableSheetContent(
         ),
         label = "updIndetShift"
     )
+    val isBusy = downloadState.isDownloading || downloadState.isStagingInstall
     val isDownloaded = !downloadState.downloadedApkPath.isNullOrBlank() && !downloadState.isDownloading
     val hasDirectApk = !update.apkDownloadUrl.isNullOrBlank()
     val sizeLabel = remember(update.apkSizeBytes) { AppUpdateChecker.formatSizeMb(update.apkSizeBytes) }
@@ -210,7 +212,7 @@ fun UpdateAvailableSheetContent(
                             color = palette.textSecondary
                         )
                         Icon(
-                            imageVector = Icons.Rounded.ArrowForward,
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
                             contentDescription = null,
                             tint = UNativeCyan,
                             modifier = Modifier.size(12.dp)
@@ -291,8 +293,8 @@ fun UpdateAvailableSheetContent(
                 }
             }
 
-            // Pinned Live Download Progress Bar
-            AnimatedVisibility(visible = downloadState.isDownloading || isDownloaded) {
+            // Pinned Live Download / Staging Progress Bar
+            AnimatedVisibility(visible = downloadState.isDownloading || downloadState.isStagingInstall || isDownloaded) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -308,10 +310,10 @@ fun UpdateAvailableSheetContent(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = if (isDownloaded) {
-                                "Ready to install ${update.apkFileName}"
-                            } else {
-                                "Downloading ${update.apkFileName}..."
+                            text = when {
+                                downloadState.isStagingInstall -> "Staging update for Android installer..."
+                                isDownloaded -> "Ready to install ${update.apkFileName}"
+                                else -> "Downloading ${update.apkFileName}..."
                             },
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -326,6 +328,7 @@ fun UpdateAvailableSheetContent(
                         val totMb = AppUpdateChecker.formatSizeMb(downloadState.totalBytes)
                         Text(
                             text = when {
+                                downloadState.isStagingInstall -> "Preparing..."
                                 isDownloaded -> "100%"
                                 hasKnownTotal && totMb.isNotBlank() -> "$dlMb / $totMb ($pct%)"
                                 dlMb.isNotBlank() -> dlMb
@@ -333,7 +336,7 @@ fun UpdateAvailableSheetContent(
                             },
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            color = if (isDownloaded) UNativeAccentGreen else UNativeCyan
+                            color = if (isDownloaded && !downloadState.isStagingInstall) UNativeAccentGreen else UNativeCyan
                         )
                     }
                     Box(
@@ -344,6 +347,7 @@ fun UpdateAvailableSheetContent(
                             .background(palette.divider)
                     ) {
                         val barFraction = when {
+                            downloadState.isStagingInstall -> indeterminateShift
                             isDownloaded -> 1f
                             downloadState.totalBytes > 0L -> animatedProgress.coerceIn(0.03f, 1f)
                             else -> indeterminateShift
@@ -395,7 +399,7 @@ fun UpdateAvailableSheetContent(
                     onClick = {
                         if (!downloadState.errorMessage.isNullOrBlank()) onOpenInBrowser() else onDismiss()
                     },
-                    enabled = !downloadState.isDownloading,
+                    enabled = !isBusy,
                     modifier = Modifier
                         .weight(1f)
                         .explicitBreathingCursor(
@@ -407,21 +411,28 @@ fun UpdateAvailableSheetContent(
                 ConsolePrimaryButton(
                     text = when {
                         downloadState.isDownloading -> "Downloading..."
+                        downloadState.isStagingInstall -> "Preparing..."
+                        downloadState.signatureMismatch -> "Uninstall Old"
                         isDownloaded -> "Install Update"
                         !downloadState.errorMessage.isNullOrBlank() && hasDirectApk -> "Retry Download"
                         hasDirectApk -> "Update Now"
                         else -> "Open Release"
                     },
                     onClick = {
-                        if (hasDirectApk || isDownloaded) onDownloadAndInstall() else onOpenInBrowser()
+                        if (hasDirectApk || isDownloaded || downloadState.signatureMismatch) {
+                            onDownloadAndInstall()
+                        } else {
+                            onOpenInBrowser()
+                        }
                     },
-                    enabled = !downloadState.isDownloading,
+                    enabled = !isBusy,
                     leadingIcon = {
                         Icon(
                             imageVector = when {
+                                downloadState.signatureMismatch -> Icons.Rounded.DeleteOutline
                                 isDownloaded -> Icons.Rounded.InstallMobile
                                 hasDirectApk -> Icons.Rounded.CloudDownload
-                                else -> Icons.Rounded.OpenInNew
+                                else -> Icons.AutoMirrored.Rounded.OpenInNew
                             },
                             contentDescription = null,
                             modifier = Modifier.size(16.dp)

@@ -13,8 +13,8 @@ android {
         applicationId = "org.unative.app"
         minSdk = 29 // Android 10+ (ARM64 + Vulkan 1.1/1.3)
         targetSdk = 35
-        versionCode = 20
-        versionName = "0.20"
+        versionCode = 21
+        versionName = "0.21"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

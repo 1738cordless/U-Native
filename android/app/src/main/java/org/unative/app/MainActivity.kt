@@ -56,6 +56,8 @@ import org.unative.app.ui.screens.SetupNavEvent
 import org.unative.app.ui.state.AppUpdateChecker
 import org.unative.app.ui.state.AppUpdateDownloadState
 import org.unative.app.ui.state.AppUpdateInfo
+import org.unative.app.ui.state.AppUpdateInstallBus
+import org.unative.app.ui.state.AppUpdateInstallEvent
 import org.unative.app.ui.state.BuildHistoryEntry
 import org.unative.app.ui.state.BuildHistoryStore
 import org.unative.app.ui.state.FrameGenMode
@@ -225,6 +227,47 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         inputManager = getSystemService(Context.INPUT_SERVICE) as? InputManager
         inputManager?.registerInputDeviceListener(this, Handler(Looper.getMainLooper()))
         refreshControllerPresence()
+
+        AppUpdateInstallBus.setListener { ev ->
+            when (ev) {
+                is AppUpdateInstallEvent.PendingUserAction -> {
+                    updateDownloadState.value = updateDownloadState.value.copy(
+                        isStagingInstall = false,
+                        errorMessage = null
+                    )
+                    runCatching {
+                        startActivity(ev.confirmIntent)
+                    }.onFailure { err ->
+                        updateDownloadState.value = updateDownloadState.value.copy(
+                            isStagingInstall = false,
+                            errorMessage = "Could not open Android update prompt: ${err.message ?: "unknown error"}"
+                        )
+                    }
+                }
+                AppUpdateInstallEvent.Success -> {
+                    updateDownloadState.value = updateDownloadState.value.copy(
+                        isStagingInstall = false,
+                        errorMessage = null
+                    )
+                    showToast("Update installed!")
+                }
+                AppUpdateInstallEvent.Aborted -> {
+                    updateDownloadState.value = updateDownloadState.value.copy(
+                        isStagingInstall = false
+                    )
+                    showToast("Update cancelled")
+                }
+                is AppUpdateInstallEvent.Failure -> {
+                    val isSig = ev.friendlyMessage.contains("signing key", ignoreCase = true) ||
+                        (ev.rawStatusMessage?.contains("UPDATE_INCOMPATIBLE", ignoreCase = true) == true)
+                    updateDownloadState.value = updateDownloadState.value.copy(
+                        isStagingInstall = false,
+                        signatureMismatch = isSig,
+                        errorMessage = ev.friendlyMessage
+                    )
+                }
+            }
+        }
 
         refreshStorageAndDrivers()
         loadCachedLibrary()
@@ -504,7 +547,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     }
                 },
                 onDismissUpdateSheet = {
-                    if (!updateDownloadState.value.isDownloading) {
+                    if (!updateDownloadState.value.isDownloading && !updateDownloadState.value.isStagingInstall) {
                         availableUpdateState.value?.let { AppUpdateChecker.markDismissed(this@MainActivity, it.tagName) }
                         showUpdateDialogState.value = false
                     }
@@ -530,7 +573,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
             val f = File(pendingApk)
             if (f.exists() && (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls())) {
                 pendingInstallAfterPermissionPath = null
-                AppUpdateChecker.launchApkInstaller(this, f)
+                stageAndInstallDownloadedApk(f, availableUpdateState.value?.apkFileName ?: f.name)
             }
         }
     }
@@ -550,6 +593,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
 
     override fun onDestroy() {
         super.onDestroy()
+        AppUpdateInstallBus.setListener(null)
         inputManager?.unregisterInputDeviceListener(this)
     }
 
@@ -754,10 +798,11 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                 KeyEvent.KEYCODE_ENTER,
                 KeyEvent.KEYCODE_NUMPAD_ENTER,
                 KeyEvent.KEYCODE_SPACE -> {
-                    if (isDown && event.repeatCount == 0 && !updateDownloadState.value.isDownloading) {
+                    val dl = updateDownloadState.value
+                    if (isDown && event.repeatCount == 0 && !dl.isDownloading && !dl.isStagingInstall) {
                         consumedDownKeyCodes.add(code)
                         if (updatePromptButtonIndexState.intValue == 0) {
-                            if (!updateDownloadState.value.errorMessage.isNullOrBlank()) {
+                            if (!dl.errorMessage.isNullOrBlank()) {
                                 openAvailableUpdateInBrowser()
                             } else {
                                 availableUpdateState.value?.let { AppUpdateChecker.markDismissed(this, it.tagName) }
@@ -765,7 +810,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                             }
                         } else {
                             val upd = availableUpdateState.value
-                            if (upd != null && (!upd.apkDownloadUrl.isNullOrBlank() || !updateDownloadState.value.downloadedApkPath.isNullOrBlank())) {
+                            if (upd != null && (!upd.apkDownloadUrl.isNullOrBlank() || !dl.downloadedApkPath.isNullOrBlank() || dl.signatureMismatch)) {
                                 startUpdateDownloadAndInstall()
                             } else {
                                 openAvailableUpdateInBrowser()
@@ -775,7 +820,8 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     return true
                 }
                 KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_ESCAPE -> {
-                    if (isDown && event.repeatCount == 0 && !updateDownloadState.value.isDownloading) {
+                    val dl = updateDownloadState.value
+                    if (isDown && event.repeatCount == 0 && !dl.isDownloading && !dl.isStagingInstall) {
                         consumedDownKeyCodes.add(code)
                         availableUpdateState.value?.let { AppUpdateChecker.markDismissed(this, it.tagName) }
                         showUpdateDialogState.value = false
@@ -1709,29 +1755,69 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
         }
     }
 
+    private fun stageAndInstallDownloadedApk(apkFile: File, displayName: String) {
+        if (updateDownloadState.value.isStagingInstall) return
+        updateDownloadState.value = updateDownloadState.value.copy(
+            isStagingInstall = true,
+            signatureMismatch = false,
+            errorMessage = null
+        )
+        lifecycleScope.launch {
+            when (val res = AppUpdateChecker.stageAndCommitApkInstall(this@MainActivity, apkFile, displayName)) {
+                AppUpdateChecker.InstallLaunchResult.SessionCommitted -> {
+                    // AppUpdateInstallReceiver will fire PendingUserAction shortly and clear isStagingInstall.
+                }
+                AppUpdateChecker.InstallLaunchResult.NeedsPermission -> {
+                    pendingInstallAfterPermissionPath = apkFile.absolutePath
+                    updateDownloadState.value = updateDownloadState.value.copy(isStagingInstall = false)
+                    showToast("Enable 'Allow from this source', then press Back to install automatically")
+                }
+                is AppUpdateChecker.InstallLaunchResult.SignatureMismatch -> {
+                    updateDownloadState.value = updateDownloadState.value.copy(
+                        isStagingInstall = false,
+                        signatureMismatch = true,
+                        errorMessage = res.message
+                    )
+                }
+                is AppUpdateChecker.InstallLaunchResult.Failed -> {
+                    updateDownloadState.value = updateDownloadState.value.copy(
+                        isStagingInstall = false,
+                        downloadedApkPath = null,
+                        errorMessage = res.reason
+                    )
+                }
+            }
+        }
+    }
+
     private fun startUpdateDownloadAndInstall() {
         val upd = availableUpdateState.value ?: return
-        val existingPath = updateDownloadState.value.downloadedApkPath
+        val cur = updateDownloadState.value
+        if (cur.isDownloading || cur.isStagingInstall) return
+
+        // If a pre-v0.19 signature mismatch was detected, tapping the primary button opens Android's
+        // clean uninstall dialog so the user can swap to the permanent keystore build (APK is already in Downloads!).
+        if (cur.signatureMismatch) {
+            runCatching {
+                val uninstallIntent = Intent(
+                    Intent.ACTION_DELETE,
+                    Uri.parse("package:$packageName")
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(uninstallIntent)
+            }.onFailure {
+                showToast("Open Android Settings → Apps → U Native → Uninstall, then install from Downloads")
+            }
+            return
+        }
+
+        val existingPath = cur.downloadedApkPath
         if (!existingPath.isNullOrBlank()) {
             val f = File(existingPath)
             if (f.exists() && f.length() >= 1_000_000L) {
-                when (AppUpdateChecker.launchApkInstaller(this, f)) {
-                    AppUpdateChecker.InstallLaunchResult.LAUNCHED -> Unit
-                    AppUpdateChecker.InstallLaunchResult.NEEDS_PERMISSION -> {
-                        pendingInstallAfterPermissionPath = f.absolutePath
-                        showToast("Enable 'Allow from this source', then press Back to install automatically")
-                    }
-                    AppUpdateChecker.InstallLaunchResult.FAILED -> {
-                        updateDownloadState.value = updateDownloadState.value.copy(
-                            downloadedApkPath = null,
-                            errorMessage = "Could not open Android Package Installer. Try Retry or Open GitHub."
-                        )
-                    }
-                }
+                stageAndInstallDownloadedApk(f, upd.apkFileName)
                 return
             }
         }
-        if (updateDownloadState.value.isDownloading) return
         updateDownloadState.value = AppUpdateDownloadState(
             isDownloading = true,
             downloadedBytes = 0L,
@@ -1754,18 +1840,7 @@ class MainActivity : ComponentActivity(), InputManager.InputDeviceListener {
                     totalBytes = apkFile.length(),
                     downloadedApkPath = apkFile.absolutePath
                 )
-                when (AppUpdateChecker.launchApkInstaller(this@MainActivity, apkFile)) {
-                    AppUpdateChecker.InstallLaunchResult.LAUNCHED -> Unit
-                    AppUpdateChecker.InstallLaunchResult.NEEDS_PERMISSION -> {
-                        pendingInstallAfterPermissionPath = apkFile.absolutePath
-                        showToast("Enable 'Allow from this source', then press Back to install automatically")
-                    }
-                    AppUpdateChecker.InstallLaunchResult.FAILED -> {
-                        updateDownloadState.value = updateDownloadState.value.copy(
-                            errorMessage = "APK downloaded, but Android Package Installer could not be launched."
-                        )
-                    }
-                }
+                stageAndInstallDownloadedApk(apkFile, upd.apkFileName)
             }.onFailure { err ->
                 updateDownloadState.value = AppUpdateDownloadState(
                     isDownloading = false,
