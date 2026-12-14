@@ -1,15 +1,21 @@
-# U Native v0.22 Alpha
+# U Native v0.23 Alpha
 
-Permanently resolves **"App not installed as package conflicts with an existing package"** across **ALL** U Native installations (`v0.1`–`v0.18` *and* `v0.19`–`v0.21`) using Android's official **APK Signature Scheme v3 Key Rotation (`SigningCertificateLineage`)** + **`PackageInstaller.Session`** self-updater!
+Major **Game Audio, Controller Input, Graphics Accuracy & 60 FPS Performance** release!
 
 ## What's New
-* **APK Signature Scheme v3 Key Rotation Lineage (`unative-rotation.lineage`):**
-  * Cryptographically proves key continuity from the original `v0.1`–`v0.18` debug signing key (`86:B8:E5:57...`) to the permanent `unative-alpha.keystore` (`b6:0e:7f:7a...`) on all Android 10–15 devices (`minSdk 29`).
-  * **Zero uninstall required:** `U Native 0.22.apk` now installs cleanly in-place over **any** previous U Native version (`v0.1`–`v0.18` OR `v0.19`–`v0.21`) — both locally and via GitHub Releases!
-* **Official Android `PackageInstaller.Session` Self-Updater:**
-  * Streams updates directly into Android `system_server`'s staging area before prompting, abandons stale sessions automatically, and checks the full signing certificate lineage union (`apkContentsSigners` + `signingCertificateHistory`).
-* **Includes All `v0.20` 60 FPS Performance, Graphics & Log Sharing Upgrades:**
-  * 384 MiB true LRU CPU+Vulkan texture cache + `GX2Invalidate` fix + native `zlib125` HLE (BADLAND), SM3DW crisp fonts & GamePad detiling, MK8 3×3 Vulkan sampler wrap matrix & 3-core `Prepare Thread` fix, ASA 256 MiB MEM2 overflow + `_MONO_Finalizer` throttle, and per-game **Share Launch Log** picker.
+* **Real Wii U AX Voice Mixer & Hardened AAudio (`AxMixer`):**
+  * Implemented a clean-room 96-voice `AxMixer` supporting Nintendo 4-bit DSP-ADPCM, big-endian LPCM16/LPCM8, linear SRC resampling, 6-channel TV-to-stereo downmix (with DRC & `snd_user::MIX*` fallback), and a 48 kHz Bresenham audio pump in `GX2SwapScanBuffers`.
+  * Hardened Android AAudio (`AAUDIO_USAGE_GAME`, `burst * 2` buffering, `AAUDIO_ERROR_DISCONNECTED` auto-restart recovery, and 32-frame underrun fade-to-zero to eliminate clicks/pops).
+* **In-Game Controller & Retroid Pocket 5 / Nintendo Gamepad Fixes:**
+  * Eliminated intermittent dropped presses/releases caused by `try_to_lock` contention during status polling in `unative_jni.cpp`.
+  * Fixed Retroid Pocket 5 & Nintendo Pro Controller double face-button swap in `ControllerManager.kt`, added `AXIS_RX`/`AXIS_RY` right-stick fallback, and cleared input state on drawer open / `onPause()` so buttons never stick.
+  * Fixed `vpad::VPADRead` (`chan != 0` guard preserves rising/falling edges; fixed `VPADTouchData` offsets) and added `padscore::KPADRead`.
+* **Graphics Accuracy & 60 FPS Vulkan Optimization:**
+  * **Super Mario 3D World:** Fixed missing controller illustrations on `WindowControllerGuide` via `stride==8` `nw::lyt` unit-quad detection with full 3×4 Model-View + 4×4 Projection + per-vertex color/alpha modulation.
+  * **Mario Kart 8:** Fixed the center white-square lens flare artifact (`uv_base=52` + `M_mv`/`M_proj` + `vsU[0].w` alpha scale) and implemented `OSRendezvous` synchronization to advance past the frame-160 audio initialization hang.
+  * **BADLAND:** Fixed vertical yellow scanline artifacts (`GX2RCreateSurface` 64 MiB cap + accurate BC1–BC5 block sizing + transparent OOB texel reads), primitive restart handling (`0xFFFF`/`0xFFFFFFFF`), black-screen transition FBO guard, and deferred save flushing.
+  * **Affordable Space Adventures:** Zero-initialized `OSThread` + O(log N) best-fit `GuestHeap` fixed the `_MONO_Finalizer` infinite loop and cut Unity/Mono boot time in half.
+  * **Vulkan Backend:** Double-buffered frames-in-flight (`MAX_FRAMES_IN_FLIGHT=2`), epoch-gated texture upload pass, pre-classified fetch shader layouts, and draw-loop descriptor cache.
 
 ## Download
-Install **`U Native 0.22.apk`** directly over **any** previous U Native version — seamless in-place update with zero package conflicts!
+Install **`U Native 0.23.apk`** directly over **any** previous U Native version (`v0.1`–`v0.22`) — signed with APK Signature Scheme v3 key rotation lineage for seamless in-place updates!

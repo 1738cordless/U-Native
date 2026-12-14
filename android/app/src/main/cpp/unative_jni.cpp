@@ -453,10 +453,10 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeUpdateInput(
     jboolean touchActive, jint touchX, jint touchY, jfloat gx, jfloat gy, jfloat gz) {
     std::shared_ptr<unative::UNativeSession> session_ref;
     {
-        std::unique_lock<std::mutex> lock(g_session_mutex, std::try_to_lock);
-        if (!lock.owns_lock() || !g_session) return;
-        session_ref = g_session;
+        std::lock_guard<std::mutex> sl(g_stop_mutex);
+        session_ref = g_active_session_weak.lock();
     }
+    if (!session_ref) return;
     unative::VpadInputState st{};
     st.buttons_held = static_cast<uint32_t>(buttons);
     st.left_stick_x = lx;
@@ -481,8 +481,8 @@ Java_org_unative_app_nativebridge_UNativeBridge_nativeGetRuntimeStatusJson(JNIEn
     }
     std::shared_ptr<unative::UNativeSession> session_ref;
     {
-        std::unique_lock<std::mutex> lock(g_session_mutex, std::try_to_lock);
-        if (lock.owns_lock()) session_ref = g_session;
+        std::lock_guard<std::mutex> sl(g_stop_mutex);
+        session_ref = g_active_session_weak.lock();
     }
     const bool running = g_runtime_running.load();
     uint64_t insns = 0, hle = 0, frames = 0, draws = 0, shaders = 0, fs_reads = 0, gen_frames = 0;

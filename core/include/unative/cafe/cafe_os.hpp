@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -167,10 +168,11 @@ private:
         std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> states;
         std::unordered_map<uint32_t, uint32_t> alloc_sizes; // ptr -> allocated bytes
         std::map<uint32_t, uint32_t> free_blocks;           // addr -> free size (coalesced)
+        std::set<std::pair<uint32_t, uint32_t>> free_by_size; // {size, addr} for O(log N) reuse
     };
 
     struct GuestThread {
-        enum class WaitKind : uint8_t { None, MessageQueue, Event, Semaphore, Cond, ThreadExit, Mutex, FastMutex };
+        enum class WaitKind : uint8_t { None, MessageQueue, Event, Semaphore, Cond, ThreadExit, Mutex, FastMutex, Rendezvous };
         uint32_t thread_va = 0;
         PpcCpuState ctx{};
         bool runnable = false;
@@ -199,6 +201,7 @@ private:
     uint32_t ax_mix_struct_va_ = 0;
     uint32_t ax_ch_ptrs_va_ = 0;
     uint32_t ax_ch_bufs_va_ = 0;
+    uint32_t ax_sample_accum_ = 0;
     bool in_audio_callback_ = false;
     std::string save_dir_;
     VpadInputState vpad_{};

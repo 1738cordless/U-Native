@@ -1,3 +1,4 @@
+#include "unative/audio/audio_backend.hpp"
 #include "unative/cafe/runtime.hpp"
 #include "unative/common/endian.hpp"
 #include "unative/gx2/latte_spirv.hpp"
@@ -659,6 +660,117 @@ int main() {
         UNATIVE_CHECK(dt->rgba[0] == 85u && dt->rgba[1] == 255u);
 
         std::cout << "[PASS] v0.20 zlib125 streaming HLE, ExpHeap resize, GX2 sampler clamping & R4G4 font decode\n";
+    }
+
+    // 11. v0.23 AX voice mixer: LPCM16 voice must become running and produce non-zero PCM.
+    {
+        AxMixer mixer;
+        const uint32_t voice_va = 0x10200000u;
+        const uint32_t data_va = 0x10300000u;
+        std::vector<uint8_t> pcm(64 * 2);
+        for (size_t i = 0; i < 64; ++i) { // big-endian constant 0x2000 samples
+            pcm[i * 2] = 0x20;
+            pcm[i * 2 + 1] = 0x00;
+        }
+        struct Ctx { const std::vector<uint8_t>* pcm; uint32_t base; } rctx{&pcm, data_va};
+        auto read_fn = [](void* user, uint32_t va, size_t size) -> const uint8_t* {
+            auto* c = static_cast<Ctx*>(user);
+            if (va < c->base || va - c->base + size > c->pcm->size()) return nullptr;
+            return c->pcm->data() + (va - c->base);
+        };
+
+        UNATIVE_CHECK(mixer.running_voice_count() == 0u);
+        mixer.acquire_voice(voice_va);
+        mixer.set_voice_offsets(voice_va, AxVoice::FORMAT_LPCM16, 1, 0, 63, 0, data_va);
+        mixer.set_voice_ve(voice_va, 0x8000u);
+        mixer.set_master_volume(0x8000u);
+        uint16_t vols[6] = {0x8000, 0x8000, 0, 0, 0, 0};
+        mixer.set_voice_device_mix(voice_va, 0, vols, 6);
+        mixer.set_voice_state(voice_va, 1);
+        UNATIVE_CHECK(mixer.is_voice_running(voice_va));
+        UNATIVE_CHECK(mixer.running_voice_count() == 1u);
+
+        int32_t l[144] = {}, r[144] = {};
+        mixer.mix_frame(l, r, 144, read_fn, &rctx);
+        bool nonzero = false;
+        for (int i = 0; i < 144; ++i) nonzero |= (l[i] != 0 || r[i] != 0);
+        UNATIVE_CHECK(nonzero);
+
+        mixer.set_voice_state(voice_va, 0);
+        UNATIVE_CHECK(!mixer.is_voice_running(voice_va));
+        mixer.free_voice(voice_va);
+        UNATIVE_CHECK(mixer.running_voice_count() == 0u);
+        std::cout << "[PASS] v0.23 AxMixer LPCM16 voice lifecycle + non-zero PCM mix\n";
+    }
+
+    // 12. v0.23 VPADRead chan!=0 edge guard & GX2RCreateSurface BCn / 64MiB sizing.
+    {
+        GuestMemory mem;
+        CafeOsRuntime os;
+        Gx2State gx2;
+        gx2.init(0x18020000u, 0x100000u);
+        os.attach_gx2(&gx2);
+        PpcCpuState ctx{};
+        os.init_main_thread(ctx);
+
+        // (a) VPADRead chan!=0 must return VPAD_READ_INVALID_CONTROLLER (-4) without consuming triggered edges.
+        VpadInputState press{};
+        press.buttons_held = 0x8000u; // VPAD_BUTTON_A
+        os.set_vpad_input(press);
+
+        const uint32_t vpad_buf_va = 0x18300000u;
+        const uint32_t vpad_err_va = 0x18300200u;
+        ctx.gpr[3] = 1u; // invalid channel
+        ctx.gpr[4] = vpad_buf_va;
+        ctx.gpr[5] = 1u;
+        ctx.gpr[6] = vpad_err_va;
+        os.call_hle("vpad", "VPADRead", ctx, mem);
+        UNATIVE_CHECK(ctx.gpr[3] == 0u);
+        UNATIVE_CHECK(mem.read32(vpad_err_va) == static_cast<uint32_t>(-4));
+
+        // Now chan=0 must still observe the rising edge!
+        ctx.gpr[3] = 0u;
+        ctx.gpr[4] = vpad_buf_va;
+        ctx.gpr[5] = 1u;
+        ctx.gpr[6] = vpad_err_va;
+        os.call_hle("vpad", "VPADRead", ctx, mem);
+        UNATIVE_CHECK(ctx.gpr[3] == 1u);
+        UNATIVE_CHECK(mem.read32(vpad_err_va) == 0u);
+        UNATIVE_CHECK(mem.read32(vpad_buf_va + 0x00) == 0x8000u); // held
+        UNATIVE_CHECK(mem.read32(vpad_buf_va + 0x04) == 0x8000u); // triggered preserved!
+
+        // Subsequent chan=0 read must have consumed the triggered edge.
+        ctx.gpr[3] = 0u;
+        ctx.gpr[4] = vpad_buf_va;
+        ctx.gpr[5] = 1u;
+        ctx.gpr[6] = vpad_err_va;
+        os.call_hle("vpad", "VPADRead", ctx, mem);
+        UNATIVE_CHECK(ctx.gpr[3] == 1u);
+        UNATIVE_CHECK(mem.read32(vpad_buf_va + 0x04) == 0u);
+
+        // (b) GX2RCreateSurface 4096x4096 RGBA8 allocates full 64 MiB (not clamped to 32 MiB) + BCn sizing.
+        const uint32_t surf_va = 0x18301000u;
+        auto test_surface = [&](uint32_t w, uint32_t h, uint32_t fmt, uint32_t expected_bytes) {
+            mem.write32(surf_va + 0x04, w);
+            mem.write32(surf_va + 0x08, h);
+            mem.write32(surf_va + 0x0C, 1u);
+            mem.write32(surf_va + 0x14, fmt);
+            mem.write32(surf_va + 0x20, 0u);
+            mem.write32(surf_va + 0x24, 0u);
+            ctx.gpr[3] = surf_va;
+            os.call_hle("gx2", "GX2RCreateSurface", ctx, mem);
+            UNATIVE_CHECK(ctx.gpr[3] == 1u);
+            UNATIVE_CHECK(mem.read32(surf_va + 0x20) == expected_bytes);
+            UNATIVE_CHECK(mem.read32(surf_va + 0x24) != 0u);
+            ctx.gpr[3] = surf_va;
+            os.call_hle("gx2", "GX2RDestroySurfaceEx", ctx, mem);
+            UNATIVE_CHECK(mem.read32(surf_va + 0x24) == 0u);
+        };
+        test_surface(4096u, 4096u, 0x001Au, 64u * 1024u * 1024u); // RGBA8 64 MiB
+        test_surface(1024u, 1024u, 0x0031u, 512u * 1024u);        // BC1 (8 B/block)
+        test_surface(1024u, 1024u, 0x0033u, 1024u * 1024u);       // BC3 (16 B/block)
+
+        std::cout << "[PASS] v0.23 VPADRead chan!=0 edge guard + GX2RCreateSurface BCn/64MiB sizing\n";
     }
 
     std::error_code ec;

@@ -173,13 +173,29 @@ uint32_t gx2_format_bpp(uint32_t fmt) {
         default:   return 4;
     }
 }
+uint32_t gx2_calc_surface_bytes(uint32_t pitch, uint32_t aligned_h, uint32_t d, uint32_t fmt) {
+    const uint32_t base = fmt & 0x3Fu;
+    uint64_t bytes = 0;
+    if (base == 0x31u || base == 0x34u) {
+        // BC1 / BC4: 8 bytes per 4x4 block
+        bytes = static_cast<uint64_t>((pitch + 3u) / 4u) * ((aligned_h + 3u) / 4u) * 8ull * d;
+    } else if (base == 0x32u || base == 0x33u || base == 0x35u) {
+        // BC2 / BC3 / BC5: 16 bytes per 4x4 block
+        bytes = static_cast<uint64_t>((pitch + 3u) / 4u) * ((aligned_h + 3u) / 4u) * 16ull * d;
+    } else {
+        bytes = static_cast<uint64_t>(pitch) * aligned_h * d * gx2_format_bpp(fmt);
+    }
+    if (bytes < 4096ull) bytes = 4096ull;
+    if (bytes > 0xFFFFFFFFull) bytes = 0xFFFFFFFFull;
+    return static_cast<uint32_t>(bytes);
+}
 } // namespace
 
 CafeOsRuntime::CafeOsRuntime() {
-    heaps_[MEM1_HEAP_HANDLE] = GuestHeap{0xF4000040u, 0xF6000000u, 0xF4000040u, 0xF6000000u, {}, {}, {}};
-    heaps_[MEM2_HEAP_HANDLE] = GuestHeap{0x18010000u, 0x4F000000u, 0x18010000u, 0x4F000000u, {}, {}, {}};
-    heaps_[MEM2_EXT_HANDLE]  = GuestHeap{0x51000040u, 0x61000000u, 0x51000040u, 0x61000000u, {}, {}, {}};
-    heaps_[FG_HEAP_HANDLE]   = GuestHeap{0xE0100000u, 0xE4000000u, 0xE0100000u, 0xE4000000u, {}, {}, {}};
+    heaps_[MEM1_HEAP_HANDLE] = GuestHeap{0xF4000040u, 0xF6000000u, 0xF4000040u, 0xF6000000u, {}, {}, {}, {}};
+    heaps_[MEM2_HEAP_HANDLE] = GuestHeap{0x18010000u, 0x4F000000u, 0x18010000u, 0x4F000000u, {}, {}, {}, {}};
+    heaps_[MEM2_EXT_HANDLE]  = GuestHeap{0x51000040u, 0x61000000u, 0x51000040u, 0x61000000u, {}, {}, {}, {}};
+    heaps_[FG_HEAP_HANDLE]   = GuestHeap{0xE0100000u, 0xE4000000u, 0xE0100000u, 0xE4000000u, {}, {}, {}, {}};
     base_heap_handles_[0] = MEM1_HEAP_HANDLE;
     base_heap_handles_[1] = MEM2_HEAP_HANDLE;
     base_heap_handles_[8] = FG_HEAP_HANDLE;
@@ -209,17 +225,29 @@ uint32_t CafeOsRuntime::heap_alloc(uint32_t handle, uint32_t size, int32_t align
     while (p2 < align && p2 < 0x100000u) p2 <<= 1;
     align = p2;
 
-    // 1. Try reusing a coalesced freed block first (prevents OOM in long-running titles like SM3DW!)
-    if (!h.free_blocks.empty()) {
-        for (auto it = h.free_blocks.begin(); it != h.free_blocks.end(); ++it) {
-            const uint32_t b_start = it->first;
-            const uint32_t b_end = b_start + it->second;
+    // 1. Try reusing a coalesced freed block first via O(log N) best-fit lookup!
+    if (!h.free_by_size.empty()) {
+        int checks = 0;
+        for (auto sit = h.free_by_size.lower_bound({size, 0u});
+             sit != h.free_by_size.end() && checks < 16; ++sit, ++checks) {
+            const uint32_t b_start = sit->second;
+            const uint32_t b_size  = sit->first;
+            const uint32_t b_end   = b_start + b_size;
             const uint32_t aligned = (b_start + (align - 1u)) & ~(align - 1u);
             if (aligned >= b_start && static_cast<uint64_t>(aligned) + size <= b_end) {
                 const uint32_t alloc_end = aligned + size;
-                h.free_blocks.erase(it);
-                if (aligned > b_start) h.free_blocks[b_start] = aligned - b_start;
-                if (b_end > alloc_end) h.free_blocks[alloc_end] = b_end - alloc_end;
+                h.free_by_size.erase(sit);
+                h.free_blocks.erase(b_start);
+                if (aligned > b_start) {
+                    const uint32_t lead = aligned - b_start;
+                    h.free_blocks[b_start] = lead;
+                    h.free_by_size.emplace(lead, b_start);
+                }
+                if (b_end > alloc_end) {
+                    const uint32_t trail = b_end - alloc_end;
+                    h.free_blocks[alloc_end] = trail;
+                    h.free_by_size.emplace(trail, alloc_end);
+                }
                 h.alloc_sizes[aligned] = size;
                 return aligned;
             }
@@ -253,7 +281,9 @@ uint32_t CafeOsRuntime::heap_alloc(uint32_t handle, uint32_t size, int32_t align
         return 0;
     }
     if (aligned > h.bot) {
-        h.free_blocks[h.bot] = aligned - h.bot;
+        const uint32_t gap = aligned - h.bot;
+        h.free_blocks[h.bot] = gap;
+        h.free_by_size.emplace(gap, h.bot);
     }
     h.bot = aligned + size;
     h.alloc_sizes[aligned] = size;
@@ -273,6 +303,7 @@ void CafeOsRuntime::heap_free(uint32_t handle, uint32_t ptr) {
     auto next = h.free_blocks.lower_bound(start);
     if (next != h.free_blocks.end() && start + size == next->first) {
         size += next->second;
+        h.free_by_size.erase({next->second, next->first});
         next = h.free_blocks.erase(next);
     }
     if (next != h.free_blocks.begin()) {
@@ -280,6 +311,7 @@ void CafeOsRuntime::heap_free(uint32_t handle, uint32_t ptr) {
         if (prev->first + prev->second == start) {
             start = prev->first;
             size += prev->second;
+            h.free_by_size.erase({prev->second, prev->first});
             h.free_blocks.erase(prev);
         }
     }
@@ -290,6 +322,7 @@ void CafeOsRuntime::heap_free(uint32_t handle, uint32_t ptr) {
         h.top = start + size;
     } else {
         h.free_blocks[start] = size;
+        h.free_by_size.emplace(size, start);
     }
 }
 
@@ -334,12 +367,14 @@ uint32_t CafeOsRuntime::heap_resize(uint32_t handle, uint32_t ptr, uint32_t new_
         auto next = h.free_blocks.lower_bound(tail_start);
         if (next != h.free_blocks.end() && tail_start + tail_size == next->first) {
             tail_size += next->second;
+            h.free_by_size.erase({next->second, next->first});
             h.free_blocks.erase(next);
         }
         if (tail_start + tail_size == h.bot) {
             h.bot = tail_start;
         } else {
             h.free_blocks[tail_start] = tail_size;
+            h.free_by_size.emplace(tail_size, tail_start);
         }
         return aligned_new;
     }
@@ -354,8 +389,12 @@ uint32_t CafeOsRuntime::heap_resize(uint32_t handle, uint32_t ptr, uint32_t new_
     auto next = h.free_blocks.find(old_end);
     if (next != h.free_blocks.end() && next->second >= delta) {
         const uint32_t rem = next->second - delta;
+        h.free_by_size.erase({next->second, next->first});
         h.free_blocks.erase(next);
-        if (rem > 0) h.free_blocks[old_end + delta] = rem;
+        if (rem > 0) {
+            h.free_blocks[old_end + delta] = rem;
+            h.free_by_size.emplace(rem, old_end + delta);
+        }
         it->second = aligned_new;
         return aligned_new;
     }
@@ -376,7 +415,8 @@ uint32_t CafeOsRuntime::heap_allocatable(uint32_t handle, uint32_t align) {
         const uint32_t reserve = (handle == MEM2_HEAP_HANDLE && gap > 0x6000000u) ? 0x3000000u : 0x10000u;
         best = (gap > reserve) ? ((gap - reserve) & ~0xFFFu) : gap;
     }
-    for (const auto& [addr, sz] : h.free_blocks) {
+    if (!h.free_by_size.empty()) {
+        const auto [sz, addr] = *h.free_by_size.rbegin();
         const uint32_t a = (addr + (p2 - 1u)) & ~(p2 - 1u);
         if (a >= addr && a < addr + sz) {
             best = std::max(best, (addr + sz) - a);
@@ -619,21 +659,21 @@ bool CafeOsRuntime::open_host_save_handle(const std::string& host_path, const st
         out_handle.save_buf.clear();
         out_handle.total_size = 0;
         out_handle.cursor = 0;
-        if (!flush_host_save_handle(out_handle)) return false;
     }
     return true;
 }
 
 bool CafeOsRuntime::flush_host_save_handle(const OpenFileHandle& f) const {
     if (!f.is_host_save || f.host_save_path.empty()) return false;
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    fs::path hp(f.host_save_path);
-    if (hp.has_parent_path()) {
-        fs::create_directories(hp.parent_path(), ec);
-    }
     std::ofstream out(f.host_save_path, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) return false;
+    if (!out.is_open()) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::path hp(f.host_save_path);
+        if (hp.has_parent_path()) fs::create_directories(hp.parent_path(), ec);
+        out.open(f.host_save_path, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) return false;
+    }
     if (!f.save_buf.empty()) {
         out.write(reinterpret_cast<const char*>(f.save_buf.data()),
                   static_cast<std::streamsize>(f.save_buf.size()));
@@ -650,7 +690,6 @@ size_t CafeOsRuntime::write_to_handle(OpenFileHandle& f, size_t offset, const ui
     }
     std::memcpy(f.save_buf.data() + offset, src, bytes);
     f.total_size = f.save_buf.size();
-    flush_host_save_handle(f);
     return bytes;
 }
 
@@ -760,9 +799,13 @@ void CafeOsRuntime::call_hle(const std::string& module_name, const std::string& 
         count++;
     }
     if (first_hit) {
-        Logger::warn("CafeOS", "Unimplemented HLE import called: " + key + " (returning 0)");
+        Logger::warn("CafeOS", "Unimplemented HLE import called: " + key +
+                               (symbol_name.rfind("__ct__", 0) == 0 ? " (returning this)" : " (returning 0)"));
     }
-    ctx.gpr[3] = 0;
+    // GHS PowerPC C++ constructors (__ct__*) return `this` in r3; returning 0 breaks callers!
+    if (symbol_name.rfind("__ct__", 0) != 0) {
+        ctx.gpr[3] = 0;
+    }
 }
 
 void CafeOsRuntime::on_unmapped_indirect_call(uint32_t addr, PpcCpuState& ctx, GuestMemory& /*mem*/) {
@@ -1152,6 +1195,12 @@ void CafeOsRuntime::register_coreinit() {
         const uint32_t attrib    = ctx.gpr[10] & 7u; // Bit 0=Core0, Bit 1=Core1, Bit 2=Core2
         const uint32_t core_id   = (attrib == 1u) ? 0u : ((attrib == 4u) ? 2u : 1u);
         if (!thread_va || !entry_va) { ctx.gpr[3] = 0; return; }
+
+        // Real Cafe OS OSCreateThread zero-initializes the entire OSThread struct (0x6A0 bytes),
+        // including specific[0..15] (+0x57C..+0x5BC) so OSGetThreadSpecific() returns NULL on new threads!
+        if (uint8_t* tp = mem.translate(thread_va, 0x6A0u)) {
+            std::memset(tp, 0, 0x6A0u);
+        }
 
         // Initialize OSThread header fields matching public WUT coreinit/thread.h layout:
         //   +0x000 OSContext (gpr[0..31] at +0x008..+0x084)
@@ -1784,7 +1833,7 @@ void CafeOsRuntime::register_coreinit() {
     handlers_["coreinit::MEMCreateExpHeapEx"] = [this](PpcCpuState& ctx, GuestMemory&) {
         const uint32_t start = ctx.gpr[3], size = ctx.gpr[4];
         if (start && size > 0x60) {
-            heaps_[start] = GuestHeap{start + 0x60u, start + size, start + 0x60u, start + size, {}, {}, {}};
+            heaps_[start] = GuestHeap{start + 0x60u, start + size, start + 0x60u, start + size, {}, {}, {}, {}};
         }
         ctx.gpr[3] = start;
     };
@@ -1793,7 +1842,7 @@ void CafeOsRuntime::register_coreinit() {
     handlers_["coreinit::MEMInitBlockHeap"] = [this](PpcCpuState& ctx, GuestMemory&) {
         const uint32_t heap = ctx.gpr[3], start = ctx.gpr[4], end = ctx.gpr[5];
         if (heap && end > start) {
-            heaps_[heap] = GuestHeap{start, end, start, end, {}, {}, {}};
+            heaps_[heap] = GuestHeap{start, end, start, end, {}, {}, {}, {}};
         }
         ctx.gpr[3] = heap;
     };
@@ -1820,6 +1869,7 @@ void CafeOsRuntime::register_coreinit() {
         if (mode & 1u) {
             h.bot = h.start;
             h.free_blocks.clear();
+            h.free_by_size.clear();
             h.alloc_sizes.clear();
         }
         if (mode & 2u) h.top = h.end;
@@ -1860,6 +1910,7 @@ void CafeOsRuntime::register_coreinit() {
             auto last = std::prev(h.free_blocks.end());
             if (last->first + last->second == h.bot) {
                 h.bot = last->first;
+                h.free_by_size.erase({last->second, last->first});
                 h.free_blocks.erase(last);
             } else {
                 break;
@@ -1961,8 +2012,52 @@ void CafeOsRuntime::register_coreinit() {
         yield_requested_ = true;
         ctx.gpr[3] = 0; // timed out cleanly without deadlocking
     };
-    handlers_["coreinit::OSInitRendezvous"] = noop_void;
-    handlers_["coreinit::OSWaitRendezvous"] = noop_one;
+    handlers_["coreinit::OSInitRendezvous"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t rv = ctx.gpr[3];
+        if (rv) {
+            mem.write32(rv + 0x0, 0u);
+            mem.write32(rv + 0x4, 0u);
+            mem.write32(rv + 0x8, 0u);
+            mem.write32(rv + 0xC, 0u);
+        }
+    };
+    auto wait_rendezvous_fn = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t rv = ctx.gpr[3];
+        const uint32_t need = ctx.gpr[4] & 7u;
+        if (!rv || need == 0u) { ctx.gpr[3] = 1; return; }
+        const uint32_t cid = (active_thread_idx_ < threads_.size()) ? threads_[active_thread_idx_].core_id : 1u;
+        if (cid < 3u) mem.write32(rv + cid * 4u, 1u);
+        uint32_t arrived = 0u;
+        for (uint32_t c = 0; c < 3u; ++c) {
+            if (mem.read32(rv + c * 4u) != 0u) arrived |= (1u << c);
+        }
+        // Wake any other threads waiting on this rendezvous whose core mask is now satisfied.
+        for (auto& t : threads_) {
+            if (t.wait_kind == GuestThread::WaitKind::Rendezvous && t.wait_obj == rv &&
+                (arrived & t.wait_aux) == t.wait_aux) {
+                t.wait_kind = GuestThread::WaitKind::None;
+                t.runnable = true;
+                t.ctx.gpr[3] = 1u;
+            }
+        }
+        if ((arrived & need) == need) {
+            ctx.gpr[3] = 1u;
+            return;
+        }
+        if (has_other_runnable_threads() && active_thread_idx_ < threads_.size()) {
+            auto& cur = threads_[active_thread_idx_];
+            cur.wait_kind = GuestThread::WaitKind::Rendezvous;
+            cur.wait_obj = rv;
+            cur.wait_aux = need;
+            cur.runnable = false;
+            yield_requested_ = true;
+            ctx.gpr[3] = 1u;
+            return;
+        }
+        ctx.gpr[3] = 1u;
+    };
+    handlers_["coreinit::OSWaitRendezvous"] = wait_rendezvous_fn;
+    handlers_["coreinit::OSWaitRendezvousWithTimeout"] = wait_rendezvous_fn;
     handlers_["coreinit::OSGetSecurityLevel"] = noop_zero;
     handlers_["coreinit::OSGetScreenCapturePermission"] = noop_one;
     handlers_["coreinit::OSSetScreenCapturePermission"] = noop_one;
@@ -2240,9 +2335,16 @@ void CafeOsRuntime::register_coreinit() {
     handlers_["coreinit::FSGetLastError"] = noop_zero;
     handlers_["coreinit::OSInitThreadQueue"] = noop_void;
     handlers_["coreinit::OSCreateAlarm"] = noop_void;
+    handlers_["coreinit::OSSetAlarm"] = noop_one;
     handlers_["coreinit::OSSetAlarmUserData"] = noop_void;
+    handlers_["coreinit::OSGetAlarmUserData"] = noop_zero;
     handlers_["coreinit::OSSetPeriodicAlarm"] = noop_one;
     handlers_["coreinit::OSCancelAlarm"] = noop_void;
+    handlers_["coreinit::OSCancelAlarms"] = noop_void;
+    handlers_["coreinit::OSCoherencyBarrier"] = noop_void;
+    handlers_["coreinit::OSSavesDone_ReadyToRelease"] = noop_void;
+    handlers_["coreinit::OSEnableForegroundExit"] = noop_void;
+    handlers_["coreinit::OSWriteRegister16"] = noop_void;
 
     handlers_["coreinit::FSCloseFile"] = [this](PpcCpuState& ctx, GuestMemory&) {
         auto it = open_files_.find(ctx.gpr[5]);
@@ -2831,23 +2933,29 @@ void CafeOsRuntime::register_vpad() {
     handlers_["vpad::VPADSetCrossStickEmulationParamsL"] = [](PpcCpuState&, GuestMemory&) {};
     handlers_["vpad::VPADSetCrossStickEmulationParamsR"] = [](PpcCpuState&, GuestMemory&) {};
     handlers_["vpad::VPADGetTPCalibratedPointEx"] = [](PpcCpuState& ctx, GuestMemory& mem) {
-        // r3=chan, r4=screenSize, r5=outCalibrated*, r6=inRaw*
+        // r3=chan, r4=screenSize, r5=outCalibrated*, r6=inRaw* (VPADTouchData is 8 bytes: x, y, touched, validity)
         const uint32_t dst = ctx.gpr[5], src = ctx.gpr[6];
         if (dst && src) {
-            for (uint32_t i = 0; i < 12; i += 2) mem.write16(dst + i, mem.read16(src + i));
+            for (uint32_t i = 0; i < 8; i += 2) mem.write16(dst + i, mem.read16(src + i));
         }
     };
     handlers_["vpad::VPADGetTPCalibratedPoint"] = [](PpcCpuState& ctx, GuestMemory& mem) {
         const uint32_t dst = ctx.gpr[4], src = ctx.gpr[5];
         if (dst && src) {
-            for (uint32_t i = 0; i < 12; i += 2) mem.write16(dst + i, mem.read16(src + i));
+            for (uint32_t i = 0; i < 8; i += 2) mem.write16(dst + i, mem.read16(src + i));
         }
     };
 
     handlers_["vpad::VPADRead"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        const uint32_t chan = ctx.gpr[3];
         const uint32_t buf_ptr = ctx.gpr[4];
         const uint32_t count = ctx.gpr[5];
         const uint32_t err_ptr = ctx.gpr[6];
+        if (chan != 0) {
+            if (err_ptr) mem.write32(err_ptr, static_cast<uint32_t>(-4)); // VPAD_READ_INVALID_CONTROLLER
+            ctx.gpr[3] = 0;
+            return;
+        }
         if (count == 0 || buf_ptr == 0) {
             if (err_ptr) mem.write32(err_ptr, 0);
             ctx.gpr[3] = 0;
@@ -2876,8 +2984,8 @@ void CafeOsRuntime::register_vpad() {
         mem.write_f32(buf_ptr + 0x34, snap.gyro_x);
         mem.write_f32(buf_ptr + 0x38, snap.gyro_y);
         mem.write_f32(buf_ptr + 0x3C, snap.gyro_z);
-        // Write normal + filtered touch points (tpNormal +0x54, tpFiltered1 +0x60, tpFiltered2 +0x6C)
-        for (uint32_t tp_off : {0x54u, 0x60u, 0x6Cu}) {
+        // Write normal + filtered touch points (tpNormal +0x52, tpFiltered1 +0x5A, tpFiltered2 +0x62, 8 bytes each)
+        for (uint32_t tp_off : {0x52u, 0x5Au, 0x62u}) {
             mem.write16(buf_ptr + tp_off + 0, snap.touch_x);
             mem.write16(buf_ptr + tp_off + 2, snap.touch_y);
             mem.write16(buf_ptr + tp_off + 4, snap.touch_active ? 1u : 0u);
@@ -2906,6 +3014,9 @@ void CafeOsRuntime::register_vpad() {
     handlers_["padscore::KPADInit"] = [](PpcCpuState&, GuestMemory&) {};
     handlers_["padscore::KPADInitEx"] = [](PpcCpuState&, GuestMemory&) {};
     handlers_["padscore::WPADEnableURCC"] = [](PpcCpuState&, GuestMemory&) {};
+    handlers_["padscore::KPADRead"] = [](PpcCpuState& ctx, GuestMemory&) {
+        ctx.gpr[3] = 0;
+    };
     handlers_["padscore::KPADReadEx"] = [](PpcCpuState& ctx, GuestMemory& mem) {
         if (ctx.gpr[6]) mem.write32(ctx.gpr[6], static_cast<uint32_t>(-2));
         ctx.gpr[3] = 0;
@@ -2955,10 +3066,9 @@ void CafeOsRuntime::register_gx2() {
         const uint32_t h = std::max(1u, mem.read32(surf_va + 0x08));
         const uint32_t d = std::max(1u, mem.read32(surf_va + 0x0C));
         const uint32_t fmt = mem.read32(surf_va + 0x14);
-        const uint32_t bpp = gx2_format_bpp(fmt);
         const uint32_t pitch = (w + 63u) & ~63u;
         const uint32_t aligned_h = (h + 15u) & ~15u;
-        const uint32_t img_size = std::max(4096u, pitch * aligned_h * d * bpp);
+        const uint32_t img_size = gx2_calc_surface_bytes(pitch, aligned_h, d, fmt);
         mem.write32(surf_va + 0x20, img_size);  // imageSize
         mem.write32(surf_va + 0x28, 0);         // mipmapSize
         mem.write32(surf_va + 0x38, 0x1000u);   // alignment
@@ -3387,10 +3497,9 @@ void CafeOsRuntime::register_gx2() {
         const uint32_t h = std::max(1u, mem.read32(surf_va + 0x08));
         const uint32_t d = std::max(1u, mem.read32(surf_va + 0x0C));
         const uint32_t fmt = mem.read32(surf_va + 0x14);
-        const uint32_t bpp = gx2_format_bpp(fmt);
         const uint32_t pitch = (w + 63u) & ~63u;
         const uint32_t aligned_h = (h + 15u) & ~15u;
-        const uint32_t img_size = std::min<uint32_t>(std::max(4096u, pitch * aligned_h * d * bpp), 32u * 1024u * 1024u);
+        const uint32_t img_size = std::min<uint32_t>(gx2_calc_surface_bytes(pitch, aligned_h, d, fmt), 64u * 1024u * 1024u);
         const uint32_t data_va = heap_alloc(MEM2_HEAP_HANDLE, img_size, 4096);
         mem.write32(surf_va + 0x20, img_size);
         mem.write32(surf_va + 0x24, data_va);
@@ -3399,8 +3508,12 @@ void CafeOsRuntime::register_gx2() {
         mem.write32(surf_va + 0x3C, pitch);
         ctx.gpr[3] = data_va ? 1u : 0u;
     };
-    handlers_["gx2::GX2RDestroySurfaceEx"] = [](PpcCpuState& ctx, GuestMemory& mem) {
-        if (ctx.gpr[3]) mem.write32(ctx.gpr[3] + 0x24, 0);
+    handlers_["gx2::GX2RDestroySurfaceEx"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        if (ctx.gpr[3]) {
+            const uint32_t data_va = mem.read32(ctx.gpr[3] + 0x24);
+            if (data_va) heap_free(MEM2_HEAP_HANDLE, data_va);
+            mem.write32(ctx.gpr[3] + 0x24, 0);
+        }
     };
     handlers_["gx2::GX2RLockSurfaceEx"] = [](PpcCpuState& ctx, GuestMemory& mem) {
         const uint32_t surf_va = ctx.gpr[3];
@@ -3538,9 +3651,10 @@ void CafeOsRuntime::register_gx2() {
     handlers_["gx2::GX2SwapScanBuffers"] = [this](PpcCpuState&, GuestMemory& mem) {
         diag_.gx2_swaps++;
         if (gx2_) gx2_->swap_scan_buffers();
-        // Pump Wii U AX app frame callback + final mix callback (~5 x 3ms = 15ms stereo @ 48 kHz per 60Hz video frame)
-        if ((ax_tv_final_mix_cb_ != 0 || ax_app_frame_cb_ != 0 || ax_frame_cb_ != 0) &&
-            guest_call_runner_ && audio_ && audio_->is_active() && !in_audio_callback_) {
+        // Pump Wii U AX voices + app frame callback + final mix callback at exact 48 kHz (800 samples / 60 Hz frame)
+        if (audio_ && audio_->is_active() && !in_audio_callback_ &&
+            (ax_tv_final_mix_cb_ != 0 || ax_app_frame_cb_ != 0 || ax_frame_cb_ != 0 ||
+             audio_->mixer().running_voice_count() > 0)) {
             in_audio_callback_ = true;
             if (ax_tv_final_mix_cb_ != 0 && !ax_mix_struct_va_) {
                 ax_mix_struct_va_ = heap_alloc(FG_HEAP_HANDLE, 32, 16);
@@ -3550,38 +3664,56 @@ void CafeOsRuntime::register_gx2() {
                     for (uint32_t ch = 0; ch < 6; ++ch) {
                         mem.write32(ax_ch_ptrs_va_ + ch * 4, ax_ch_bufs_va_ + ch * 144 * 4);
                     }
+                    // WUT AXDeviceFinalMixData layout: +0x00 data**, +0x04 numSamples, +0x06 channels, +0x08 channelsOut
                     mem.write32(ax_mix_struct_va_ + 0x00, ax_ch_ptrs_va_);
-                    mem.write16(ax_mix_struct_va_ + 0x04, 2);   // channels
-                    mem.write16(ax_mix_struct_va_ + 0x06, 144); // numSamples (3ms @ 48kHz)
-                    mem.write16(ax_mix_struct_va_ + 0x08, 0);   // numAux
-                    mem.write16(ax_mix_struct_va_ + 0x0A, 2);   // channelsOut
+                    mem.write16(ax_mix_struct_va_ + 0x04, 144); // numSamples (3ms @ 48kHz)
+                    mem.write16(ax_mix_struct_va_ + 0x06, 2);   // channels
+                    mem.write16(ax_mix_struct_va_ + 0x08, 2);   // channelsOut
+                    mem.write16(ax_mix_struct_va_ + 0x0A, 0);   // pad
                 }
             }
+            auto read_guest = [](void* user, uint32_t vaddr, size_t size) -> const uint8_t* {
+                return static_cast<GuestMemory*>(user)->translate(vaddr, size);
+            };
+            int32_t mix_l[144];
+            int32_t mix_r[144];
             int16_t stereo[144 * 2];
-            for (int sub = 0; sub < 5; ++sub) {
-                if (ax_app_frame_cb_ != 0) {
-                    guest_call_runner_(ax_app_frame_cb_, 0, 0, 0, 0);
-                } else if (ax_frame_cb_ != 0) {
-                    guest_call_runner_(ax_frame_cb_, 0, 0, 0, 0);
-                }
-                if (ax_tv_final_mix_cb_ != 0 && ax_mix_struct_va_ && ax_ch_ptrs_va_ && ax_ch_bufs_va_) {
-                    if (uint8_t* p = mem.translate(ax_ch_bufs_va_, 2 * 144 * 4)) {
-                        std::memset(p, 0, 2 * 144 * 4);
+            ax_sample_accum_ += 800u;
+            while (ax_sample_accum_ >= 144u) {
+                ax_sample_accum_ -= 144u;
+                if (guest_call_runner_) {
+                    if (ax_app_frame_cb_ != 0) {
+                        guest_call_runner_(ax_app_frame_cb_, 0, 0, 0, 0);
                     }
-                    mem.write16(ax_mix_struct_va_ + 0x04, 2);
-                    mem.write16(ax_mix_struct_va_ + 0x06, 144);
-                    mem.write16(ax_mix_struct_va_ + 0x0A, 2);
-                    guest_call_runner_(ax_tv_final_mix_cb_, ax_mix_struct_va_, 0, 0, 0);
+                    if (ax_frame_cb_ != 0 && ax_frame_cb_ != ax_app_frame_cb_) {
+                        guest_call_runner_(ax_frame_cb_, 0, 0, 0, 0);
+                    }
+                }
+                std::memset(mix_l, 0, sizeof(mix_l));
+                std::memset(mix_r, 0, sizeof(mix_r));
+                audio_->mixer().mix_frame(mix_l, mix_r, 144, read_guest, &mem);
+                if (ax_tv_final_mix_cb_ != 0 && guest_call_runner_ &&
+                    ax_mix_struct_va_ && ax_ch_ptrs_va_ && ax_ch_bufs_va_) {
                     const uint32_t ch0 = ax_ch_bufs_va_;
-                    const uint32_t ch1 = ax_ch_bufs_va_ + 144 * 4;
-                    for (uint32_t i = 0; i < 144; ++i) {
-                        const int32_t l = static_cast<int32_t>(mem.read32(ch0 + i * 4));
-                        const int32_t r = static_cast<int32_t>(mem.read32(ch1 + i * 4));
-                        stereo[i * 2 + 0] = static_cast<int16_t>(std::clamp(l, -32768, 32767));
-                        stereo[i * 2 + 1] = static_cast<int16_t>(std::clamp(r, -32768, 32767));
+                    const uint32_t ch1 = ax_ch_bufs_va_ + 144u * 4u;
+                    for (uint32_t i = 0; i < 144u; ++i) {
+                        mem.write32(ch0 + i * 4u, static_cast<uint32_t>(mix_l[i]));
+                        mem.write32(ch1 + i * 4u, static_cast<uint32_t>(mix_r[i]));
                     }
-                    audio_->submit_pcm16(stereo, 144);
+                    mem.write16(ax_mix_struct_va_ + 0x04, 144); // numSamples
+                    mem.write16(ax_mix_struct_va_ + 0x06, 2);   // channels
+                    mem.write16(ax_mix_struct_va_ + 0x08, 2);   // channelsOut
+                    guest_call_runner_(ax_tv_final_mix_cb_, ax_mix_struct_va_, 0, 0, 0);
+                    for (uint32_t i = 0; i < 144u; ++i) {
+                        mix_l[i] = static_cast<int32_t>(mem.read32(ch0 + i * 4u));
+                        mix_r[i] = static_cast<int32_t>(mem.read32(ch1 + i * 4u));
+                    }
                 }
+                for (uint32_t i = 0; i < 144u; ++i) {
+                    stereo[i * 2 + 0] = static_cast<int16_t>(std::clamp(mix_l[i], -32768, 32767));
+                    stereo[i * 2 + 1] = static_cast<int16_t>(std::clamp(mix_r[i], -32768, 32767));
+                }
+                audio_->submit_pcm16(stereo, 144);
             }
             in_audio_callback_ = false;
         }
@@ -3626,8 +3758,13 @@ void CafeOsRuntime::register_sndcore2() {
             ax_frame_cb_ = ctx.gpr[3];
             ctx.gpr[3] = prev;
         };
+        handlers_[m + "::AXRegisterCallback"] = handlers_[m + "::AXRegisterFrameCallback"];
         handlers_[m + "::AXRegisterAppFrameCallback"] = [this](PpcCpuState& ctx, GuestMemory&) {
             ax_app_frame_cb_ = ctx.gpr[3];
+            ctx.gpr[3] = 0;
+        };
+        handlers_[m + "::AXDeregisterAppFrameCallback"] = [this](PpcCpuState& ctx, GuestMemory&) {
+            ax_app_frame_cb_ = 0;
             ctx.gpr[3] = 0;
         };
         handlers_[m + "::AXRegisterAuxCallback"] = zero;
@@ -3644,6 +3781,11 @@ void CafeOsRuntime::register_sndcore2() {
         handlers_[m + "::AXSetDRCVSDownmixBalance"] = zero;
         handlers_[m + "::AXSetDRCVSSurroundLevelGain"] = zero;
         handlers_[m + "::AXSetDRCVSOutputGain"] = zero;
+        handlers_[m + "::AXSetMasterVolume"] = [this](PpcCpuState& ctx, GuestMemory&) {
+            if (audio_) audio_->mixer().set_master_volume(static_cast<uint16_t>(ctx.gpr[3]));
+            ctx.gpr[3] = 0;
+        };
+        handlers_[m + "::AXSetMode"] = zero;
         handlers_[m + "::AXRegisterDeviceFinalMixCallback"] = [this](PpcCpuState& ctx, GuestMemory&) {
             const uint32_t dev = ctx.gpr[3];
             const uint32_t cb = ctx.gpr[4];
@@ -3657,15 +3799,20 @@ void CafeOsRuntime::register_sndcore2() {
             ctx.gpr[3] = 0;
         };
         handlers_[m + "::AXRegisterExceedCallback"] = zero;
-        handlers_[m + "::AXAcquireVoice"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+        auto acquire_voice_fn = [this](PpcCpuState& ctx, GuestMemory& mem) {
             const uint32_t voice_va = heap_alloc(FG_HEAP_HANDLE, 256, 16);
             if (voice_va) {
-                mem.write32(voice_va + 0x00, 0); // index
-                mem.write32(voice_va + 0x04, 0); // state = stopped
+                const uint32_t idx = audio_ ? audio_->mixer().acquire_voice(voice_va) : 0u;
+                mem.write32(voice_va + 0x00, idx);
+                mem.write32(voice_va + 0x04, 0u); // state = stopped
             }
             ctx.gpr[3] = voice_va;
         };
-        handlers_[m + "::AXFreeVoice"] = [](PpcCpuState&, GuestMemory&) {};
+        handlers_[m + "::AXAcquireVoice"] = acquire_voice_fn;
+        handlers_[m + "::AXAcquireVoiceEx"] = acquire_voice_fn;
+        handlers_[m + "::AXFreeVoice"] = [this](PpcCpuState& ctx, GuestMemory&) {
+            if (audio_ && ctx.gpr[3]) audio_->mixer().free_voice(ctx.gpr[3]);
+        };
         handlers_[m + "::AXSetMaxVoices"] = zero;
         handlers_[m + "::AXSetDefaultMixerSelect"] = zero;
         handlers_[m + "::AXGetDeviceMode"] = [](PpcCpuState& ctx, GuestMemory& mem) {
@@ -3674,34 +3821,201 @@ void CafeOsRuntime::register_sndcore2() {
         };
         handlers_[m + "::AXSetDeviceRemixMatrix"] = zero;
         handlers_[m + "::AXSetDeviceUpsampleStage"] = zero;
+        handlers_[m + "::AXGetDeviceUpsampleStage"] = zero;
+        handlers_[m + "::AXSetDeviceVolume"] = zero;
         handlers_[m + "::AXSetDRCVSMode"] = zero;
+        handlers_[m + "::AXGetDRCVSMode"] = zero;
         handlers_[m + "::AXVoiceBegin"] = [](PpcCpuState&, GuestMemory&) {};
         handlers_[m + "::AXVoiceEnd"] = [](PpcCpuState&, GuestMemory&) {};
-        handlers_[m + "::AXSetVoiceState"] = [](PpcCpuState&, GuestMemory&) {};
-        handlers_[m + "::AXSetVoiceVe"] = [](PpcCpuState&, GuestMemory&) {};
-        handlers_[m + "::AXSetVoiceOffsets"] = [](PpcCpuState&, GuestMemory&) {};
-        handlers_[m + "::AXGetVoiceOffsets"] = [](PpcCpuState& ctx, GuestMemory& mem) {
-            // AXGetVoiceOffsets(AXVoice* voice, AXVoiceOffsets* out)
-            if (ctx.gpr[4]) {
-                if (uint8_t* p = mem.translate(ctx.gpr[4], 24)) std::memset(p, 0, 24);
+        handlers_[m + "::AXSetVoiceState"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+            const uint32_t v = ctx.gpr[3];
+            const uint32_t st = ctx.gpr[4];
+            if (audio_ && v) audio_->mixer().set_voice_state(v, st);
+            if (v) mem.write32(v + 0x04, st ? 1u : 0u);
+        };
+        handlers_[m + "::AXSetVoiceVe"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+            const uint32_t v = ctx.gpr[3];
+            const uint32_t ve = ctx.gpr[4];
+            if (audio_ && v && ve) audio_->mixer().set_voice_ve(v, mem.read16(ve + 0x00));
+        };
+        handlers_[m + "::AXSetVoiceOffsets"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+            const uint32_t v = ctx.gpr[3];
+            const uint32_t off = ctx.gpr[4];
+            if (audio_ && v && off) {
+                audio_->mixer().set_voice_offsets(
+                    v,
+                    mem.read16(off + 0x00), // dataType (uint16_t)
+                    mem.read16(off + 0x02), // loopingEnabled (uint16_t)
+                    mem.read32(off + 0x04), // loopOffset
+                    mem.read32(off + 0x08), // endOffset
+                    mem.read32(off + 0x0C), // currentOffset
+                    mem.read32(off + 0x10)  // data
+                );
             }
         };
-        handlers_[m + "::AXSetVoiceCurrentOffset"] = [](PpcCpuState&, GuestMemory&) {};
-        handlers_[m + "::AXSetVoiceEndOffset"] = [](PpcCpuState&, GuestMemory&) {};
-        handlers_[m + "::AXSetVoiceSrc"] = [](PpcCpuState&, GuestMemory&) {};
-        handlers_[m + "::AXSetVoiceSrcRatio"] = zero;
+        handlers_[m + "::AXGetVoiceOffsets"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+            const uint32_t v = ctx.gpr[3];
+            const uint32_t out = ctx.gpr[4];
+            if (out) {
+                uint32_t fmt = 0, loop_flag = 0, loop_off = 0, end_off = 0, cur_off = 0, data_va = 0;
+                if (audio_ && v && audio_->mixer().get_voice_offsets(v, fmt, loop_flag, loop_off, end_off, cur_off, data_va)) {
+                    mem.write16(out + 0x00, static_cast<uint16_t>(fmt));
+                    mem.write16(out + 0x02, static_cast<uint16_t>(loop_flag));
+                    mem.write32(out + 0x04, loop_off);
+                    mem.write32(out + 0x08, end_off);
+                    mem.write32(out + 0x0C, cur_off);
+                    mem.write32(out + 0x10, data_va);
+                } else if (uint8_t* p = mem.translate(out, 20)) {
+                    std::memset(p, 0, 20);
+                }
+            }
+        };
+        handlers_[m + "::AXSetVoiceCurrentOffset"] = [this](PpcCpuState& ctx, GuestMemory&) {
+            if (audio_ && ctx.gpr[3]) audio_->mixer().set_voice_current_offset(ctx.gpr[3], ctx.gpr[4]);
+        };
+        handlers_[m + "::AXSetVoiceEndOffset"] = [this](PpcCpuState& ctx, GuestMemory&) {
+            if (audio_ && ctx.gpr[3]) audio_->mixer().set_voice_end_offset(ctx.gpr[3], ctx.gpr[4]);
+        };
+        handlers_[m + "::AXSetVoiceEndOffsetEx"] = [this](PpcCpuState& ctx, GuestMemory&) {
+            if (audio_ && ctx.gpr[3]) {
+                audio_->mixer().set_voice_end_offset(ctx.gpr[3], ctx.gpr[4]);
+                if (ctx.gpr[5]) audio_->mixer().set_voice_samples_addr(ctx.gpr[3], ctx.gpr[5]);
+            }
+        };
+        handlers_[m + "::AXSetVoiceLoopOffsetEx"] = [this](PpcCpuState& ctx, GuestMemory&) {
+            if (audio_ && ctx.gpr[3]) {
+                audio_->mixer().set_voice_loop_offset(ctx.gpr[3], ctx.gpr[4]);
+                if (ctx.gpr[5]) audio_->mixer().set_voice_samples_addr(ctx.gpr[3], ctx.gpr[5]);
+            }
+        };
+        handlers_[m + "::AXSetVoiceSamplesAddr"] = [this](PpcCpuState& ctx, GuestMemory&) {
+            if (audio_ && ctx.gpr[3]) audio_->mixer().set_voice_samples_addr(ctx.gpr[3], ctx.gpr[4]);
+        };
+        handlers_[m + "::AXGetVoiceCurrentOffsetEx"] = [this](PpcCpuState& ctx, GuestMemory&) {
+            ctx.gpr[3] = (audio_ && ctx.gpr[3]) ? audio_->mixer().get_voice_current_offset(ctx.gpr[3]) : 0u;
+        };
+        handlers_[m + "::AXGetVoiceLoopCount"] = [this](PpcCpuState& ctx, GuestMemory&) {
+            ctx.gpr[3] = (audio_ && ctx.gpr[3]) ? audio_->mixer().get_voice_loop_count(ctx.gpr[3]) : 0u;
+        };
+        handlers_[m + "::AXSetVoiceSrc"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+            const uint32_t v = ctx.gpr[3];
+            const uint32_t s = ctx.gpr[4];
+            if (audio_ && v && s) {
+                const float ratio = static_cast<float>(mem.read32(s + 0x00)) / 65536.0f;
+                audio_->mixer().set_voice_src_ratio(v, ratio);
+            }
+        };
+        handlers_[m + "::AXSetVoiceSrcRatio"] = [this](PpcCpuState& ctx, GuestMemory&) {
+            if (audio_ && ctx.gpr[3]) {
+                audio_->mixer().set_voice_src_ratio(ctx.gpr[3], static_cast<float>(ctx.fpr[1].ps0));
+            }
+            ctx.gpr[3] = 0;
+        };
         handlers_[m + "::AXSetVoiceSrcType"] = [](PpcCpuState&, GuestMemory&) {};
-        handlers_[m + "::AXSetVoiceDeviceMix"] = zero;
-        handlers_[m + "::AXSetVoiceAdpcm"] = [](PpcCpuState&, GuestMemory&) {};
-        handlers_[m + "::AXSetVoiceAdpcmLoop"] = [](PpcCpuState&, GuestMemory&) {};
-        handlers_[m + "::AXSetVoiceLoop"] = [](PpcCpuState&, GuestMemory&) {};
+        handlers_[m + "::AXSetVoiceDeviceMix"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+            const uint32_t v = ctx.gpr[3];
+            const uint32_t dev = ctx.gpr[4];
+            const uint32_t mix = ctx.gpr[6];
+            if (audio_ && v && mix) {
+                const size_t nch = (dev == 0) ? 6u : 4u;
+                uint16_t vols[6]{};
+                for (size_t ch = 0; ch < nch; ++ch) {
+                    vols[ch] = mem.read16(mix + static_cast<uint32_t>(ch) * 16u);
+                }
+                audio_->mixer().set_voice_device_mix(v, dev, vols, nch);
+            }
+            ctx.gpr[3] = 0;
+        };
+        handlers_[m + "::AXSetVoiceAdpcm"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+            const uint32_t v = ctx.gpr[3];
+            const uint32_t a = ctx.gpr[4];
+            if (audio_ && v && a) {
+                int16_t coefs[8][2]{};
+                for (int i = 0; i < 8; ++i) {
+                    coefs[i][0] = static_cast<int16_t>(mem.read16(a + static_cast<uint32_t>(i * 4)));
+                    coefs[i][1] = static_cast<int16_t>(mem.read16(a + static_cast<uint32_t>(i * 4 + 2)));
+                }
+                const uint16_t gain = mem.read16(a + 0x20);
+                const uint16_t pred_scale = mem.read16(a + 0x22);
+                const int16_t yn1 = static_cast<int16_t>(mem.read16(a + 0x24));
+                const int16_t yn2 = static_cast<int16_t>(mem.read16(a + 0x26));
+                audio_->mixer().set_voice_adpcm(v, coefs, gain, pred_scale, yn1, yn2);
+            }
+        };
+        handlers_[m + "::AXSetVoiceAdpcmLoop"] = [this](PpcCpuState& ctx, GuestMemory& mem) {
+            const uint32_t v = ctx.gpr[3];
+            const uint32_t l = ctx.gpr[4];
+            if (audio_ && v && l) {
+                const uint16_t lps = mem.read16(l + 0x00);
+                const int16_t lyn1 = static_cast<int16_t>(mem.read16(l + 0x02));
+                const int16_t lyn2 = static_cast<int16_t>(mem.read16(l + 0x04));
+                audio_->mixer().set_voice_adpcm_loop(v, lps, lyn1, lyn2);
+            }
+        };
+        handlers_[m + "::AXSetVoiceLoop"] = [this](PpcCpuState& ctx, GuestMemory&) {
+            if (audio_ && ctx.gpr[3]) audio_->mixer().set_voice_loop(ctx.gpr[3], ctx.gpr[4]);
+        };
         handlers_[m + "::AXSetVoiceType"] = [](PpcCpuState&, GuestMemory&) {};
-        handlers_[m + "::AXIsVoiceRunning"] = zero;
+        handlers_[m + "::AXSetVoicePriority"] = [](PpcCpuState&, GuestMemory&) {};
+        handlers_[m + "::AXSetVoiceMixerSelect"] = zero;
+        handlers_[m + "::AXSetVoiceLpf"] = [](PpcCpuState&, GuestMemory&) {};
+        handlers_[m + "::AXSetVoiceLpfCoefs"] = [](PpcCpuState&, GuestMemory&) {};
+        handlers_[m + "::AXComputeLpfCoefs"] = [](PpcCpuState&, GuestMemory&) {};
+        handlers_[m + "::AXSetVoiceBiquad"] = [](PpcCpuState&, GuestMemory&) {};
+        handlers_[m + "::AXSetVoiceBiquadCoefs"] = [](PpcCpuState&, GuestMemory&) {};
+        handlers_[m + "::AXSetVoiceRmtOn"] = [](PpcCpuState&, GuestMemory&) {};
+        handlers_[m + "::AXSetVoiceRmtIIR"] = [](PpcCpuState&, GuestMemory&) {};
+        handlers_[m + "::AXSetVoiceRmtIIRCoefs"] = [](PpcCpuState&, GuestMemory&) {};
+        handlers_[m + "::AXRmtAdvancePtr"] = [](PpcCpuState&, GuestMemory&) {};
+        handlers_[m + "::AXRmtGetSamples"] = zero;
+        handlers_[m + "::AXRmtGetSamplesLeft"] = zero;
+        handlers_[m + "::DRCVS_Process"] = zero;
+        handlers_[m + "::DRCVS_SetOutputMode"] = zero;
+        handlers_[m + "::AXDecodeAdpcmData"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+            // AXDecodeAdpcmData(int16_t* dst, uint32_t numSamples, const uint8_t* src, uint32_t srcOff, AXVoiceAdpcm* adpcm)
+            const uint32_t dst_va = ctx.gpr[3];
+            const uint32_t num_samples = ctx.gpr[4];
+            const uint32_t src_va = ctx.gpr[5];
+            const uint32_t src_off = ctx.gpr[6];
+            const uint32_t adpcm_va = ctx.gpr[7];
+            if (!dst_va || !src_va || !adpcm_va || num_samples == 0) return;
+            const size_t src_bytes = static_cast<size_t>((src_off + num_samples * 2u) / 2u + 16u);
+            const uint8_t* src_ptr = mem.translate(src_va, src_bytes);
+            if (!src_ptr) return;
+            int16_t coefs[8][2]{};
+            for (int i = 0; i < 8; ++i) {
+                coefs[i][0] = static_cast<int16_t>(mem.read16(adpcm_va + static_cast<uint32_t>(i * 4)));
+                coefs[i][1] = static_cast<int16_t>(mem.read16(adpcm_va + static_cast<uint32_t>(i * 4 + 2)));
+            }
+            int16_t yn1 = static_cast<int16_t>(mem.read16(adpcm_va + 0x24));
+            int16_t yn2 = static_cast<int16_t>(mem.read16(adpcm_va + 0x26));
+            std::vector<int16_t> tmp(num_samples, 0);
+            AxMixer::decode_adpcm_block(tmp.data(), num_samples, src_ptr, src_off, coefs, yn1, yn2);
+            for (uint32_t i = 0; i < num_samples; ++i) {
+                mem.write16(dst_va + i * 2u, static_cast<uint16_t>(tmp[i]));
+            }
+            mem.write16(adpcm_va + 0x24, static_cast<uint16_t>(yn1));
+            mem.write16(adpcm_va + 0x26, static_cast<uint16_t>(yn2));
+        };
+        handlers_[m + "::AXIsVoiceRunning"] = [this](PpcCpuState& ctx, GuestMemory&) {
+            ctx.gpr[3] = (audio_ && ctx.gpr[3] && audio_->mixer().is_voice_running(ctx.gpr[3])) ? 1u : 0u;
+        };
         handlers_[m + "::AXUserBegin"] = [](PpcCpuState&, GuestMemory&) {};
         handlers_[m + "::AXUserEnd"] = [](PpcCpuState&, GuestMemory&) {};
         handlers_[m + "::AXUserIsProtected"] = zero;
     }
     handlers_["snd_user::AXFXSetHooks"] = [](PpcCpuState&, GuestMemory&) {};
+    handlers_["snd_user::MIXInit"] = zero;
+    handlers_["snd_user::MIXSetDeviceSoundMode"] = zero;
+    handlers_["snd_user::MIXSetSoundMode"] = zero;
+    handlers_["snd_user::MIXAssignChannel"] = zero;
+    handlers_["snd_user::MIXReleaseChannel"] = zero;
+    handlers_["snd_user::MIXInitInputControl"] = zero;
+    handlers_["snd_user::MIXInitDeviceControl"] = zero;
+    handlers_["snd_user::MIXSetDeviceFader"] = zero;
+    handlers_["snd_user::MIXSetDeviceAux"] = zero;
+    handlers_["snd_user::MIXSetInput"] = zero;
+    handlers_["snd_user::MIXUpdateSettings"] = zero;
     handlers_["coreinit::OSIsAddressRangeDCValid"] = [](PpcCpuState& ctx, GuestMemory&) {
         const uint32_t addr = ctx.gpr[3];
         ctx.gpr[3] = (addr >= 0x02000000u && addr < 0xF8000000u) ? 1u : 0u;
@@ -4018,6 +4332,20 @@ void CafeOsRuntime::register_nn_save() {
     handlers_["vpadbase::VPADBASEGetHeadphoneStatus"] = zero;
     handlers_["padscore::KPADDisableDPD"]   = zero;
     handlers_["mic::MICInit"]               = zero;
+    handlers_["nn_aoc::AOC_Initialize"]     = zero;
+    handlers_["nn_aoc::AOC_DebugRealDeviceAccess"] = zero;
+    handlers_["nn_aoc::AOC_CalculateWorkBufferSize"] = [](PpcCpuState& ctx, GuestMemory&) {
+        ctx.gpr[3] = 0x1000u;
+    };
+    handlers_["nn_aoc::AOC_ListTitle"] = [](PpcCpuState& ctx, GuestMemory& mem) {
+        // AOC_ListTitle(uint32_t* numTitles, AOC_Title* titles, uint32_t maxTitles, void* workBuf, uint32_t workBufSize)
+        if (ctx.gpr[3]) mem.write32(ctx.gpr[3], 0u);
+        ctx.gpr[3] = 0;
+    };
+    handlers_["nn_aoc::AOC_OpenTitle"]      = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = static_cast<uint32_t>(-1); };
+    handlers_["nn_aoc::AOC_CloseTitle"]     = zero;
+    handlers_["nn_aoc::AOC_GetErrorCode"]   = zero;
+    handlers_["nn_aoc::AOC_GetPurchaseInfo"] = [](PpcCpuState& ctx, GuestMemory&) { ctx.gpr[3] = static_cast<uint32_t>(-1); };
 }
 
 } // namespace unative

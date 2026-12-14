@@ -140,22 +140,31 @@ void Gx2State::init(uint32_t cmd_buffer_addr, uint32_t cmd_buffer_size) {
     decoded_texture_bytes_ = 0;
     active_tex0_va_ = 0;
     active_tex0_hash_ = 0;
+    active_tex0_valid_ = false;
     active_tex0_is_rt_ = false;
+    last_tex0_struct_va_ = 0;
+    last_tex0_struct_epoch_ = 0;
     additive_blend_ = false;
     shader_cache_.clear();
     vs_va_cache_.clear();
     ps_va_cache_.clear();
     tex_invalidate_epoch_ = 1;
+    tex_decode_epoch_ = 1;
     frame_counter_ = 1;
     active_wrap_u_ = Gx2TexWrapMode::ClampToEdge;
     active_wrap_v_ = Gx2TexWrapMode::ClampToEdge;
     fetch_shaders_.clear();
+    fetch_layouts_.clear();
     active_fetch_shader_va_ = 0;
+    active_fetch_layout_ = {};
+    has_active_fetch_layout_ = false;
     vs_uniform_regs_.fill(0.0f);
     ps_uniform_regs_.fill(0.0f);
     has_vs_uniforms_ = false;
     last_lyt_pane_slot_ = 0;
     last_lyt_uv_slot_ = 0;
+    last_lyt_mv_slot_ = 0;
+    last_lyt_proj_slot_ = 0;
     active_vs_hash_ = 0;
     active_ps_hash_ = 0;
     recording_dl_va_ = 0;
@@ -304,8 +313,52 @@ void Gx2State::set_attrib_buffer(uint32_t slot, uint32_t addr, uint32_t size, ui
 }
 
 void Gx2State::register_fetch_shader(uint32_t fetch_va, std::vector<Gx2AttribStreamInfo> attribs) {
-    if (fetch_va) {
-        fetch_shaders_[fetch_va] = std::move(attribs);
+    if (!fetch_va) return;
+    CachedFetchLayout layout{};
+    if (!attribs.empty()) {
+        // Pass 1: find FLOAT3 (0x11) or FLOAT4 (0x13) position stream first
+        for (const auto& s : attribs) {
+            const uint32_t fb = s.format & 0x3Fu;
+            if (fb == 0x11u || fb == 0x13u) {
+                layout.pos_stream = s;
+                layout.has_pos = true;
+                break;
+            }
+        }
+        // Fallback position: first FLOAT2 (0x0D) stream if no FLOAT3/FLOAT4
+        if (!layout.has_pos) {
+            for (const auto& s : attribs) {
+                if ((s.format & 0x3Fu) == 0x0Du) {
+                    layout.pos_stream = s;
+                    layout.has_pos = true;
+                    break;
+                }
+            }
+        }
+        if (!layout.has_pos) layout.pos_stream = attribs[0];
+
+        // Pass 2: find Color (RGBA8 0x0A or secondary FLOAT4 0x13) and UV (secondary FLOAT2 0x0D or FLOAT3 0x11)
+        for (const auto& s : attribs) {
+            if (s.location == layout.pos_stream.location &&
+                s.buffer == layout.pos_stream.buffer &&
+                s.offset == layout.pos_stream.offset) {
+                continue;
+            }
+            const uint32_t fb = s.format & 0x3Fu;
+            if (!layout.has_col && (fb == 0x0Au || fb == 0x13u)) {
+                layout.col_stream = s;
+                layout.has_col = true;
+            } else if (!layout.has_uv && (fb == 0x0Du || fb == 0x11u)) {
+                layout.uv_stream = s;
+                layout.has_uv = true;
+            }
+        }
+    }
+    fetch_layouts_[fetch_va] = layout;
+    fetch_shaders_[fetch_va] = std::move(attribs);
+    if (active_fetch_shader_va_ == fetch_va) {
+        active_fetch_layout_ = layout;
+        has_active_fetch_layout_ = true;
     }
 }
 
@@ -314,7 +367,15 @@ void Gx2State::set_fetch_shader(uint32_t fetch_va) {
         display_lists_[recording_dl_va_].push_back(DisplayListOp{DisplayListOp::Kind::FetchShader, fetch_va, 0, 0, 0, 0, 0, 0, 0, 0, 0, {}});
         return;
     }
+    if (active_fetch_shader_va_ == fetch_va && has_active_fetch_layout_) return;
     active_fetch_shader_va_ = fetch_va;
+    if (auto it = fetch_layouts_.find(fetch_va); it != fetch_layouts_.end()) {
+        active_fetch_layout_ = it->second;
+        has_active_fetch_layout_ = true;
+    } else {
+        active_fetch_layout_ = {};
+        has_active_fetch_layout_ = false;
+    }
 }
 
 void Gx2State::set_vertex_uniform_reg(uint32_t offset, std::span<const float> values) {
@@ -333,15 +394,22 @@ void Gx2State::set_vertex_uniform_reg(uint32_t offset, std::span<const float> va
         }
     }
     has_vs_uniforms_ = true;
-    // Track most recently updated nw::lyt pane-size rect (w, h, ox, oy) and UV row slots
-    if (values.size() == 4 && (offset == 56u || offset == 60u || offset == 64u)) {
+    // Track most recently updated nw::lyt MV (12/16), Proj (28/32), pane-size rect (44/56/60/64) and UV row slots
+    if (values.size() == 16 && (offset == 28u || offset == 32u)) {
+        if (is_finite_f(values[0]) && is_finite_f(values[5]) &&
+            std::abs(values[0]) > 1.0e-5f && std::abs(values[5]) > 1.0e-5f) {
+            last_lyt_proj_slot_ = offset;
+            last_lyt_mv_slot_ = offset - 16u;
+        }
+    } else if (values.size() == 12 && (offset == 12u || offset == 16u)) {
+        last_lyt_mv_slot_ = offset;
+    } else if (values.size() == 4 && (offset == 44u || offset == 56u || offset == 60u || offset == 64u)) {
         const float pw = values[0], ph = values[1], ox = values[2], oy = values[3];
-        if (pw >= 8.0f && pw <= 4096.0f && ph >= 8.0f && ph <= 4096.0f &&
+        if (pw >= 1.0f && pw <= 4096.0f && ph >= 1.0f && ph <= 4096.0f &&
             std::abs(ox) <= 4096.0f && std::abs(oy) <= 4096.0f) {
             last_lyt_pane_slot_ = offset;
         }
-    }
-    if (values.size() == 4 && (offset == 48u || offset == 52u)) {
+    } else if (values.size() == 4 && (offset == 48u || offset == 52u)) {
         if (is_finite_f(values[0]) && std::abs(values[0]) > 1.0e-4f && std::abs(values[0]) <= 32.0f) {
             last_lyt_uv_slot_ = offset;
         }
@@ -412,8 +480,18 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
     if (!tex_va) {
         active_tex0_va_ = 0;
         active_tex0_hash_ = 0;
+        active_tex0_valid_ = false;
         active_tex0_is_rt_ = false;
+        last_tex0_struct_va_ = 0;
         return;
+    }
+    // Ultra-fast O(1) short-circuit when the exact same GX2Texture struct is rebound within the same invalidate epoch
+    if (tex_va == last_tex0_struct_va_ && last_tex0_struct_epoch_ == tex_invalidate_epoch_ &&
+        active_tex0_valid_ && !active_tex0_is_rt_) {
+        const uint32_t cur_img_va = mem.read32(tex_va + 0x24);
+        if (cur_img_va == active_tex0_va_) {
+            return;
+        }
     }
     const uint32_t w = mem.read32(tex_va + 0x04);
     const uint32_t h = mem.read32(tex_va + 0x08);
@@ -431,17 +509,24 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
     if (!img_va || w == 0 || h == 0 || w > 4096 || h > 4096) {
         active_tex0_va_ = 0;
         active_tex0_hash_ = 0;
+        active_tex0_valid_ = false;
         active_tex0_is_rt_ = false;
+        last_tex0_struct_va_ = 0;
         return;
     }
-    // Skip binding any previously rendered offscreen FBO / TV colorbuffer as a texture
-    // (e.g. BADLAND's offscreen 1280x720 FBO blit or bloom passes, or TV->DRC mirror blit)
+    // Skip binding any currently active or screen-sized offscreen FBO / TV colorbuffer as a texture
+    // (e.g. BADLAND's offscreen 1280x720 FBO blit or bloom passes, or TV->DRC mirror blit).
+    // Guard render_target_vas_ with screen/FBO dimensions so freed+reused MEM2 texture VAs never false-positive!
+    const bool is_fbo_dim = ((w == 1280u && h == 720u) || (w == 854u && h == 480u) ||
+                             (w < 640u && h < 400u && (w == 320u || w == 160u || w == 640u)));
     if (img_va == color_buffer_.image_va ||
-        render_target_vas_.contains(img_va) ||
+        (is_fbo_dim && render_target_vas_.contains(img_va)) ||
         (img_va >= 0xF4000000u && img_va < 0xF6000000u && w == 1280 && h == 720)) {
         active_tex0_va_ = 0;
         active_tex0_hash_ = 0;
+        active_tex0_valid_ = false;
         active_tex0_is_rt_ = true;
+        last_tex0_struct_va_ = 0;
         return;
     }
     active_tex0_is_rt_ = false;
@@ -456,6 +541,9 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
         it->second.last_used_frame = frame_counter_;
         active_tex0_va_ = img_va;
         active_tex0_hash_ = it->second.hash;
+        active_tex0_valid_ = true;
+        last_tex0_struct_va_ = tex_va;
+        last_tex0_struct_epoch_ = tex_invalidate_epoch_;
         return;
     }
 
@@ -480,6 +568,8 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
         }
         active_tex0_va_ = 0;
         active_tex0_hash_ = 0;
+        active_tex0_valid_ = false;
+        last_tex0_struct_va_ = 0;
         return;
     }
 
@@ -503,6 +593,8 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
         if (!src) {
             active_tex0_va_ = 0;
             active_tex0_hash_ = 0;
+            active_tex0_valid_ = false;
+            last_tex0_struct_va_ = 0;
             return;
         }
     }
@@ -521,6 +613,9 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
 
     active_tex0_va_ = img_va;
     active_tex0_hash_ = hval;
+    active_tex0_valid_ = true;
+    last_tex0_struct_va_ = tex_va;
+    last_tex0_struct_epoch_ = tex_invalidate_epoch_;
 
     if (auto it = decoded_textures_.find(img_va); it != decoded_textures_.end() && it->second.hash == hval) {
         it->second.validated_epoch = tex_invalidate_epoch_;
@@ -605,7 +700,7 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
     auto read_pixel_rgba = [&](uint32_t x, uint32_t y, uint8_t* out) {
         const size_t boff = compute_elem_byte_offset(x, y, pitch);
         if (boff + bpp > src_avail) {
-            out[0] = out[1] = out[2] = 0; out[3] = 255;
+            out[0] = out[1] = out[2] = out[3] = 0u;
             return;
         }
         const uint8_t* p = src + boff;
@@ -824,6 +919,7 @@ void Gx2State::set_pixel_texture(const GuestMemory& mem, uint32_t slot, uint32_t
     }
     decoded_texture_bytes_ += dt.rgba.size();
     decoded_textures_[img_va] = std::move(dt);
+    tex_decode_epoch_++;
 }
 
 void Gx2State::bind_vertex_shader_va(uint32_t prog_va, std::span<const uint8_t> latte_bytecode) {
@@ -919,61 +1015,26 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
     if (count < 3 || frame_vertices_.size() >= MAX_FRAME_VERTICES) return;
 
     // Skip depth-only passes (shadow maps / HiZ occlusion passes where target0 channel mask == 0),
-    // Wii U GamePad (DRC 854x480) mirror-pass draws, tiny offscreen bloom/post-process FBOs (e.g. 320x180, 160x90),
-    // and post-process FBO-to-screen overwrite quads when active_tex0_is_rt_ is set.
+    // Wii U GamePad (DRC 854x480) mirror-pass draws, and tiny offscreen bloom/post-process FBOs (e.g. 320x180, 160x90).
     if (!color_write_enabled_ ||
         (std::abs(viewport_.width - 854.0f) < 1.0f && std::abs(viewport_.height - 480.0f) < 1.0f) ||
         (color_buffer_.width == 854 && color_buffer_.height == 480) ||
         (color_buffer_.width > 0 && color_buffer_.width < 640u && color_buffer_.height < 400u) ||
-        (viewport_.width > 0.0f && viewport_.width < 640.0f && viewport_.height < 400.0f) ||
-        active_tex0_is_rt_) {
+        (viewport_.width > 0.0f && viewport_.width < 640.0f && viewport_.height < 400.0f)) {
         return;
     }
 
-    // Format-aware attribute classification (handles arbitrary shader layouts, e.g. BADLAND loc0=RGBA8, loc1=FLOAT3, loc2=FLOAT2)
-    Gx2AttribStreamInfo pos_stream{0, 0, 0, 0x00000811u, 0};
-    bool has_pos_stream = false;
-    bool has_color_stream = false;
-    Gx2AttribStreamInfo col_stream{};
-    bool has_uv_stream = false;
-    Gx2AttribStreamInfo uv_stream{};
+    // O(1) cached attribute stream classification from register_fetch_shader / set_fetch_shader
+    Gx2AttribStreamInfo pos_stream = has_active_fetch_layout_ ? active_fetch_layout_.pos_stream : Gx2AttribStreamInfo{0, 0, 0, 0x00000811u, 0};
+    bool has_color_stream = has_active_fetch_layout_ && active_fetch_layout_.has_col;
+    Gx2AttribStreamInfo col_stream = active_fetch_layout_.col_stream;
+    bool has_uv_stream = has_active_fetch_layout_ && active_fetch_layout_.has_uv;
+    Gx2AttribStreamInfo uv_stream = active_fetch_layout_.uv_stream;
 
-    if (auto it = fetch_shaders_.find(active_fetch_shader_va_); it != fetch_shaders_.end() && !it->second.empty()) {
-        // Pass 1: find FLOAT3 (0x11) or FLOAT4 (0x13) position stream first
-        for (const auto& s : it->second) {
-            const uint32_t fb = s.format & 0x3Fu;
-            if (fb == 0x11u || fb == 0x13u) {
-                pos_stream = s;
-                has_pos_stream = true;
-                break;
-            }
-        }
-        // Fallback position: first FLOAT2 (0x0D) stream if no FLOAT3/FLOAT4
-        if (!has_pos_stream) {
-            for (const auto& s : it->second) {
-                if ((s.format & 0x3Fu) == 0x0Du) {
-                    pos_stream = s;
-                    has_pos_stream = true;
-                    break;
-                }
-            }
-        }
-        if (!has_pos_stream) pos_stream = it->second[0];
-
-        // Pass 2: find Color (RGBA8 0x0A or secondary FLOAT4 0x13) and UV (secondary FLOAT2 0x0D or FLOAT3 0x11 for 2D array fonts!)
-        for (const auto& s : it->second) {
-            if (s.location == pos_stream.location && s.buffer == pos_stream.buffer && s.offset == pos_stream.offset) {
-                continue;
-            }
-            const uint32_t fb = s.format & 0x3Fu;
-            if (!has_color_stream && (fb == 0x0Au || fb == 0x13u)) {
-                col_stream = s;
-                has_color_stream = true;
-            } else if (!has_uv_stream && (fb == 0x0Du || fb == 0x11u)) {
-                uv_stream = s;
-                has_uv_stream = true;
-            }
-        }
+    // Skip post-process FBO-to-screen overwrite quads when active_tex0_is_rt_ is set,
+    // while allowing explicitly vertex-colored untextured geometry (e.g. BADLAND silhouettes/UI).
+    if (active_tex0_is_rt_ && (has_uv_stream || !has_color_stream)) {
+        return;
     }
 
     const auto& pos_buf = attrib_buffers_[pos_stream.buffer & 15u];
@@ -1000,49 +1061,88 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
     const float vp_w = (viewport_.width > 1.0f) ? viewport_.width : 1280.0f;
     const float vp_h = (viewport_.height > 1.0f) ? viewport_.height : 720.0f;
 
-    // Detect Nintendo nw::lyt / agl unit-quad layout draws (single FLOAT2 [0..1] stream, no explicit UV stream)
-    // Layout uniforms carry pane rect (w, h, ox, oy) at reg 56/60/64 and 2x4 UV transform right before it (reg 48/52).
-    // Note: nw::lyt ALSO uploads a 4x4 MVP matrix in vs_uniform_regs_[0..15] (used in SM3DW WindowControllerGuide!)
-    // so we MUST expand the unit quad by (lyt_w, lyt_h, lyt_ox, lyt_oy) BEFORE multiplying by MVP!
+    // Detect Nintendo nw::lyt / agl unit-quad layout draws:
+    // Either single FLOAT2 [0..1] stream with no UV stream, OR Quads count==4 with pos_buf.stride==8
+    // (SM3DW WindowControllerGuide interleaves font draws with nw::lyt panes while leaving the font fetch shader bound!).
     bool is_lyt_unit_quad = false;
     float lyt_w = vp_w, lyt_h = vp_h, lyt_ox = -vp_w * 0.5f, lyt_oy = vp_h * 0.5f;
     bool has_lyt_uv_mtx = false;
     float lyt_u_row[4] = {1.0f, 0.0f, 0.0f, 0.0f};
     float lyt_v_row[4] = {0.0f, -1.0f, 0.0f, 1.0f};
+    uint32_t lyt_pane_slot = 0u;
+    bool has_lyt_mv_proj = false;
+    uint32_t lyt_mv_base = 0u;
+    uint32_t lyt_proj_base = 0u;
+    bool has_lyt_vcol = false;
+    const bool stride8_lyt_quad = (mode == Gx2PrimitiveMode::Quads && count == 4u && pos_buf.stride == 8u &&
+                                   last_lyt_pane_slot_ != 0u);
+    if (stride8_lyt_quad) {
+        has_uv_stream = false;
+        has_color_stream = false;
+        pos_stream.offset = 0u;
+        pos_stream.format = 0x0000080Du; // FLOAT2
+    }
     if (!has_uv_stream && (pos_stream.format & 0x3Fu) == 0x0Du && count <= 6 &&
-        active_tex0_va_ != 0 && decoded_textures_.contains(active_tex0_va_) &&
+        active_tex0_valid_ &&
         (!use_mvp || last_lyt_pane_slot_ != 0u)) {
         is_lyt_unit_quad = true;
         // Prefer the most recently written nw::lyt pane-size slot so stale slots never override a new draw
-        const uint32_t candidate_slots[4] = {last_lyt_pane_slot_, 64u, 60u, 56u};
+        const uint32_t candidate_slots[5] = {last_lyt_pane_slot_, 64u, 60u, 56u, 44u};
         for (uint32_t slot : candidate_slots) {
             if (slot == 0u) continue;
             const float pw = vs_uniform_regs_[slot + 0];
             const float ph = vs_uniform_regs_[slot + 1];
             const float ox = vs_uniform_regs_[slot + 2];
             const float oy = vs_uniform_regs_[slot + 3];
-            if (pw >= 8.0f && pw <= 4096.0f && ph >= 8.0f && ph <= 4096.0f &&
+            if (pw >= 1.0f && pw <= 4096.0f && ph >= 1.0f && ph <= 4096.0f &&
                 std::abs(ox) <= 4096.0f && std::abs(oy) <= 4096.0f) {
                 lyt_w = pw; lyt_h = ph; lyt_ox = ox; lyt_oy = oy;
-                const uint32_t uv_base = (last_lyt_uv_slot_ != 0u)
-                    ? last_lyt_uv_slot_
-                    : ((slot == 64u) ? 48u : (slot == 60u ? 52u : 48u));
-                const float u0 = vs_uniform_regs_[uv_base + 0];
-                const float v1 = vs_uniform_regs_[uv_base + 5];
-                if (is_finite_f(u0) && is_finite_f(v1) && std::abs(u0) > 1.0e-4f && std::abs(v1) > 1.0e-4f) {
-                    has_lyt_uv_mtx = true;
-                    for (int k = 0; k < 4; ++k) {
-                        lyt_u_row[k] = vs_uniform_regs_[uv_base + k];
-                        lyt_v_row[k] = vs_uniform_regs_[uv_base + 4 + k];
+                lyt_pane_slot = slot;
+                // nw::lyt places UV0 at 48..55 when pane is at 56 or 64, and at 52..59 when pane is at 60!
+                if (slot != 44u) {
+                    const uint32_t uv_base = (slot == 60u) ? 52u : 48u;
+                    const float u0 = vs_uniform_regs_[uv_base + 0];
+                    const float u1 = vs_uniform_regs_[uv_base + 1];
+                    const float v0 = vs_uniform_regs_[uv_base + 4];
+                    const float v1 = vs_uniform_regs_[uv_base + 5];
+                    if (is_finite_f(u0) && is_finite_f(u1) && is_finite_f(v0) && is_finite_f(v1) &&
+                        (std::abs(u0) + std::abs(u1)) > 1.0e-4f && (std::abs(v0) + std::abs(v1)) > 1.0e-4f) {
+                        has_lyt_uv_mtx = true;
+                        for (int k = 0; k < 4; ++k) {
+                            lyt_u_row[k] = vs_uniform_regs_[uv_base + k];
+                            lyt_v_row[k] = vs_uniform_regs_[uv_base + 4 + k];
+                        }
                     }
+                }
+                // Detect nw::lyt 3x4 Model-View (at 12 or 16) + 4x4 Projection (at 28 or 32)
+                const uint32_t proj_base = (slot == 60u) ? 32u : 28u;
+                const uint32_t mv_base = proj_base - 16u;
+                const float p00 = vs_uniform_regs_[proj_base + 0];
+                const float p11 = vs_uniform_regs_[proj_base + 5];
+                const float p33 = vs_uniform_regs_[proj_base + 15];
+                const float mv_m0 = std::abs(vs_uniform_regs_[mv_base + 0]) + std::abs(vs_uniform_regs_[mv_base + 1]);
+                const float mv_m1 = std::abs(vs_uniform_regs_[mv_base + 4]) + std::abs(vs_uniform_regs_[mv_base + 5]);
+                if (is_finite_f(p00) && is_finite_f(p11) && is_finite_f(p33) &&
+                    std::abs(p00) > 1.0e-5f && std::abs(p11) > 1.0e-5f && std::abs(p33) > 1.0e-5f &&
+                    mv_m0 > 1.0e-5f && mv_m1 > 1.0e-5f) {
+                    has_lyt_mv_proj = true;
+                    lyt_mv_base = mv_base;
+                    lyt_proj_base = proj_base;
+                }
+                // Detect nw::lyt per-vertex 0..255 colors right after pane rect, scaled by vsU[0] = (1/255, 1/255, 1/255, alpha/255)
+                if (slot + 20u <= vs_uniform_regs_.size() &&
+                    std::abs(vs_uniform_regs_[0] - (1.0f / 255.0f)) < 1.0e-3f &&
+                    std::abs(vs_uniform_regs_[1] - (1.0f / 255.0f)) < 1.0e-3f &&
+                    std::abs(vs_uniform_regs_[2] - (1.0f / 255.0f)) < 1.0e-3f &&
+                    is_finite_f(vs_uniform_regs_[3]) && vs_uniform_regs_[3] >= 0.0f && vs_uniform_regs_[3] <= 0.05f) {
+                    has_lyt_vcol = true;
                 }
                 break;
             }
         }
     }
 
-    const bool use_tex = (active_tex0_va_ != 0 && (has_uv_stream || is_lyt_unit_quad) &&
-                          decoded_textures_.contains(active_tex0_va_));
+    const bool use_tex = (active_tex0_valid_ && (has_uv_stream || is_lyt_unit_quad));
 
     // Skip untextured, uncolored nw::lyt 2D layout helper quads (e.g., post-pass masks/fades with no texture or color stream)
     // AND untextured, uncolored, unprojected 3D shadow/occlusion meshes (SM3DW / MK8) so we never paint floating grey blocks.
@@ -1060,7 +1160,7 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
     const float fallback_g = use_tex ? 1.0f : (0.45f + 0.50f * static_cast<float>((draw_id * 97u) & 255u) / 255.0f);
     const float fallback_b = use_tex ? 1.0f : (0.60f + 0.38f * static_cast<float>((draw_id * 131u) & 255u) / 255.0f);
 
-    const uint32_t max_in = std::min<uint32_t>(count, 4096u);
+    const uint32_t max_in = std::min<uint32_t>(count, 16384u);
     // Detect centered orthographic 2D/UI coordinates (e.g. Unity [-427,427]x[-240,240] or [-640,640]x[-360,360])
     bool use_centered_ortho = false;
     if (!use_mvp && !is_lyt_unit_quad && max_in >= 3u) {
@@ -1100,15 +1200,38 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
             use_centered_ortho = true;
         }
     }
-    if (trace_draws_ && stats_.draw_calls <= 16) {
-        char buf[320];
+    const bool trace_this_draw = (trace_draws_ && stats_.draw_calls <= 16) ||
+                                 (trace_frame_ != 0 && stats_.frame_count + 1 == trace_frame_);
+    if (trace_this_draw) {
+        char buf[384];
         std::snprintf(buf, sizeof(buf),
-            "Draw #%llu mode=%u cnt=%u idx=%d fs=0x%X posBuf=(0x%X,stride=%u) fmt=0x%X hasCol=%d hasUV=%d tex=0x%X useMvp=%d vp=(%.0fx%.0f) cb=(%ux%u)",
-            static_cast<unsigned long long>(stats_.draw_calls), static_cast<uint32_t>(mode), count,
+            "Draw #%llu(f=%llu) mode=%u cnt=%u idx=%d fs=0x%X posBuf=(0x%X,stride=%u) fmt=0x%X hasCol=%d hasUV=%d lyt=%d tex=0x%X add=%d useMvp=%d rowMaj=%d vp=(%.0fx%.0f) cb=(%ux%u)",
+            static_cast<unsigned long long>(stats_.draw_calls),
+            static_cast<unsigned long long>(stats_.frame_count + 1),
+            static_cast<uint32_t>(mode), count,
             indexed ? 1 : 0, active_fetch_shader_va_, pos_buf.addr, pos_buf.stride,
             pos_stream.format, has_color_stream ? 1 : 0, has_uv_stream ? 1 : 0,
-            active_tex0_va_, use_mvp ? 1 : 0, vp_w, vp_h, color_buffer_.width, color_buffer_.height);
+            is_lyt_unit_quad ? 1 : 0, active_tex0_va_, additive_blend_ ? 1 : 0,
+            use_mvp ? 1 : 0, mvp_row_major ? 1 : 0, vp_w, vp_h, color_buffer_.width, color_buffer_.height);
         Logger::info("GX2Draw", buf);
+        if (trace_frame_ != 0 && stats_.frame_count + 1 == trace_frame_) {
+            for (uint32_t r = 0; r < 80; r += 4) {
+                const float a = vs_uniform_regs_[r], b = vs_uniform_regs_[r+1], c = vs_uniform_regs_[r+2], d = vs_uniform_regs_[r+3];
+                if (a != 0.0f || b != 0.0f || c != 0.0f || d != 0.0f) {
+                    char ubuf[160];
+                    std::snprintf(ubuf, sizeof(ubuf), "  vsU[%2u]: (%.4f, %.4f, %.4f, %.4f)", r, a, b, c, d);
+                    Logger::info("GX2Draw", ubuf);
+                }
+            }
+            for (uint32_t r = 0; r < 32; r += 4) {
+                const float a = ps_uniform_regs_[r], b = ps_uniform_regs_[r+1], c = ps_uniform_regs_[r+2], d = ps_uniform_regs_[r+3];
+                if (a != 0.0f || b != 0.0f || c != 0.0f || d != 0.0f) {
+                    char ubuf[160];
+                    std::snprintf(ubuf, sizeof(ubuf), "  psU[%2u]: (%.4f, %.4f, %.4f, %.4f)", r, a, b, c, d);
+                    Logger::info("GX2Draw", ubuf);
+                }
+            }
+        }
     }
 
     // Pre-translate vertex/index buffers ONCE per draw call (5x faster than per-component mem.translate!)
@@ -1137,38 +1260,43 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
     const float inv_hh = (centered_ortho_hh_ > 1.0f) ? (1.0f / centered_ortho_hh_) : 1.0f;
     constexpr float INV_255 = 1.0f / 255.0f;
 
-    auto fetch_vertex = [&](uint32_t i) -> Gx2RenderVertex {
-        uint32_t v_idx = first_vertex + i;
-        if (indexed && indices_va != 0) {
-            if (idx_base_ptr) [[likely]] {
-                if (index_type == 0) {
-                    const uint8_t* p = idx_base_ptr + i * 2u;
-                    v_idx = first_vertex + static_cast<uint32_t>(p[0] | (p[1] << 8));
-                } else if (index_type == 1) {
-                    const uint8_t* p = idx_base_ptr + i * 4u;
-                    v_idx = first_vertex + (static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-                                            (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24));
-                } else if (index_type == 9) {
-                    const uint8_t* p = idx_base_ptr + i * 4u;
-                    v_idx = first_vertex + ((static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
-                                            (static_cast<uint32_t>(p[2]) << 8)  | static_cast<uint32_t>(p[3]));
-                } else {
-                    const uint8_t* p = idx_base_ptr + i * 2u;
-                    v_idx = first_vertex + ((static_cast<uint32_t>(p[0]) << 8) | static_cast<uint32_t>(p[1]));
-                }
-            } else if (index_type == 0) {
-                const uint8_t* p = mem.translate(indices_va + i * 2, 2);
-                v_idx = first_vertex + (p ? static_cast<uint32_t>(p[0] | (p[1] << 8)) : 0u);
-            } else if (index_type == 1) {
-                const uint8_t* p = mem.translate(indices_va + i * 4, 4);
-                v_idx = first_vertex + (p ? (static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-                                             (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24)) : 0u);
-            } else if (index_type == 9) {
-                v_idx = first_vertex + mem.read32(indices_va + i * 4);
-            } else {
-                v_idx = first_vertex + mem.read16(indices_va + i * 2);
+    const bool idx_is_u32 = (index_type == 1 || index_type == 9);
+    const uint32_t restart_sentinel = idx_is_u32 ? 0xFFFFFFFFu : 0xFFFFu;
+    auto read_raw_index = [&](uint32_t i) -> uint32_t {
+        if (!indexed || indices_va == 0) return i;
+        if (idx_base_ptr) [[likely]] {
+            if (index_type == 0) {
+                const uint8_t* p = idx_base_ptr + i * 2u;
+                return static_cast<uint32_t>(p[0] | (p[1] << 8));
             }
+            if (index_type == 1) {
+                const uint8_t* p = idx_base_ptr + i * 4u;
+                return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+                       (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+            }
+            if (index_type == 9) {
+                const uint8_t* p = idx_base_ptr + i * 4u;
+                return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+                       (static_cast<uint32_t>(p[2]) << 8)  | static_cast<uint32_t>(p[3]);
+            }
+            const uint8_t* p = idx_base_ptr + i * 2u;
+            return (static_cast<uint32_t>(p[0]) << 8) | static_cast<uint32_t>(p[1]);
         }
+        if (index_type == 0) {
+            const uint8_t* p = mem.translate(indices_va + i * 2, 2);
+            return p ? static_cast<uint32_t>(p[0] | (p[1] << 8)) : 0u;
+        }
+        if (index_type == 1) {
+            const uint8_t* p = mem.translate(indices_va + i * 4, 4);
+            return p ? (static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+                        (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24)) : 0u;
+        }
+        if (index_type == 9) return mem.read32(indices_va + i * 4);
+        return mem.read16(indices_va + i * 2);
+    };
+
+    auto fetch_vertex = [&](uint32_t i) -> Gx2RenderVertex {
+        const uint32_t v_idx = first_vertex + read_raw_index(i);
 
         const uint32_t p_rel = v_idx * pos_buf.stride + pos_stream.offset;
         float x = 0.0f, y = 0.0f, z = 0.0f;
@@ -1196,7 +1324,23 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
             vz = 0.0f;
         }
         float ox = vx, oy = vy, oz = vz, ow = w;
-        if (use_mvp) {
+        if (is_lyt_unit_quad && has_lyt_mv_proj) {
+            const float* mv = &vs_uniform_regs_[lyt_mv_base];
+            const float* pr = &vs_uniform_regs_[lyt_proj_base];
+            const float mx = mv[0] * vx + mv[1] * vy + mv[2] * vz + mv[3];
+            const float my = mv[4] * vx + mv[5] * vy + mv[6] * vz + mv[7];
+            const float mz = mv[8] * vx + mv[9] * vy + mv[10] * vz + mv[11];
+            ox = pr[0]  * mx + pr[1]  * my + pr[2]  * mz + pr[3];
+            oy = pr[4]  * mx + pr[5]  * my + pr[6]  * mz + pr[7];
+            oz = pr[8]  * mx + pr[9]  * my + pr[10] * mz + pr[11];
+            ow = pr[12] * mx + pr[13] * my + pr[14] * mz + pr[15];
+            if (!is_finite_f(ow) || std::abs(ow) < 1.0e-5f) {
+                ox = vx * (2.0f * inv_vp_w);
+                oy = vy * (2.0f * inv_vp_h);
+                oz = 0.0f;
+                ow = 1.0f;
+            }
+        } else if (use_mvp) {
             const auto& m = vs_uniform_regs_;
             if (mvp_row_major) {
                 ox = m[0]  * vx + m[1]  * vy + m[2]  * vz + m[3]  * w;
@@ -1213,17 +1357,17 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
                 ox = vx; oy = vy; oz = 0.0f; ow = 1.0f;
             }
         }
-        if (!use_mvp && is_lyt_unit_quad) {
+        if (!use_mvp && is_lyt_unit_quad && !has_lyt_mv_proj) {
             ox = vx * (2.0f * inv_vp_w);
             oy = vy * (2.0f * inv_vp_h);
             oz = 0.0f;
             ow = 1.0f;
-        } else if (!use_mvp && use_centered_ortho && centered_ortho_hw_ > 1.0f && centered_ortho_hh_ > 1.0f) {
+        } else if (!use_mvp && !has_lyt_mv_proj && use_centered_ortho && centered_ortho_hw_ > 1.0f && centered_ortho_hh_ > 1.0f) {
             ox = x * inv_hw;
             oy = y * inv_hh;
             oz = 0.0f;
             ow = 1.0f;
-        } else if (!use_mvp && (std::abs(ox) > 2.5f || std::abs(oy) > 2.5f)) {
+        } else if (!use_mvp && !has_lyt_mv_proj && (std::abs(ox) > 2.5f || std::abs(oy) > 2.5f)) {
             ox = (x * inv_vp_w) * 2.0f - 1.0f;
             oy = (y * inv_vp_h) * 2.0f - 1.0f;
             oz = 0.0f;
@@ -1296,11 +1440,19 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
                     rv.color[3] = std::clamp(read_guest_float_swapped(mem, c_va + 12, col_stream.endian_swap), 0.0f, 1.0f);
                 }
             }
+        } else if (is_lyt_unit_quad && has_lyt_vcol) {
+            // nw::lyt vertex colors live at vsU[pane_slot + 4 + corner*4] (corner 0=LT, 1=RT, 2=LB, 3=RB)
+            const uint32_t corner = (v_idx & 3u);
+            const float* vc = &vs_uniform_regs_[lyt_pane_slot + 4u + corner * 4u];
+            rv.color[0] = std::clamp(vc[0] * vs_uniform_regs_[0], 0.0f, 1.0f);
+            rv.color[1] = std::clamp(vc[1] * vs_uniform_regs_[1], 0.0f, 1.0f);
+            rv.color[2] = std::clamp(vc[2] * vs_uniform_regs_[2], 0.0f, 1.0f);
+            rv.color[3] = std::clamp(vc[3] * vs_uniform_regs_[3], 0.0f, 1.0f);
         } else {
             rv.color[0] = fallback_r; rv.color[1] = fallback_g; rv.color[2] = fallback_b; rv.color[3] = 1.0f;
         }
 
-        if (trace_draws_ && stats_.draw_calls <= 15 && i < 4) {
+        if (trace_this_draw && i < 4) {
             char vbuf[240];
             std::snprintf(vbuf, sizeof(vbuf),
                 "  v[%u](idx=%u): raw=(%.2f,%.2f,%.2f) -> clip=(%.3f,%.3f) uv=(%.3f,%.3f) col=(%.2f,%.2f,%.2f,%.2f)",
@@ -1312,6 +1464,12 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
     };
 
     const uint32_t batch_start = static_cast<uint32_t>(frame_vertices_.size());
+    const size_t est_add = (mode == Gx2PrimitiveMode::Triangles) ? static_cast<size_t>(max_in)
+                         : (mode == Gx2PrimitiveMode::Quads)     ? (static_cast<size_t>(max_in) / 4u * 6u)
+                                                                 : (max_in >= 2u ? static_cast<size_t>(max_in - 2u) * 3u : 0u);
+    if (frame_vertices_.capacity() < std::min(MAX_FRAME_VERTICES, frame_vertices_.size() + est_add)) {
+        frame_vertices_.reserve(std::min(MAX_FRAME_VERTICES, std::max<size_t>(4096u, frame_vertices_.size() + est_add)));
+    }
     auto push_tri = [&](const Gx2RenderVertex& a, const Gx2RenderVertex& b, const Gx2RenderVertex& c) {
         if (frame_vertices_.size() + 3 <= MAX_FRAME_VERTICES) {
             frame_vertices_.push_back(a);
@@ -1328,24 +1486,50 @@ void Gx2State::submit_draw(const GuestMemory& mem, Gx2PrimitiveMode mode, uint32
             }
             break;
         case Gx2PrimitiveMode::TriangleStrip: {
-            Gx2RenderVertex v0 = fetch_vertex(0);
-            Gx2RenderVertex v1 = fetch_vertex(1);
-            for (uint32_t i = 2; i < max_in; ++i) {
-                Gx2RenderVertex v2 = fetch_vertex(i);
-                if (i & 1u) push_tri(v1, v0, v2);
-                else        push_tri(v0, v1, v2);
-                v0 = v1;
-                v1 = v2;
+            uint32_t strip_len = 0;
+            Gx2RenderVertex v0{}, v1{};
+            for (uint32_t i = 0; i < max_in; ++i) {
+                if (indexed && indices_va != 0 && read_raw_index(i) == restart_sentinel) {
+                    strip_len = 0;
+                    continue;
+                }
+                Gx2RenderVertex v = fetch_vertex(i);
+                if (strip_len == 0) {
+                    v0 = v;
+                    strip_len = 1;
+                } else if (strip_len == 1) {
+                    v1 = v;
+                    strip_len = 2;
+                } else {
+                    if (strip_len & 1u) push_tri(v1, v0, v);
+                    else                push_tri(v0, v1, v);
+                    v0 = v1;
+                    v1 = v;
+                    strip_len++;
+                }
             }
             break;
         }
         case Gx2PrimitiveMode::TriangleFan: {
-            Gx2RenderVertex v0 = fetch_vertex(0);
-            Gx2RenderVertex prev = fetch_vertex(1);
-            for (uint32_t i = 2; i < max_in; ++i) {
+            uint32_t fan_len = 0;
+            Gx2RenderVertex v0{}, prev{};
+            for (uint32_t i = 0; i < max_in; ++i) {
+                if (indexed && indices_va != 0 && read_raw_index(i) == restart_sentinel) {
+                    fan_len = 0;
+                    continue;
+                }
                 Gx2RenderVertex cur = fetch_vertex(i);
-                push_tri(v0, prev, cur);
-                prev = cur;
+                if (fan_len == 0) {
+                    v0 = cur;
+                    fan_len = 1;
+                } else if (fan_len == 1) {
+                    prev = cur;
+                    fan_len = 2;
+                } else {
+                    push_tri(v0, prev, cur);
+                    prev = cur;
+                    fan_len++;
+                }
             }
             break;
         }
@@ -1391,6 +1575,7 @@ void Gx2State::swap_scan_buffers() {
     pending_draws_.clear();
     frame_vertices_.clear();
     frame_batches_.clear();
+    active_tex0_is_rt_ = false;
 }
 
 const Gx2DecodedTexture* Gx2State::find_decoded_texture(uint32_t image_va) const {

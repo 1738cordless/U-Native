@@ -180,7 +180,9 @@ class GameActivity : ComponentActivity(), SensorEventListener {
         // Pressing Back (or Controller Back arrow) opens/closes the right-side in-game quick menu
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                drawerOpenState.value = !drawerOpenState.value
+                val nextOpen = !drawerOpenState.value
+                if (nextOpen) controllerManager.clearState()
+                drawerOpenState.value = nextOpen
             }
         })
 
@@ -422,6 +424,7 @@ class GameActivity : ComponentActivity(), SensorEventListener {
                         frameGenMode = frameGenMode,
                         usingCustomProfile = usingCustomProfile,
                         onOpen = {
+                            controllerManager.clearState()
                             drawerCommandState.value = null
                             drawerOpenState.value = true
                         },
@@ -475,6 +478,7 @@ class GameActivity : ComponentActivity(), SensorEventListener {
 
     override fun onPause() {
         super.onPause()
+        controllerManager.clearState()
         flushPlaytime()
     }
 
@@ -581,7 +585,9 @@ class GameActivity : ComponentActivity(), SensorEventListener {
         // Guide/Home button toggles the right-side quick menu anytime
         if (code == KeyEvent.KEYCODE_BUTTON_MODE) {
             if (isDown && event.repeatCount == 0) {
-                drawerOpenState.value = !drawerOpenState.value
+                val nextOpen = !drawerOpenState.value
+                if (nextOpen) controllerManager.clearState()
+                drawerOpenState.value = nextOpen
                 lastDrawerStickCmd = null
             }
             return true
@@ -644,10 +650,10 @@ class GameActivity : ComponentActivity(), SensorEventListener {
             code != KeyEvent.KEYCODE_BACK && code != KeyEvent.KEYCODE_VOLUME_UP && code != KeyEvent.KEYCODE_VOLUME_DOWN
         ) {
             if (event.repeatCount == 0 || !isDown) {
-                if (controllerManager.handleKeyEvent(code, isDown)) {
+                if (controllerManager.handleKeyEvent(code, isDown, event.device)) {
                     return true
                 }
-            } else if (controllerManager.handleKeyEvent(code, true)) {
+            } else if (controllerManager.isMappedKeyCode(code)) {
                 return true
             }
         }
@@ -725,13 +731,13 @@ class GameActivity : ComponentActivity(), SensorEventListener {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (drawerOpenState.value) return true
-        if (controllerManager.handleKeyEvent(keyCode, true)) return true
+        if (controllerManager.handleKeyEvent(keyCode, true, event?.device)) return true
         return super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
         if (drawerOpenState.value) return true
-        if (controllerManager.handleKeyEvent(keyCode, false)) return true
+        if (controllerManager.handleKeyEvent(keyCode, false, event?.device)) return true
         return super.onKeyUp(keyCode, event)
     }
 
@@ -742,11 +748,19 @@ class GameActivity : ComponentActivity(), SensorEventListener {
     }
 
     override fun onSensorChanged(event: SensorEvent) {
-        if (event.sensor.type == Sensor.TYPE_GYROSCOPE) {
-            gyroX = event.values[0]
-            gyroY = event.values[1]
-            gyroZ = event.values[2]
-            pushInput()
+        if (event.sensor.type == Sensor.TYPE_GYROSCOPE && gyroEnabledState.value) {
+            val nx = event.values[0]
+            val ny = event.values[1]
+            val nz = event.values[2]
+            if (kotlin.math.abs(nx - gyroX) > 0.005f ||
+                kotlin.math.abs(ny - gyroY) > 0.005f ||
+                kotlin.math.abs(nz - gyroZ) > 0.005f
+            ) {
+                gyroX = nx
+                gyroY = ny
+                gyroZ = nz
+                pushInput()
+            }
         }
     }
 

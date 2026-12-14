@@ -187,6 +187,7 @@ public:
 
     void set_swap_callback(SwapCallback cb) { on_swap_ = std::move(cb); }
     void set_trace_draws(bool enable) { trace_draws_ = enable; }
+    void set_trace_frame(uint64_t frame_num) { trace_frame_ = frame_num; }
 
     [[nodiscard]] bool is_initialized() const noexcept { return initialized_; }
     [[nodiscard]] const Gx2ClearColor& clear_color() const noexcept { return clear_color_; }
@@ -198,6 +199,7 @@ public:
     [[nodiscard]] const std::vector<Gx2FrameDrawBatch>& frame_batches() const noexcept { return frame_batches_; }
     [[nodiscard]] const Gx2DecodedTexture* find_decoded_texture(uint32_t image_va) const;
     [[nodiscard]] const std::unordered_map<uint32_t, Gx2DecodedTexture>& decoded_textures() const noexcept { return decoded_textures_; }
+    [[nodiscard]] uint64_t texture_decode_epoch() const noexcept { return tex_decode_epoch_; }
     [[nodiscard]] const SpirvModule* find_cached_shader(uint64_t hash) const;
     [[nodiscard]] const Gx2Stats& stats() const noexcept { return stats_; }
 
@@ -210,14 +212,27 @@ private:
     Gx2Scissor scissor_{};
     Gx2RenderTargetInfo color_buffer_{};
     Gx2RenderTargetInfo depth_buffer_{};
+    struct CachedFetchLayout {
+        Gx2AttribStreamInfo pos_stream{0, 0, 0, 0x00000811u, 0};
+        Gx2AttribStreamInfo col_stream{};
+        Gx2AttribStreamInfo uv_stream{};
+        bool has_pos = false;
+        bool has_col = false;
+        bool has_uv = false;
+    };
     std::array<Gx2AttribBufferBinding, 16> attrib_buffers_{};
     std::unordered_map<uint32_t, std::vector<Gx2AttribStreamInfo>> fetch_shaders_;
+    std::unordered_map<uint32_t, CachedFetchLayout> fetch_layouts_;
     uint32_t active_fetch_shader_va_ = 0;
+    CachedFetchLayout active_fetch_layout_{};
+    bool has_active_fetch_layout_ = false;
     std::array<float, 1024> vs_uniform_regs_{};
     std::array<float, 1024> ps_uniform_regs_{};
     bool has_vs_uniforms_ = false;
     uint32_t last_lyt_pane_slot_ = 0;
     uint32_t last_lyt_uv_slot_ = 0;
+    uint32_t last_lyt_mv_slot_ = 0;
+    uint32_t last_lyt_proj_slot_ = 0;
     uint64_t active_vs_hash_ = 0;
     uint64_t active_ps_hash_ = 0;
     LatteToSpirvCompiler shader_compiler_{};
@@ -225,13 +240,17 @@ private:
     std::unordered_map<uint64_t, uint64_t> vs_va_cache_;
     std::unordered_map<uint64_t, uint64_t> ps_va_cache_;
     uint64_t tex_invalidate_epoch_ = 1;
+    uint64_t tex_decode_epoch_ = 1;
     uint64_t frame_counter_ = 1;
     std::vector<Gx2DrawCommand> pending_draws_;
     std::vector<Gx2RenderVertex> frame_vertices_;
     std::vector<Gx2FrameDrawBatch> frame_batches_;
     uint32_t active_tex0_va_ = 0;
     uint64_t active_tex0_hash_ = 0;
+    bool active_tex0_valid_ = false;
     bool active_tex0_is_rt_ = false;
+    uint32_t last_tex0_struct_va_ = 0;
+    uint64_t last_tex0_struct_epoch_ = 0;
     Gx2TexWrapMode active_wrap_u_ = Gx2TexWrapMode::ClampToEdge;
     Gx2TexWrapMode active_wrap_v_ = Gx2TexWrapMode::ClampToEdge;
     bool additive_blend_ = false;
@@ -244,6 +263,7 @@ private:
     Gx2Stats stats_{};
     SwapCallback on_swap_;
     bool trace_draws_ = false;
+    uint64_t trace_frame_ = 0;
 
     struct DisplayListOp {
         enum class Kind : uint8_t {

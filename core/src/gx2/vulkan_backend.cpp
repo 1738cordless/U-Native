@@ -149,6 +149,7 @@ struct AndroidVulkanImpl {
     std::string pipeline_cache_path;
     VkPipeline graphics_pipeline = VK_NULL_HANDLE;
     VkPipeline additive_pipeline = VK_NULL_HANDLE;
+    static constexpr uint32_t MAX_FRAMES_IN_FLIGHT = 2;
     VkBuffer vertex_buffer = VK_NULL_HANDLE;
     VkDeviceMemory vertex_memory = VK_NULL_HANDLE;
     void* vertex_mapped = nullptr;
@@ -162,11 +163,13 @@ struct AndroidVulkanImpl {
     std::unordered_map<uint32_t, GpuTexture> gpu_textures;
     size_t gpu_tex_bytes = 0;
     uint64_t frame_counter = 1;
+    uint64_t last_synced_tex_epoch = 0;
+    uint32_t frame_slot = 0;
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
-    VkCommandBuffer cmd_buf = VK_NULL_HANDLE;
-    VkSemaphore img_avail = VK_NULL_HANDLE;
-    VkSemaphore render_done = VK_NULL_HANDLE;
-    VkFence in_flight = VK_NULL_HANDLE;
+    VkCommandBuffer cmd_bufs[MAX_FRAMES_IN_FLIGHT]{};
+    VkSemaphore img_avail[MAX_FRAMES_IN_FLIGHT]{};
+    VkSemaphore render_done[MAX_FRAMES_IN_FLIGHT]{};
+    VkFence in_flight[MAX_FRAMES_IN_FLIGHT]{};
 };
 
 static bool load_instance_dispatch(AndroidVulkanImpl* vk) {
@@ -388,7 +391,7 @@ static bool create_gpu_texture(AndroidVulkanImpl* vk, uint32_t w, uint32_t h, ui
     return true;
 }
 
-static void record_upload_texture(AndroidVulkanImpl* vk, VkImage dst_img, uint32_t w, uint32_t h,
+static void record_upload_texture(AndroidVulkanImpl* vk, VkCommandBuffer cmd, VkImage dst_img, uint32_t w, uint32_t h,
                                   VkDeviceSize staging_offset) {
     VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VkImageMemoryBarrier to_dst{};
@@ -400,14 +403,14 @@ static void record_upload_texture(AndroidVulkanImpl* vk, VkImage dst_img, uint32
     to_dst.image = dst_img;
     to_dst.subresourceRange = range;
     to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    vk->cmd_barrier(vk->cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+    vk->cmd_barrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                     0, 0, nullptr, 0, nullptr, 1, &to_dst);
 
     VkBufferImageCopy region{};
     region.bufferOffset = staging_offset;
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {w, h, 1};
-    vk->cmd_copy_buf_to_img(vk->cmd_buf, vk->staging_buffer, dst_img,
+    vk->cmd_copy_buf_to_img(cmd, vk->staging_buffer, dst_img,
                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
     VkImageMemoryBarrier to_sample{};
@@ -420,7 +423,7 @@ static void record_upload_texture(AndroidVulkanImpl* vk, VkImage dst_img, uint32
     to_sample.subresourceRange = range;
     to_sample.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     to_sample.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    vk->cmd_barrier(vk->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+    vk->cmd_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                     0, 0, nullptr, 0, nullptr, 1, &to_sample);
 }
 
@@ -755,10 +758,11 @@ static void build_render_pass_and_pipeline(AndroidVulkanImpl* vk) {
     if (vs_mod && vk->destroy_shader_module) vk->destroy_shader_module(vk->device, vs_mod, nullptr);
     if (fs_mod && vk->destroy_shader_module) vk->destroy_shader_module(vk->device, fs_mod, nullptr);
 
-    // Allocate persistent host-visible dynamic vertex buffer (2 MiB = 65,536 GX2 vertices/frame)
+    // Allocate persistent host-visible double-buffered dynamic vertex buffer (2 frames in flight)
     if (vk->create_buffer && vk->get_buf_mem_reqs && vk->alloc_mem && vk->bind_buf_mem &&
         vk->map_mem && vk->get_mem_props) {
-        const VkDeviceSize vb_size = AndroidVulkanImpl::MAX_VB_VERTS * sizeof(Gx2RenderVertex);
+        const VkDeviceSize vb_size = AndroidVulkanImpl::MAX_FRAMES_IN_FLIGHT *
+                                     AndroidVulkanImpl::MAX_VB_VERTS * sizeof(Gx2RenderVertex);
         VkBufferCreateInfo bci{};
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bci.size = vb_size;
@@ -1097,18 +1101,19 @@ VoidResult VulkanBackend::initialize(void* native_window, const VulkanConfig& co
     cb_ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cb_ai.commandPool = vk->cmd_pool;
     cb_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cb_ai.commandBufferCount = 1;
-    vk->alloc_cmd_bufs(vk->device, &cb_ai, &vk->cmd_buf);
+    cb_ai.commandBufferCount = AndroidVulkanImpl::MAX_FRAMES_IN_FLIGHT;
+    vk->alloc_cmd_bufs(vk->device, &cb_ai, vk->cmd_bufs);
 
     VkSemaphoreCreateInfo sem_ci{};
     sem_ci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-    vk->create_sem(vk->device, &sem_ci, nullptr, &vk->img_avail);
-    vk->create_sem(vk->device, &sem_ci, nullptr, &vk->render_done);
-
     VkFenceCreateInfo fence_ci{};
     fence_ci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     fence_ci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-    vk->create_fence(vk->device, &fence_ci, nullptr, &vk->in_flight);
+    for (uint32_t fi = 0; fi < AndroidVulkanImpl::MAX_FRAMES_IN_FLIGHT; ++fi) {
+        vk->create_sem(vk->device, &sem_ci, nullptr, &vk->img_avail[fi]);
+        vk->create_sem(vk->device, &sem_ci, nullptr, &vk->render_done[fi]);
+        vk->create_fence(vk->device, &fence_ci, nullptr, &vk->in_flight[fi]);
+    }
 
     ready_ = true;
     current_fps_.store(0.0f, std::memory_order_relaxed);
@@ -1244,46 +1249,63 @@ void VulkanBackend::present_frame(const Gx2State& gx2) {
     auto submit_one = [&](const std::vector<Gx2RenderVertex>& verts,
                           const std::vector<Gx2FrameDrawBatch>& batches,
                           bool upload_textures) {
-        // Use finite timeouts (500ms) and NEVER reset the fence before acquire_next_image succeeds,
+        const uint32_t slot = vk->frame_slot;
+        const uint32_t other_slot = (slot + 1u) % AndroidVulkanImpl::MAX_FRAMES_IN_FLIGHT;
+        VkCommandBuffer cmd = vk->cmd_bufs[slot];
+        VkFence fence = vk->in_flight[slot];
+        VkSemaphore sem_acq = vk->img_avail[slot];
+        VkSemaphore sem_done = vk->render_done[slot];
+
+        // Use finite timeouts (100ms) and NEVER reset the fence before acquire_next_image succeeds,
         // otherwise VK_SUBOPTIMAL_KHR / VK_ERROR_OUT_OF_DATE_KHR leaves in_flight unsignaled forever!
         constexpr uint64_t WAIT_TIMEOUT_NS = 100'000'000ull;
-        if (vk->wait_fences(vk->device, 1, &vk->in_flight, VK_TRUE, WAIT_TIMEOUT_NS) != VK_SUCCESS) {
+        if (vk->wait_fences(vk->device, 1, &fence, VK_TRUE, WAIT_TIMEOUT_NS) != VK_SUCCESS) {
             return;
         }
 
         uint32_t img_idx = 0;
         const VkResult acq_res = vk->acquire_next_image(
-            vk->device, vk->swapchain, WAIT_TIMEOUT_NS, vk->img_avail, VK_NULL_HANDLE, &img_idx);
+            vk->device, vk->swapchain, WAIT_TIMEOUT_NS, sem_acq, VK_NULL_HANDLE, &img_idx);
         if (acq_res != VK_SUCCESS && acq_res != VK_SUBOPTIMAL_KHR) {
             return;
         }
-        vk->reset_fences(vk->device, 1, &vk->in_flight);
+        vk->reset_fences(vk->device, 1, &fence);
+        vk->frame_slot = other_slot;
 
-        vk->reset_cmd_buf(vk->cmd_buf, 0);
+        vk->reset_cmd_buf(cmd, 0);
         VkCommandBufferBeginInfo bi{};
         bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        vk->begin_cmd_buf(vk->cmd_buf, &bi);
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk->begin_cmd_buf(cmd, &bi);
 
         const auto& cc = gx2.clear_color();
         VkClearValue clear_val{};
         clear_val.color = {{cc.r, cc.g, cc.b, cc.a}};
 
-        // Stage and upload 1x1 white fallback + any new/updated GX2 2D textures BEFORE beginning the RenderPass
+        // Fast-path: only scan & upload textures when Gx2State decoded/updated a texture (or white_tex not uploaded yet)!
         vk->frame_counter++;
-        for (const auto& batch : batches) {
-            if (batch.tex_image_va == 0) continue;
-            if (auto it = vk->gpu_textures.find(batch.tex_image_va); it != vk->gpu_textures.end()) {
-                it->second.last_used_frame = vk->frame_counter;
-            }
-        }
-        if (upload_textures && vk->staging_buffer != VK_NULL_HANDLE && vk->staging_mapped != nullptr &&
+        const uint64_t cur_tex_epoch = gx2.texture_decode_epoch();
+        const bool need_tex_sync = upload_textures &&
+            (!vk->white_uploaded || cur_tex_epoch != vk->last_synced_tex_epoch);
+        if (need_tex_sync && vk->staging_buffer != VK_NULL_HANDLE && vk->staging_mapped != nullptr &&
             vk->cmd_copy_buf_to_img && vk->cmd_barrier) {
+            // Drain the other in-flight frame before touching shared staging_buffer or evicting VRAM textures
+            if (vk->in_flight[other_slot] != VK_NULL_HANDLE) {
+                vk->wait_fences(vk->device, 1, &vk->in_flight[other_slot], VK_TRUE, WAIT_TIMEOUT_NS);
+            }
+            for (const auto& batch : batches) {
+                if (batch.tex_image_va == 0) continue;
+                if (auto it = vk->gpu_textures.find(batch.tex_image_va); it != vk->gpu_textures.end()) {
+                    it->second.last_used_frame = vk->frame_counter;
+                }
+            }
             constexpr size_t MAX_GPU_TEX_BYTES = 384u * 1024u * 1024u;
             size_t stage_off = 0;
+            bool all_synced = true;
             if (!vk->white_uploaded && vk->white_tex.image != VK_NULL_HANDLE) {
                 const uint8_t white_px[4] = {255, 255, 255, 255};
                 std::memcpy(static_cast<uint8_t*>(vk->staging_mapped) + stage_off, white_px, 4);
-                record_upload_texture(vk, vk->white_tex.image, 1, 1, stage_off);
+                record_upload_texture(vk, cmd, vk->white_tex.image, 1, 1, stage_off);
                 stage_off += 16;
                 vk->white_uploaded = true;
             }
@@ -1297,19 +1319,22 @@ void VulkanBackend::present_frame(const Gx2State& gx2) {
                 const auto* cpu_tex = gx2.find_decoded_texture(batch.tex_image_va);
                 if (!cpu_tex || cpu_tex->rgba.empty()) continue;
                 const size_t bytes = cpu_tex->rgba.size();
-                if (stage_off + bytes > AndroidVulkanImpl::STAGING_SIZE) continue;
+                if (stage_off + bytes > AndroidVulkanImpl::STAGING_SIZE) {
+                    all_synced = false;
+                    continue;
+                }
 
                 if (it != vk->gpu_textures.end()) {
                     if (it->second.width == cpu_tex->width && it->second.height == cpu_tex->height) {
                         std::memcpy(static_cast<uint8_t*>(vk->staging_mapped) + stage_off, cpu_tex->rgba.data(), bytes);
-                        record_upload_texture(vk, it->second.image, cpu_tex->width, cpu_tex->height, stage_off);
+                        record_upload_texture(vk, cmd, it->second.image, cpu_tex->width, cpu_tex->height, stage_off);
                         it->second.hash = cpu_tex->hash;
                         it->second.last_used_frame = vk->frame_counter;
                         stage_off = (stage_off + bytes + 15u) & ~size_t(15);
                         continue;
                     }
                 }
-                // True LRU VRAM eviction — safe because we already waited on vk->in_flight fence!
+                // True LRU VRAM eviction — safe because BOTH in-flight fences are signaled!
                 while (!vk->gpu_textures.empty() &&
                        (vk->gpu_textures.size() >= 800 || vk->gpu_tex_bytes + bytes > MAX_GPU_TEX_BYTES)) {
                     auto victim = vk->gpu_textures.end();
@@ -1332,7 +1357,7 @@ void VulkanBackend::present_frame(const Gx2State& gx2) {
                 if (create_gpu_texture(vk, cpu_tex->width, cpu_tex->height, cpu_tex->hash, gt)) {
                     gt.last_used_frame = vk->frame_counter;
                     std::memcpy(static_cast<uint8_t*>(vk->staging_mapped) + stage_off, cpu_tex->rgba.data(), bytes);
-                    record_upload_texture(vk, gt.image, gt.width, gt.height, stage_off);
+                    record_upload_texture(vk, cmd, gt.image, gt.width, gt.height, stage_off);
                     stage_off = (stage_off + bytes + 15u) & ~size_t(15);
                     if (it != vk->gpu_textures.end()) {
                         vk->gpu_tex_bytes -= std::min(vk->gpu_tex_bytes, it->second.byte_size);
@@ -1341,6 +1366,9 @@ void VulkanBackend::present_frame(const Gx2State& gx2) {
                     vk->gpu_tex_bytes += gt.byte_size;
                     vk->gpu_textures[batch.tex_image_va] = gt;
                 }
+            }
+            if (all_synced) {
+                vk->last_synced_tex_epoch = cur_tex_epoch;
             }
         }
 
@@ -1357,10 +1385,10 @@ void VulkanBackend::present_frame(const Gx2State& gx2) {
             rp_bi.clearValueCount = (vk->depth_view != VK_NULL_HANDLE) ? 2u : 1u;
             rp_bi.pClearValues = clear_vals;
 
-            vk->cmd_begin_render_pass(vk->cmd_buf, &rp_bi, VK_SUBPASS_CONTENTS_INLINE);
+            vk->cmd_begin_render_pass(cmd, &rp_bi, VK_SUBPASS_CONTENTS_INLINE);
             if (vk->graphics_pipeline != VK_NULL_HANDLE && vk->cmd_bind_pipeline &&
                 vk->cmd_set_viewport && vk->cmd_set_scissor) {
-                vk->cmd_bind_pipeline(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->graphics_pipeline);
+                vk->cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->graphics_pipeline);
                 VkViewport vp{};
                 vp.x = 0.0f;
                 vp.y = 0.0f;
@@ -1368,19 +1396,24 @@ void VulkanBackend::present_frame(const Gx2State& gx2) {
                 vp.height = static_cast<float>(vk->extent.height);
                 vp.minDepth = 0.0f;
                 vp.maxDepth = 1.0f;
-                vk->cmd_set_viewport(vk->cmd_buf, 0, 1, &vp);
+                vk->cmd_set_viewport(cmd, 0, 1, &vp);
                 VkRect2D sc{{0, 0}, vk->extent};
-                vk->cmd_set_scissor(vk->cmd_buf, 0, 1, &sc);
+                vk->cmd_set_scissor(cmd, 0, 1, &sc);
 
                 if (!verts.empty() && vk->vertex_buffer != VK_NULL_HANDLE && vk->vertex_mapped != nullptr &&
                     vk->cmd_bind_vertex_buffers && vk->cmd_draw) {
                     const size_t draw_verts = std::min(verts.size(), AndroidVulkanImpl::MAX_VB_VERTS);
-                    std::memcpy(vk->vertex_mapped, verts.data(), draw_verts * sizeof(Gx2RenderVertex));
-                    VkDeviceSize zero_off = 0;
-                    vk->cmd_bind_vertex_buffers(vk->cmd_buf, 0, 1, &vk->vertex_buffer, &zero_off);
+                    const VkDeviceSize vb_byte_off =
+                        static_cast<VkDeviceSize>(slot) * AndroidVulkanImpl::MAX_VB_VERTS * sizeof(Gx2RenderVertex);
+                    std::memcpy(static_cast<uint8_t*>(vk->vertex_mapped) + vb_byte_off,
+                                verts.data(), draw_verts * sizeof(Gx2RenderVertex));
+                    vk->cmd_bind_vertex_buffers(cmd, 0, 1, &vk->vertex_buffer, &vb_byte_off);
 
                     VkDescriptorSet bound_ds = VK_NULL_HANDLE;
                     VkPipeline bound_pipe = vk->graphics_pipeline;
+                    uint32_t last_tex_va = UINT32_MAX;
+                    Gx2TexWrapMode last_wu = Gx2TexWrapMode::ClampToEdge;
+                    Gx2TexWrapMode last_wv = Gx2TexWrapMode::ClampToEdge;
                     if (!batches.empty() && vk->cmd_bind_desc_sets && vk->white_tex.descs[0] != VK_NULL_HANDLE) {
                         for (const auto& b : batches) {
                             if (b.first_vertex >= draw_verts || b.vertex_count == 0) continue;
@@ -1390,33 +1423,39 @@ void VulkanBackend::present_frame(const Gx2State& gx2) {
                                 ? vk->additive_pipeline
                                 : vk->graphics_pipeline;
                             if (want_pipe != bound_pipe) {
-                                vk->cmd_bind_pipeline(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, want_pipe);
+                                vk->cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, want_pipe);
                                 bound_pipe = want_pipe;
                             }
-                            VkDescriptorSet ds = vk->white_tex.descs[0];
-                            if (b.tex_image_va != 0) {
-                                if (auto it = vk->gpu_textures.find(b.tex_image_va); it != vk->gpu_textures.end()) {
-                                    VkDescriptorSet t_ds = get_or_alloc_desc(vk, it->second, b.wrap_u, b.wrap_v);
-                                    if (t_ds != VK_NULL_HANDLE) ds = t_ds;
+                            if (b.tex_image_va != last_tex_va || b.wrap_u != last_wu || b.wrap_v != last_wv) {
+                                VkDescriptorSet ds = vk->white_tex.descs[0];
+                                if (b.tex_image_va != 0) {
+                                    if (auto it = vk->gpu_textures.find(b.tex_image_va); it != vk->gpu_textures.end()) {
+                                        it->second.last_used_frame = vk->frame_counter;
+                                        VkDescriptorSet t_ds = get_or_alloc_desc(vk, it->second, b.wrap_u, b.wrap_v);
+                                        if (t_ds != VK_NULL_HANDLE) ds = t_ds;
+                                    }
                                 }
+                                if (ds != bound_ds) {
+                                    vk->cmd_bind_desc_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                           vk->pipeline_layout, 0, 1, &ds, 0, nullptr);
+                                    bound_ds = ds;
+                                }
+                                last_tex_va = b.tex_image_va;
+                                last_wu = b.wrap_u;
+                                last_wv = b.wrap_v;
                             }
-                            if (ds != bound_ds) {
-                                vk->cmd_bind_desc_sets(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                                       vk->pipeline_layout, 0, 1, &ds, 0, nullptr);
-                                bound_ds = ds;
-                            }
-                            vk->cmd_draw(vk->cmd_buf, cnt, 1, b.first_vertex, 0);
+                            vk->cmd_draw(cmd, cnt, 1, b.first_vertex, 0);
                         }
                     } else {
                         if (vk->cmd_bind_desc_sets && vk->white_tex.descs[0] != VK_NULL_HANDLE) {
-                            vk->cmd_bind_desc_sets(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk->cmd_bind_desc_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                                    vk->pipeline_layout, 0, 1, &vk->white_tex.descs[0], 0, nullptr);
                         }
-                        vk->cmd_draw(vk->cmd_buf, static_cast<uint32_t>(draw_verts), 1, 0, 0);
+                        vk->cmd_draw(cmd, static_cast<uint32_t>(draw_verts), 1, 0, 0);
                     }
                 }
             }
-            vk->cmd_end_render_pass(vk->cmd_buf);
+            vk->cmd_end_render_pass(cmd);
         } else {
             VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             VkImageMemoryBarrier to_clear{};
@@ -1426,10 +1465,10 @@ void VulkanBackend::present_frame(const Gx2State& gx2) {
             to_clear.image = vk->images[img_idx];
             to_clear.subresourceRange = range;
             to_clear.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            vk->cmd_barrier(vk->cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            vk->cmd_barrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                             0, 0, nullptr, 0, nullptr, 1, &to_clear);
 
-            vk->cmd_clear_color(vk->cmd_buf, vk->images[img_idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            vk->cmd_clear_color(cmd, vk->images[img_idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                 &clear_val.color, 1, &range);
 
             VkImageMemoryBarrier to_present{};
@@ -1439,28 +1478,28 @@ void VulkanBackend::present_frame(const Gx2State& gx2) {
             to_present.image = vk->images[img_idx];
             to_present.subresourceRange = range;
             to_present.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            vk->cmd_barrier(vk->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            vk->cmd_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                             0, 0, nullptr, 0, nullptr, 1, &to_present);
         }
 
-        vk->end_cmd_buf(vk->cmd_buf);
+        vk->end_cmd_buf(cmd);
 
         VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         VkSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.waitSemaphoreCount = 1;
-        si.pWaitSemaphores = &vk->img_avail;
+        si.pWaitSemaphores = &sem_acq;
         si.pWaitDstStageMask = &wait_stage;
         si.commandBufferCount = 1;
-        si.pCommandBuffers = &vk->cmd_buf;
+        si.pCommandBuffers = &cmd;
         si.signalSemaphoreCount = 1;
-        si.pSignalSemaphores = &vk->render_done;
-        vk->queue_submit(vk->graphics_queue, 1, &si, vk->in_flight);
+        si.pSignalSemaphores = &sem_done;
+        vk->queue_submit(vk->graphics_queue, 1, &si, fence);
 
         VkPresentInfoKHR pi{};
         pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
         pi.waitSemaphoreCount = 1;
-        pi.pWaitSemaphores = &vk->render_done;
+        pi.pWaitSemaphores = &sem_done;
         pi.swapchainCount = 1;
         pi.pSwapchains = &vk->swapchain;
         pi.pImageIndices = &img_idx;
@@ -1555,9 +1594,11 @@ void VulkanBackend::shutdown() {
             if (vk->depth_image && vk->destroy_image) vk->destroy_image(vk->device, vk->depth_image, nullptr);
             if (vk->depth_memory && vk->free_mem) vk->free_mem(vk->device, vk->depth_memory, nullptr);
             if (vk->render_pass && vk->destroy_render_pass) vk->destroy_render_pass(vk->device, vk->render_pass, nullptr);
-            if (vk->in_flight && vk->destroy_fence) vk->destroy_fence(vk->device, vk->in_flight, nullptr);
-            if (vk->render_done && vk->destroy_sem) vk->destroy_sem(vk->device, vk->render_done, nullptr);
-            if (vk->img_avail && vk->destroy_sem) vk->destroy_sem(vk->device, vk->img_avail, nullptr);
+            for (uint32_t fi = 0; fi < AndroidVulkanImpl::MAX_FRAMES_IN_FLIGHT; ++fi) {
+                if (vk->in_flight[fi] && vk->destroy_fence) vk->destroy_fence(vk->device, vk->in_flight[fi], nullptr);
+                if (vk->render_done[fi] && vk->destroy_sem) vk->destroy_sem(vk->device, vk->render_done[fi], nullptr);
+                if (vk->img_avail[fi] && vk->destroy_sem) vk->destroy_sem(vk->device, vk->img_avail[fi], nullptr);
+            }
             if (vk->cmd_pool && vk->destroy_cmd_pool) vk->destroy_cmd_pool(vk->device, vk->cmd_pool, nullptr);
             if (vk->swapchain && vk->destroy_swapchain) vk->destroy_swapchain(vk->device, vk->swapchain, nullptr);
             if (vk->destroy_device) vk->destroy_device(vk->device, nullptr);

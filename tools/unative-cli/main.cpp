@@ -15,7 +15,7 @@ namespace {
 
 void print_usage() {
     std::cout
-        << "U Native CLI v0.22-alpha - Wii U (.wua) Static Recompiler & Diagnostic Tool\n"
+        << "U Native CLI v0.23-alpha - Wii U (.wua) Static Recompiler & Diagnostic Tool\n"
         << "Usage:\n"
         << "  unative-cli inspect <game.wua>                 Inspect .wua metadata, RPX imports & PPC coverage\n"
         << "  unative-cli audit   <game.wua>                 Print full unknown (op,xo) & missing Cafe OS imports\n"
@@ -24,7 +24,8 @@ void print_usage() {
         << "  unative-cli dumpframe <game.wua> <frames> <out_dir> [max_steps]  Render software frame & dump textures\n";
 }
 
-bool write_bmp_rgba(const std::filesystem::path& path, uint32_t w, uint32_t h, const uint8_t* rgba) {
+bool write_bmp_rgba(const std::filesystem::path& path, uint32_t w, uint32_t h, const uint8_t* rgba,
+                    bool premultiply_alpha = false) {
     if (w == 0 || h == 0 || !rgba) return false;
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f.is_open()) return false;
@@ -54,9 +55,10 @@ bool write_bmp_rgba(const std::filesystem::path& path, uint32_t w, uint32_t h, c
     for (uint32_t y = 0; y < h; ++y) {
         const uint8_t* src = rgba + static_cast<size_t>(y) * w * 4u;
         for (uint32_t x = 0; x < w; ++x) {
-            row[x * 4 + 0] = src[x * 4 + 2]; // B
-            row[x * 4 + 1] = src[x * 4 + 1]; // G
-            row[x * 4 + 2] = src[x * 4 + 0]; // R
+            const uint32_t a = premultiply_alpha ? src[x * 4 + 3] : 255u;
+            row[x * 4 + 0] = static_cast<uint8_t>((src[x * 4 + 2] * a) / 255u); // B
+            row[x * 4 + 1] = static_cast<uint8_t>((src[x * 4 + 1] * a) / 255u); // G
+            row[x * 4 + 2] = static_cast<uint8_t>((src[x * 4 + 0] * a) / 255u); // R
             row[x * 4 + 3] = 255u;           // opaque alpha for viewers
         }
         f.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size()));
@@ -371,11 +373,22 @@ int main(int argc, char** argv) {
         const uint64_t target_frames = (argc >= 4) ? std::stoull(argv[3]) : 10ull;
         const std::filesystem::path out_dir = (argc >= 5) ? argv[4] : "dump_out";
         const uint64_t max_steps = (argc >= 6) ? std::stoull(argv[5]) : 1'500'000'000ull;
+        std::vector<std::pair<uint64_t, uint32_t>> btn_schedule;
+        uint64_t trace_frame = 0;
+        for (int ai = 6; ai + 1 < argc; ai += 2) {
+            const std::string flag = argv[ai];
+            const uint64_t f = std::stoull(argv[ai + 1]);
+            if (flag == "--press-a") btn_schedule.emplace_back(f, unative::vpad_btn::A);
+            else if (flag == "--press-b") btn_schedule.emplace_back(f, unative::vpad_btn::B);
+            else if (flag == "--press-plus") btn_schedule.emplace_back(f, unative::vpad_btn::PLUS);
+            else if (flag == "--trace-frame") trace_frame = f;
+        }
         std::filesystem::create_directories(out_dir);
 
         session.cafe_os_mut().set_profile_hle(true);
         session.cafe_os_mut().set_virtual_clock(true);
         session.gx2_mut().set_trace_draws(true);
+        if (trace_frame != 0) session.gx2_mut().set_trace_frame(trace_frame);
 
         unative::VulkanConfig vk_cfg{};
         session.attach_graphics(nullptr, vk_cfg);
@@ -383,6 +396,16 @@ int main(int argc, char** argv) {
         uint64_t dumped_frames = 0;
         session.gx2_mut().set_swap_callback([&](const unative::Gx2State& gx2) {
             const uint64_t fnum = gx2.stats().frame_count;
+            if (!btn_schedule.empty()) {
+                unative::VpadInputState inp{};
+                for (const auto& [bf, mask] : btn_schedule) {
+                    if (fnum >= bf && fnum < bf + 5) {
+                        inp.buttons_held |= mask;
+                        if (fnum == bf) inp.buttons_triggered |= mask;
+                    }
+                }
+                session.update_input(inp);
+            }
             if (!gx2.frame_vertices().empty() && (dumped_frames == 0 || fnum >= target_frames)) {
                 std::vector<uint8_t> fb;
                 software_rasterize_frame(gx2, 1280, 720, fb);
@@ -394,11 +417,11 @@ int main(int argc, char** argv) {
                           << ", textures=" << gx2.decoded_textures().size() << ")\n";
                 if (fnum >= target_frames) {
                     const auto& fv = gx2.frame_vertices();
-                    for (size_t bi = 0; bi < gx2.frame_batches().size() && bi < 24; ++bi) {
+                    for (size_t bi = 0; bi < gx2.frame_batches().size() && bi < 64; ++bi) {
                         const auto& b = gx2.frame_batches()[bi];
                         const auto& v0 = fv[b.first_vertex];
                         const auto& v1 = fv[std::min(fv.size() - 1, static_cast<size_t>(b.first_vertex + b.vertex_count - 1))];
-                        char bb[200];
+                        char bb[220];
                         std::snprintf(bb, sizeof(bb),
                             "  batch[%zu]: v=%u..+%u tex=0x%X add=%d wrap=(%u,%u) v0=(%.2f,%.2f uv=%.2f,%.2f) vEnd=(%.2f,%.2f uv=%.2f,%.2f)",
                             bi, b.first_vertex, b.vertex_count, b.tex_image_va, b.additive ? 1 : 0,
@@ -417,13 +440,13 @@ int main(int argc, char** argv) {
 
         (void)session.run(max_steps);
 
-        // Dump up to 12 decoded GX2 textures so we can visually inspect detiling & formats!
+        // Dump up to 16 decoded GX2 textures (premultiplied by alpha so alpha-only BC4/font masks are visible!)
         size_t ti = 0;
         for (const auto& [va, tex] : session.gx2().decoded_textures()) {
-            if (ti >= 12) break;
+            if (ti >= 16) break;
             char tname[64];
             std::snprintf(tname, sizeof(tname), "tex_%zu_0x%X_%ux%u.bmp", ti, va, tex.width, tex.height);
-            write_bmp_rgba(out_dir / tname, tex.width, tex.height, tex.rgba.data());
+            write_bmp_rgba(out_dir / tname, tex.width, tex.height, tex.rgba.data(), true);
             ti++;
         }
 
